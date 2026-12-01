@@ -29,7 +29,6 @@ let _deepseekApiKey = '';
 // 服务商端点与模型：Key 本身看不出属于哪家，必须由服务商决定打到哪、用哪个模型
 // （2026-11-20，随「用户级 API Key」一起改造）
 let _apiBase = 'https://api.deepseek.com';
-// 模型由调用方按服务商注入；不预设具体模型名，避免把 DeepSeek 的模型发给别家
 let _apiModel = '';
 
 export function setApiKey(key) {
@@ -39,9 +38,11 @@ export function setApiKey(key) {
 
 /** 设置端点与模型（server.js 按用户默认 Key 的服务商注入） */
 export function setEndpoint({ baseUrl, model } = {}) {
-  if (baseUrl) _apiBase = String(baseUrl).replace(/\/+$/, '');
-  if (model) _apiModel = model;
+  if (baseUrl) _apiBase = String(baseUrl).trim().replace(/\/+$/, '').replace(/\/chat\/completions$/, '');
+  if (model !== undefined) _apiModel = model;
 }
+
+setEndpoint({ baseUrl: process.env.DEEPSEEK_BASE_URL, model: process.env.DEEPSEEK_MODEL });
 
 function getApiKey() {
   if (_deepseekApiKey) return _deepseekApiKey;

@@ -29,8 +29,18 @@ const pool = mysql.createPool(DB_CONFIG);
  * 执行查询
  */
 async function query(sql, params) {
-  const [rows] = await pool.execute(sql, params);
-  return rows;
+  try {
+    const [rows] = await pool.execute(sql, params);
+    return rows;
+  } catch (err) {
+    // MySQL 8.4 不接受预处理语句里 LIMIT/OFFSET 的 DOUBLE 参数（1210），
+    // 改用文本协议重发一次；参数仍由 mysql2 转义，不会拼进 SQL。
+    if (err && (err.code === 'ER_WRONG_ARGUMENTS' || err.errno === 1210)) {
+      const [rows] = await pool.query(sql, params);
+      return rows;
+    }
+    throw err;
+  }
 }
 
 /**
