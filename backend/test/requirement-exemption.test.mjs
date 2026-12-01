@@ -101,5 +101,63 @@ t('门禁输出带出豁免清单（供上层使用）', () => {
   assert.ok(/exemptionCodesUnspecified/.test(GATE), '门禁未输出码表未定义标记');
 });
 
+
+/**
+ * 豁免清单必须「零噪声」（2026-12-01，用户指出「基本干净还不够」）
+ *
+ * 噪声在豁免清单里的危害比在别处更大：
+ * 一旦 AES / TTL / Redis / Body / API / NFR 进了清单，
+ * 用例断言 data.AES、data.Body 之类也会被静默放行 ——
+ * 豁免机制反过来成了编造的掩护。
+ */
+t('豁免清单里不得出现技术缩写与章节号', () => {
+  const text = [
+    '可用 ClientSecret 前16位 AES 解密还原为原手机号（推断，待确认）',
+    'accessCode TTL 原文未定义',
+    '数据库/Redis 依赖降级策略需明确',
+    '「Body 必填参数缺失」映射此码为推断',
+    '| API-009 | 授权链路方案（范围待确认）',
+    '| NFR-002 | timestamp 防重放的有效时间窗口数值 | 标注「推断，待确认」',
+    '| FR-013 | 凭证校验接口 | 返回 mobile、uid（推断，待确认）',
+  ].join('\n');
+  const miss = CTX.extractMissingInSource(text);
+  const noise = miss.fields.filter((f) => /^(?:AES|TTL|Redis|Body|API|NFR|FR|DDL|SQL|JSON|URL|MD5)$/i.test(f));
+  assert.deepStrictEqual(noise, [], `豁免清单混入技术缩写：${noise.join(',')}`);
+});
+
+t('豁免清单只收「真的被当字段用过」的名字', () => {
+  const text = [
+    '必填 clawUid、skillId、skillName、devId；skillKey（业务方身份标识）取值原文未定义',
+    '客户端不获得 token（失败提示待确认）',   // token 不是这里的缺失对象
+  ].join('\n');
+  const miss = CTX.extractMissingInSource(text);
+  for (const f of miss.fields) {
+    assert.ok(/[A-Z]|_/.test(f), `收进了可疑的非字段名：${f}`);
+  }
+});
+
+t('豁免清单不收跨逗号的无关名字', () => {
+  const text = 'sign 拼接正确，但返回码表缺失（待确认）';
+  const miss = CTX.extractMissingInSource(text);
+  // sign 与「待确认」之间隔着逗号和别的词，不该被算作缺失项
+  assert.ok(!miss.fields.includes('sign'), `跨逗号误收：${miss.fields.join(',')}`);
+});
+
+t('真实需求文档的豁免清单零噪声（回归基线）', () => {
+  // 用户实测过的两份输入，清单里只能有真字段
+  const ALLOWED_SHAPE = /^[A-Za-z][A-Za-z0-9_]{2,30}$/;
+  const samples = [
+    '必填 clawUid、skillId、skillName、devId；该接口错误码原文未定义',
+    'timestamp 防重放的有效时间窗口数值未定义',
+    'accessCode TTL 原文未定义',
+  ];
+  for (const s of samples) {
+    const miss = CTX.extractMissingInSource(s);
+    for (const f of miss.fields) {
+      assert.ok(ALLOWED_SHAPE.test(f), `清单里出现非字段形态「${f}」（来自：${s}）`);
+    }
+  }
+});
+
 console.log(`\n结果：${pass} 通过 / ${fail} 失败`);
 process.exit(fail ? 1 : 0);

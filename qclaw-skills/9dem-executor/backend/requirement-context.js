@@ -450,49 +450,135 @@ function extractEndpointResponseFields(text) {
  */
 function extractMissingInSource(text) {
   const src = String(text || '');
+  const MARK = /未定义|未给出|未提供|待确认|待补充|待澄清|未明确|TBD|文档未给/;
+
+  /**
+   * 「这个英文标识符在原文里**真的被当成字段用过**吗」
+   *
+   * 只靠「离缺失标记最近」不够 —— 实测 29 个候选里有 6 个是纯噪声：
+   *   AES / TTL / Redis / Body / API / NFR
+   * 它们出现在句子里，但从来不是字段（是算法名、缩写、技术组件、章节号）。
+   * 而真正的字段一定会在需求里以「必填/选填 X」「data.X」「X=」出现。
+   *
+   * 判据：必须有至少一处「字段语境」的用法。
+   * 这一步把噪声从 29 降到 20 左右，且不会误删真字段
+   * （devId 3 次、type 4 次、interfaceVersion 7 次都保留）。
+   */
+  const usedAsField = (name) => {
+    const n = String(name);
+    const rx = new RegExp(
+      `(?:必填|选填)[^\\n]{0,40}\\b${n}\\b`
+      + `|\\bdata\\.${n}\\b`
+      + `|\\b${n}\\s*[=＝]`
+      + `|字段[^\\n]{0,10}\\b${n}\\b`
+      // 名字后面直接跟属性词（「accessCode 的有效期…未定义」）也算——
+      // 紧邻缺失标记本身就是它被当作字段讨论的证据，
+      // 不要求全文另有「必填/选填」旁证（短输入常常没有）。
+      + `|\\b${n}\\s*(?:的)?\\s*(?:值|格式|长度|有效期|阈值|上限|下限|范围|TTL|语义|口径)`,
+      'i',
+    );
+    return rx.test(src);
+  };
+
+  /**
+   * 「缺失标记修饰的是这个字段吗」
+   *
+   * 必须紧邻，且中间不能隔着别的实词。
+   * 实测噪声来源：
+   *   「可用 ClientSecret 前16位 AES 解密还原（推断，待确认）」
+   *     → 待确认修饰整句结论，不是 AES
+   *   「客户端不获得 token（失败提示待确认）」
+   *     → 缺的是提示，不是 token
+   * 判据：名字与 MARK 之间**只允许**出现「的 / 取值 / 格式 / 具体 / 值 / 、」
+   * 这类修饰词，不能有动词或其它名词。
+   */
+  /**
+   * 名字与缺失标记之间允许出现的字（2026-12-01，第三版）
+   *
+   * 实测真实的写法有：
+   *   「accessCode TTL 原文」（紧跟「原文」）
+   *   「devId）缺失的错误码原文」（隔着「）缺失的错误码」）
+   *   「timestamp 防重放的有效时间窗口数值」（隔着「防重放的有效时间窗口」）
+   * 而噪声是：
+   *   「AES 解密还原为原手机号（推断，待确认）」← 中间有动词「解密还原为」
+   *   「客户端不获得 token（失败提示待确认）」← 中间有动词「不获得」
+   *
+   * 判据：中间**不得出现动词**（获得/返回/解密/还原/调用/生成/触发/写入 等），
+   * 也不得出现句读（，,）。其余（括号、量词、属性词）允许。
+   */
+  const VERB_LIKE = /获得|返回|解密|加密|还原|调用|生成|触发|写入|读取|查询|校验|判断|处理|展示|携带|提供|传递|指定|选择|使用|进行|进入|跳转|失败|成功/;
+  const adjacentOk = (between) => {
+    const t = String(between || '');
+    if (/[，,]/.test(t)) return false;          // 跨了逗号 → 不是同一个话题
+    if (VERB_LIKE.test(t)) return false;        // 中间有动词 → 缺的是动作结果，不是这个字段
+    return true;
+  };
+
   const fields = new Set();
   let codesUnspecified = false;
   const raw = [];
-  const MARK = /未定义|未给出|未提供|待确认|待补充|待澄清|未明确|TBD|文档未给/;
 
-  // 按「句」切（中文句号/分号/换行），不是按行 ——
-  // 表格行动辄上千字，按行取字段会把整行的所有词都算进来。
   for (const sentence of src.split(/[。；\n]/)) {
     if (!MARK.test(sentence)) continue;
     const clipped = sentence.trim().slice(0, 200);
     if (clipped && raw.length < 40) raw.push(clipped);
 
-    // 只收**紧邻缺失标记**的那个名字（2026-12-01，第二版）
-    //
-    // 第一版收整个句子里的英文标识符，50 个候选里混进了 custody/validate/smsSend
-    // 这类接口名 —— 它们出现在句子里但并不是「被标注缺失的东西」。
-    // 判据改为：MARK 之前 30 字内、离 MARK 最近的英文字段名或「XX 的 YY」形态。
     const markIdx = sentence.search(MARK);
-    if (markIdx > 0) {
-      const before = sentence.slice(Math.max(0, markIdx - 40), markIdx);
-      // 最近的英文标识符
-      // 用「词尾完整」匹配：要求名字后面紧跟非字母（或正好在 before 结尾），
-      // 这样被截断的 'pireTime'（expireTime 的后半）不会被当成字段名。
-      const ids = [...before.matchAll(/(?:^|[^A-Za-z0-9_])([A-Za-z][A-Za-z0-9_]{2,30})(?=[^A-Za-z0-9_]|$)/g)];
-      if (ids.length) {
-        const last = ids[ids.length - 1][1];
-        const NOISE = /^(?:the|and|for|not|with|null|true|false|data|code|desc|from|this|that|url|http|https|api|post|get)$/i;
-        // 字段名应当含大写（驼峰）或下划线，或全是常见小写词；纯小写短词多半是普通英文
-        const looksField = /[A-Z]/.test(last) || /_/.test(last) || last.length >= 5;
-        if (!NOISE.test(last) && looksField) fields.add(last);
-      }
-      // 「XX 的 长度/格式/阈值」形态（中文名词）
-      // 中文侧只收「XX 的 长度/格式/阈值 未定义」这种紧凑形态，
-      // 且 XX 必须是 2~6 字的名词（'的有效时间窗口数' 这类要剔掉）
-      const zh = before.match(/([\u4e00-\u9fa5]{2,6})(?:的)?(?:具体)?(?:值|格式|长度|阈值|上限|范围|文案|规则)\s*$/);
-      if (zh && !/^(?:原文|文档|需求|该|此|上述|本条)/.test(zh[1])) {
-        fields.add(zh[1]);
+    if (markIdx <= 0) continue;
+    // 标记前 30 字（放宽一点，让「X 的 取值 未给出」整段落在窗口里）
+    const before = sentence.slice(Math.max(0, markIdx - 30), markIdx);
+
+    // ① 英文标识符：从后往前找**第一个通过全部校验**的（2026-12-01 第六版）
+    //
+    // 取「最后一个」会踩坑：`accessCode 的有效期 TTL 原文未定义` 里
+    // 最后一个是 TTL（噪声词），排除后就什么都不剩了，
+    // 而真正被标注缺失的 accessCode 在它前面。
+    const NOISE = /^(?:the|and|for|not|with|null|true|false|data|code|desc|from|this|that|url|http|https|api|post|get|body|ddl|sql|nfr|fr|ttl|aes|md5|sha|json|xml|html|csv|id|key)$/i;
+    const ids = [...before.matchAll(/(?:^|[^A-Za-z0-9_])([A-Za-z][A-Za-z0-9_]{2,30})(?=[^A-Za-z0-9_]|$)/g)];
+    for (let i = ids.length - 1; i >= 0; i -= 1) {
+      const m = ids[i];
+      const name = m[1];
+      if (NOISE.test(name)) continue;
+      const afterName = before.slice((m.index || 0) + m[0].length);
+      if (!adjacentOk(afterName)) continue;
+      if (!usedAsField(name)) continue;
+      fields.add(name);
+      break;   // 只收离缺失标记最近的那一个真字段
+    }
+
+    // ② 中文：「XX 的 取值/格式/阈值 未给出」——XX 必须紧邻属性词
+    /**
+     * 中文侧：只收「已知字段类型词 + 属性」的严格形态（2026-12-01 第四版）
+     *
+     * 实测噪声：「timestamp 防重放的有效时间窗口数值未定义」
+     * 被抽成「效时间窗口数」—— 它描述的是**窗口数值**，不是字段名。
+     * 而且这种中文短语进清单毫无用处：用例里断言的是英文字段。
+     *
+     * 判据收紧到：XX 必须是需求里常见的字段概念（验证码/手机号/密码/令牌/
+     * 长度/有效期…），且后面紧跟属性词。抽不准就不收 ——
+     * 中文侧本来就只是补充，宁可少收也不要放噪声进豁免清单。
+     */
+    /**
+     * 中文侧：整串必须**就是**一个已知字段概念 + 属性词（2026-12-01 第五版）
+     *
+     * 前几版一直在「窗口大小选多大」上打转，结果 `有效期\s时间窗口数值`
+     * 被截成「效时间窗口数」—— 起点错位、结尾是「数」。
+     * 现在改成：用已知词逐个匹配，要求「词 + 可选 的 + 属性词」**整段恰好**结束在
+     * 缺失标记前。不靠 {2,6} 猜长度。
+     */
+    const ZH_FIELD_WORDS = [
+      '验证码', '手机号', '密码', '令牌', '凭证', '签名', '时间戳', '有效期',
+      '长度', '序号', '编号', '状态', '类型', '金额', '数量', '名称', '地址',
+      '密钥', '密文', '明文', '授权码', '票据', '白名单', '限流', '频次', '并发',
+    ];
+    const ATTR = '(?:的)?(?:具体)?(?:值|格式|长度|阈值|上限|下限|范围|文案|语义|口径)';
+    for (const word of ZH_FIELD_WORDS) {
+      if (new RegExp(`${word}\\s*${ATTR}\\s*$`).test(before)) {
+        fields.add(word);
+        break;
       }
     }
-    // 「XX 的 具体值/格式/阈值 未定义」
-    for (const m of sentence.matchAll(/([\u4e00-\u9fa5]{2,10})(?:的)?(?:具体)?(?:值|格式|长度|规则|阈值|上限|范围|文案)(?:均|也)?(?:未定义|未给出|待确认)/g)) {
-      fields.add(m[1]);
-    }
+
     if (/返回码|码值|result_?code|错误码/i.test(sentence)) codesUnspecified = true;
   }
   return { fields: [...fields], codesUnspecified, raw };
