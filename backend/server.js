@@ -13136,6 +13136,24 @@ async function enrichInputWithRecentContext(agentId, taskInput, userId, currentT
   if (UUID_PATTERN.test(input)) { UUID_PATTERN.lastIndex = 0; return null; }
   UUID_PATTERN.lastIndex = 0;
 
+  /**
+   * 自带素材的任务不做「续做」注入（2026-12-01）
+   *
+   * 实测事故：用户上传《算力大作战》需求文档要求做需求分析，
+   * 上一轮刚跑过《托管系统技术方案》。系统把输入判成「续做指令」，
+   * 把上一份任务的需求原文（13940 字）注入，模型于是分析**托管系统**，
+   * 审核判 4 个 blocker「基准错配、分析对象错误」。
+   *
+   * 两条判据各自都够：
+   *   ① 输入里已有【用户上传的文档内容】——用户自带材料，
+   *      以材料为准，任何"上一份"都不该掺进来；
+   *   ② 输入里带**内部修复指南**标记——那是重试时系统自己拼上去的
+   *      （里面有「不要重写整份交付物」这类字样，会误命中改稿词表），
+   *      不是用户说的「继续」，同样不能据此注入上文。
+   */
+  if (/【用户上传的文档内容】/.test(input)) return null;
+  if (/本轮需要修正的问题|修改范围约束|【任务】下面是一份已经通过确定性质量门禁的交付物/.test(input)) return null;
+
   // 是不是「指代上一份产出」的指令（2026-11-25 改为按内容语义判断）
   //
   // 原来这里有两个长度门槛，都属于「用长度代替语义」的错法：
@@ -14186,7 +14204,19 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
     (taskId && tasks.has(taskId) && tasks.get(taskId).workflowId) ||
     (taskId && taskId.split('-').length > 5 && taskId.split('-').slice(0, 5).join('-')) ||
     null;
-  const histKey = userId ? `${userId}:${agentId}` : null;
+  /**
+   * 自带素材的任务不加载同用户同智能体的历史对话（2026-12-01）
+   *
+   * ConvHistory 的键是 `user:agent`，跨会话共享。实测事故：
+   * 先跑《托管系统》需求分析，再上传《算力大作战》做需求分析 ——
+   * 同一个智能体，于是把上一份的 8 条历史一起喂进去，
+   * 模型顺着上文继续写托管系统，审核判 4 个 blocker「基准错配」。
+   *
+   * 判据：本次输入自带【用户上传的文档内容】时，材料就是唯一基准，
+   * 历史只会把上一份文档的结论带偏。
+   */
+  const inputIsSelfContained = /【用户上传的文档内容】/.test(String(taskInput || ''));
+  const histKey = userId && !inputIsSelfContained ? `${userId}:${agentId}` : null;
   let conversationMessages = null;
   if (userId && histKey) {
     // V2 进库:Map 未命中则从 DB 加载(首次访问某 user+agent 时触发)
