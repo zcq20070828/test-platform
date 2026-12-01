@@ -319,10 +319,30 @@ t('未处理事件的兜底文案不再拼 JSON', () => {
   assert.ok(/收到事件/.test(block), '兜底文案缺失')
 })
 
-t('完整 JSON 仍作为可下载交付物保留（不丢审计依据）', () => {
-  const block = STORE.slice(STORE.indexOf("case 'reviewer_completed'"), STORE.indexOf("case 'task_completed'"));
-  assert.ok(/name: '审核结果\.json'/.test(block), '审核 JSON 交付物被删了');
-});
+t('审核原始 JSON 不进对话面板，但审计依据必须另有存放', () => {
+  // 2026-12-01 改：这条原先是「完整 JSON 作为可下载交付物保留」，
+  // 断言 reviewer_completed 里必须有 name:'审核结果.json' 的卡片。
+  //
+  // 实测任务 f6dedead 证明那个做法是错的：每轮 3 个审核员各挂一张，
+  // 两轮 6 张卡片把真正的交付物（md/docx/xlsx）挤出视野，
+  // 用户看到的就是「输出完重试的结果就没动静了」。
+  //
+  // 但「不丢审计依据」的诉求必须继续守住，只是落点换到别处：
+  //   · 后端 task_review_results 表按 (task_id, reviewer, attempt) 落 output 全文
+  //   · 任务详情页「AI质量审核结果」区块渲染它
+  // 所以这里断言两件事：对话流里不再挂卡片 + 后端确实把审核输出落库。
+  const start = STORE.indexOf("case 'reviewer_completed':\n")
+  assert.ok(start > 0, '找不到实时链路的 reviewer_completed 分支')
+  const block = STORE.slice(start, STORE.indexOf("case 'task_completed'", start))
+  assert.ok(!/name: '审核结果\.json'/.test(block),
+    '对话面板又挂上了审核 JSON 卡片（会挤掉真正的交付物）')
+  assert.ok(/artifacts: undefined/.test(block), '应显式不挂 artifacts')
+
+  // 审计依据：后端必须把审核输出落库
+  const SERVER = fs.readFileSync(path.join(ROOT, 'backend', 'server.js'), 'utf8')
+  assert.ok(/task_review_results/.test(SERVER),
+    '后端没有把审核结果落库，审计依据就真丢了')
+})
 
 console.log(`\n结果：${pass} 通过 / ${fail} 失败`);
 process.exit(fail ? 1 : 0);

@@ -127,5 +127,34 @@ t('setActiveSessionId 的依赖必须声明在 resetUserState 之前（TDZ 防�
   assert.ok(idxRef < idxReset, 'activeSessionId 声明在 resetUserState 之后，会 TDZ');
 });
 
+// ---- 审核员的原始 JSON 不得冒充用户交付物 ----
+
+/** 取实时链路 reviewer_completed 分支（区别于时间线重放那份，后者带 `{` 且不挂 artifacts） */
+function realtimeReviewerBody() {
+  const marker = "case 'reviewer_completed':\n";
+  const start = STORE.indexOf(marker);
+  assert.ok(start > 0, '找不到实时链路的 reviewer_completed 分支');
+  const nextCase = STORE.indexOf("case 'task_completed'", start);
+  assert.ok(nextCase > start, '找不到分支结束位置');
+  return STORE.slice(start, nextCase);
+}
+
+t('reviewer_completed 不再把原始 JSON 挂成「审核结果.json」交付物', () => {
+  // 实测 f6dedead：每轮 3 个审核员各挂一张「审核结果.json」卡片，
+  // 两轮就是 6 张，把真正的 md/docx/xlsx 挤出视野，
+  // 用户看到的就是「输出完重试的结果就没动静了」。
+  assert.ok(!/name: '审核结果\.json'/.test(STORE),
+    'reviewer_completed 仍在把审核 JSON 当交付物卡片');
+  const body = realtimeReviewerBody();
+  assert.ok(/artifacts: undefined/.test(body),
+    'reviewer_completed 应显式不挂 artifacts');
+});
+
+t('审核意见仍以自然语言留在正文里（不能为了去卡片把信息也删了）', () => {
+  const body = realtimeReviewerBody();
+  assert.ok(/summarizeReviewOutput/.test(body),
+    'reviewer_completed 丢失了审核意见的自然语言摘要');
+});
+
 console.log(`\n结果：${pass} 通过 / ${fail} 失败`);
 process.exit(fail ? 1 : 0);
