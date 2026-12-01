@@ -36,9 +36,18 @@ function extractSuccessCode(text) {
   const src = String(text || '');
   if (!src) return null;
 
-  // 明确写了「成功码」的，优先级最高：它一定是业务码
-  const labeled = src.match(/(?:成功码|成功返回码|成功\s*code|业务成功码)[^\d]{0,12}(\d{3,8})/i);
-  if (labeled) return { code: labeled[1], field: '业务成功码' };
+  // 明确写了「成功码」的，优先级最高：它一定是业务码。
+  //
+  // 但必须先排除否定用法（2026-12-01）：
+  // 实测「解密失败返回**非成功码**（103308 或待定码）」里，
+  // 「成功码」三字被「非」否定，正则却照样抓到了 103308，
+  // 于是全局成功码被判成解密失败码，40 条自动补强的断言正负颠倒。
+  const labeledRe = /(?:成功码|成功返回码|业务成功码)[^\d]{0,12}(\d{3,8})/gi;
+  for (const m of src.matchAll(labeledRe)) {
+    const before = src.slice(Math.max(0, m.index - 6), m.index);
+    if (/非|不是|并非|错误|失败/.test(before)) continue;   // 「非成功码（103308）」不算
+    return { code: m[1], field: '业务成功码' };
+  }
 
   // resultcode / resultCode / code 后面跟数字（引号可有可无）
   // 只认 4 位以上：3 位多半是 HTTP 状态码或行内编号
@@ -53,18 +62,52 @@ function extractSuccessCode(text) {
   }
   if (!candidates.length) return null;
 
-  // 同一个值出现多次 → 很可能就是全局成功码
+  /**
+   * 选成功码：按**上下文语义**打分，不能只看频次（2026-12-01）
+   *
+   * 实测事故：托管系统需求分析报告里 103308（解密失败码）出现次数最多，
+   * 于是被判成"全局成功码"，导致所有自动补强的断言都写成
+   * 「业务成功码 103308」—— 约 40 条用例的正负判定被整体倒置，
+   * 审核判「把解密失败码当成功码」。
+   *
+   * 判据：看码值前后各 30 字里有没有成功/失败语义词；
+   * 成功 +3、失败 -3，取分数最高者；全为负分时**不猜**，直接返回 null，
+   * 让调用方降级为「返回业务成功码」这种中性表述。
+   */
+  const scoreOf = (code) => {
+    let score = 0;
+    // 只看**码值之前**的语义词：表格行里「成功」和「失败」往往同现，
+    // 两侧都看会把两种信号叠加成 0 或互相抵消，实测仍选错。
+    for (const m of src.matchAll(new RegExp(`([^\\n]{0,32})${code}`, 'g'))) {
+      // 先剥掉紧邻的字段名前缀（resultCode= / code:），否则它会把
+      // 「合法…→ resultCode=」这类语义词挤出匹配窗口
+      const before = m[1].replace(/(?:result_?code|statusCode|code)\s*[=:：]\s*$/i, '');
+      if (/(?:成功|正确|通过|合法|有效)[^。；|\n]{0,20}$/.test(before)) score += 3;
+      if (/(?:失败|错误|不合法|非法|异常|超时|不能为空|解密失败|校验失败|拒绝)[^。；|\n]{0,20}$/.test(before)) score -= 3;
+    }
+    return score;
+  };
   const freq = new Map();
-  for (const c of candidates) freq.set(c.code, (freq.get(c.code) || 0) + 1);
-  const sorted = [...freq.entries()].sort((a, b) => b[1] - a[1]);
-  const top = sorted[0];
+  for (const c of candidates) {
+    const f = freq.get(c.code) || { code: c.code, count: 0 };
+    f.count += 1;
+    freq.set(c.code, f);
+  }
+  const ranked = [...freq.values()]
+    .map((x) => ({ ...x, score: scoreOf(x.code) }))
+    .sort((a, b) => (b.score - a.score) || (b.count - a.count));
+  const top = ranked[0];
+  if (!top || top.score <= 0) {
+    // 分不出成功/失败 → 不编一个，交给调用方降级
+    return null;
+  }
 
   // 只有 1 个候选且只出现 1 次时也接受：需求只定义了一个码
-  const fieldMatch = top && candidates.find((c) => c.code === top[0]);
+  const fieldMatch = candidates.find((c) => c.code === top.code);
   const fieldName = fieldMatch
     ? (/result_?code/i.test(fieldMatch.raw) ? 'resultcode' : 'code')
     : '业务成功码';
-  return { code: top[0], field: fieldName };
+  return { code: top.code, field: fieldName };
 }
 
 /**

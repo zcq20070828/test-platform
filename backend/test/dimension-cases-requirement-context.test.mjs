@@ -931,5 +931,27 @@ t('接口码值校验不误伤端口/时间戳/错误码', () => {
   assert.deepStrictEqual(ids, ['P5'], `误报/漏报：${ids.join(',')}`);
 });
 
+
+// 实测任务 1ab07e4c：「解密失败返回**非成功码**（103308 或待定码）」
+// 里的「成功码」被「非」否定，正则却抓到 103308，
+// 导致全局成功码被判成解密失败码，约 40 条自动补强的断言正负颠倒。
+t('否定用法「非成功码（103308）」不被当成成功码', () => {
+  const ctxLocal = require(path.join(SKILL, 'requirement-context.js'));
+  const text = [
+    '① 合法入参且无绑定记录 → resultCode=103000、desc="成功"',
+    '② 解密失败返回非成功码（103308 或待定码）',
+    '③ 签名错误 → 返回 103101（码表定义）',
+  ].join('\n');
+  const sc = ctxLocal.extractSuccessCode(text);
+  assert.ok(sc, '没有提取到成功码');
+  assert.strictEqual(sc.code, '103000', `取错成功码：${sc.code}`);
+});
+
+t('分不出成功/失败时不猜（返回 null 走中性表述）', () => {
+  const ctxLocal = require(path.join(SKILL, 'requirement-context.js'));
+  const sc = ctxLocal.extractSuccessCode('接口返回 103308。接口返回 103101。接口返回 130082。');
+  assert.strictEqual(sc, null, `低置信度时仍给了码：${sc && sc.code}`);
+});
+
 console.log(`\n结果：${passed} 通过 / ${failed} 失败`);
 process.exit(failed ? 1 : 0);
