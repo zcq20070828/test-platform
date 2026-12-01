@@ -109,6 +109,8 @@ function makeCase(methodKey, data) {
 function attachEndpoint(caseObj, fieldEndpointMap, field) {
   if (!caseObj || !fieldEndpointMap || typeof fieldEndpointMap !== 'object') return caseObj;
   const ep = fieldEndpointMap[field];
+  // OPTIONS/HEAD 是协议预检，不是被测业务接口（2026-12-01）
+  if (ep && ep.method && /^(?:OPTIONS|HEAD)$/i.test(ep.method)) return caseObj;
   if (ep && ep.path) caseObj.endpoint = { method: ep.method || '', path: ep.path };
   return caseObj;
 }

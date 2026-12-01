@@ -1435,15 +1435,37 @@ export function checkCaseDataConsistency(cases) {
   if (!list.length) return { ...empty, skipped: 'no-cases' };
 
   // 从一段文本里抽 `field=VALUE`，VALUE 必须是带数字的标识符型取值
+  /**
+   * 从一段文本里抽 `field=VALUE`
+   *
+   * 2026-12-01 扩展：原来要求「VALUE 必须含数字」，
+   * 于是「输入 64 个 a、步骤 64 个 s」这类**纯字母的长度构造**全被跳过 ——
+   * 而审核判的正是这类（TC-006/TC-009/TC-011）。
+   * 现在也收「长度 ≥ 6 的连续串」（纯字母/纯数字/混合），
+   * 因为它们同样能被跨处比对出不一致。
+   */
   const extractAssignments = (text) => {
     const map = new Map();
-    for (const m of String(text || '').matchAll(/([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]{1,24})\s*[=:：]\s*["“']?([A-Za-z0-9_\-]{3,40})["”']?/g)) {
-      const field = m[1].toLowerCase();
-      const value = m[2];
-      if (!/\d/.test(value)) continue;            // 纯文字取值不比对
-      if (/^(?:true|false|null|undefined)$/i.test(value)) continue;
-      if (!map.has(field)) map.set(field, new Set());
-      map.get(field).add(value);
+    const push = (field, value) => {
+      // 剥掉紧邻的动词前缀（2026-12-01）：
+      // 步骤里常写「传描述="sss"」「设置 clawUid=CU1」「取 timestamp=xxx」，
+      // 不剥就会得到「传描述」这种字段名，与输入列的「描述」对不上，
+      // 三处比对直接空转（实测 TC-009 因此漏判）。
+      const f = String(field)
+        .replace(/^(?:传|传入|传递|设置|置为|取|使用|携带|带上|修改为|改为|填|填写|输入|发送|提交|请求)/, '')
+        .toLowerCase();
+      if (/^(?:true|false|null|undefined)$/i.test(value)) return;
+      if (!map.has(f)) map.set(f, new Set());
+      map.get(f).add(value);
+    };
+    const src = String(text || '');
+    // ① 带数字的标识符型取值（ID/码值/时间戳）
+    for (const m of src.matchAll(/([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]{1,24})\s*[=:：]\s*["“']?([A-Za-z0-9_\-]{3,40})["”']?/g)) {
+      if (/\d/.test(m[2])) push(m[1], m[2]);
+    }
+    // ② 引号包裹的长串（长度构造、密文、长描述），无论含不含数字
+    for (const m of src.matchAll(/([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]{1,24})\s*[=:：]\s*["“']([^"”']{6,120})["”']/g)) {
+      push(m[1], m[2]);
     }
     return map;
   };
@@ -1454,23 +1476,56 @@ export function checkCaseDataConsistency(cases) {
     const pre = extractAssignments(c.precondition);
     const input = extractAssignments(c.input);
     const steps = extractAssignments(c.steps);
-    if (!pre.size) continue;
+
+    /**
+     * 三处两两比对（2026-12-01 扩展）
+     *
+     * 原来只比「前置 vs 步骤/输入」，且 `if (!pre.size) continue` 直接跳过 ——
+     * 而实测大量用例的前置条件都是「系统已部署」这类通用模板，
+     * 于是这条检查对它们完全空转。
+     * 审核判的真实缺陷：「TC-006 输入 64 位串、步骤改成 64 个 'a'」
+     * 「TC-009 输入 128 个『邮』、步骤 128 个 's'」全都漏掉了。
+     *
+     * 现在：前置/输入/步骤 三处两两比对，任意一处有值、另两处给了不同值就判。
+     */
+    const sources = [
+      { name: '前置条件', map: pre },
+      { name: '输入数据', map: input },
+      { name: '执行步骤', map: steps },
+    ].filter((x) => x.map.size > 0);
+    if (sources.length < 2) continue;
     checked += 1;
 
     const conflicts = [];
-    for (const [field, preVals] of pre) {
-      // 只比对「步骤/输入里也给了同一个字段」的情形
-      const other = new Set([...(steps.get(field) || []), ...(input.get(field) || [])]);
-      if (!other.size) continue;
-      const overlap = [...preVals].some((v) => other.has(v));
-      if (overlap) continue;   // 至少有一个共同取值，视为一致（多数据集用例正常）
-      conflicts.push(`${field}（前置 ${[...preVals].slice(0, 2).join('/')} vs 步骤 ${[...other].slice(0, 2).join('/')}）`);
+    const fields = new Set();
+    for (const src of sources) for (const f of src.map.keys()) fields.add(f);
+
+    for (const field of fields) {
+      const holders = sources.filter((src) => src.map.has(field));
+      if (holders.length < 2) continue;
+      // 只要任意两处存在「完全不相交」的取值集合，就说明数据对不上
+      const sets = holders.map((h) => ({ name: h.name, vals: [...h.map.get(field)] }));
+      let disjointPair = null;
+      for (let i = 0; i < sets.length && !disjointPair; i += 1) {
+        for (let j = i + 1; j < sets.length; j += 1) {
+          const a = new Set(sets[i].vals);
+          const b = new Set(sets[j].vals);
+          const overlap = [...a].some((v) => b.has(v));
+          if (!overlap) { disjointPair = [sets[i], sets[j]]; break; }
+        }
+      }
+      if (disjointPair) {
+        conflicts.push(
+          `${field}（${disjointPair[0].name} ${disjointPair[0].vals.slice(0, 2).join('/')}`
+          + ` vs ${disjointPair[1].name} ${disjointPair[1].vals.slice(0, 2).join('/')}）`,
+        );
+      }
     }
     if (conflicts.length) {
       violations.push({
         id: c.id || '',
         conflicts,
-        detail: `${c.id || ''} 前置条件与执行步骤的数据不一致：${conflicts.slice(0, 2).join('；')}`,
+        detail: `${c.id || ''} 三处声明数据不一致：${conflicts.slice(0, 2).join('；')}`,
       });
     }
   }
@@ -1725,6 +1780,131 @@ export function checkCodeConsistencyPerEndpoint(cases) {
   };
 }
 
+/**
+ * 边界用例的「档位」必须真对应不同输入（2026-12-01）
+ *
+ * 实测任务 7c520ec3 审核判：
+ *   「DC-041 clawUid maxLength(64) 与 maxLength+1(65) 两条输入字符串完全相同，
+ *     长度边界未真正构造」
+ *   「DC-009/DC-017/DC-052 边界『超限』输入与合法输入完全相同
+ *     （如 skillName 均取 64 字符串），同一输入给出相反预期」
+ * 这类用例名字写着「边界」，实际只测了一个点，等于漏测。
+ *
+ * 判据：同一字段的边界用例里，名称标了不同档位（min/max/min±1/max±1/N 字符）
+ * 的，输入值必须不同；若两个不同档位给出**逐字相同**的输入 → 判缺陷。
+ *
+ * @param {Array} cases
+ * @returns {{total:number, groups:number, violations:Array, overLimit:boolean}}
+ */
+export function checkBoundaryInputsDistinct(cases) {
+  const list = Array.isArray(cases) ? cases : [];
+  const empty = { total: 0, groups: 0, violations: [], overLimit: false };
+  if (!list.length) return { ...empty, skipped: 'no-cases' };
+
+  // 从用例名里提取「字段 + 档位」
+  // 交替分支必须「长的在前」（2026-12-01）
+  //
+  // 原来把 maxLength 排在 maxLength\+1 前面，正则取第一个能匹配的，
+  // 于是「maxLength+1」被截成「maxLength」，两条不同档位被归成同一档，
+  // 判重直接空转（实测 groups=0）。
+  const TIER = '(maxLength\\+1|maxLength-1|maxLength|minLength\\+1|minLength-1|minLength|max\\+1|max-1|max|min\\+1|min-1|min|超长|过短|过长|超限|空值)';
+  const byField = new Map(); // field -> Map(tier -> [{id, input}])
+
+  for (const c of list) {
+    const name = String(c.name || '');
+    if (!new RegExp(`边界|${TIER}`).test(name)) continue;
+    const m = name.match(new RegExp(`(?:边界值?-)?([A-Za-z_\\u4e00-\\u9fa5][\\w\\u4e00-\\u9fa5]{1,24})[-－]${TIER}`))
+      || name.match(new RegExp(`([A-Za-z_\\u4e00-\\u9fa5][\\w\\u4e00-\\u9fa5]{1,24})[（(]${TIER}`));
+    if (!m) continue;
+    const field = m[1].replace(/^(?:边界值|边界)/, '').toLowerCase();
+    const tier = m[2];
+    if (!field || field.length < 2) continue;
+    const input = String(c.input || '').trim();
+    if (!input) continue;
+    if (!byField.has(field)) byField.set(field, new Map());
+    const tiers = byField.get(field);
+    if (!tiers.has(tier)) tiers.set(tier, []);
+    tiers.get(tier).push({ id: c.id || '', input });
+  }
+
+  const violations = [];
+  let groups = 0;
+  for (const [field, tiers] of byField) {
+    if (tiers.size < 2) continue;
+    groups += 1;
+    /**
+     * 不同档位之间，输入值不得逐字相同
+     *
+     * 但「minLength-1」与「空值」本来就会给出同一个空串 ——
+     * 空串既是「长度 0」也是「空值」，语义重叠是合理的，不能算缺陷。
+     * 同理 min-1 与 min 在 min=0 时也相同。
+     * 只判「两个**非空**档位给出同一个非空值」这种实打实的漏测。
+     */
+    const EMPTY_LIKE = /^\s*(?:[A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5.]*\s*=\s*)?["“']{2}["”']?\s*$/;
+    const isEffectivelyEmpty = (v) => EMPTY_LIKE.test(String(v)) || /=\s*(?:null|undefined)\s*$/i.test(String(v))
+      || /""|''/.test(String(v));
+
+    const entries = [...tiers.entries()];
+    const dupes = [];
+    for (let i = 0; i < entries.length; i += 1) {
+      for (let j = i + 1; j < entries.length; j += 1) {
+        const [tierA, listA] = entries[i];
+        const [tierB, listB] = entries[j];
+        const same = listA.some((a) => listB.some((b) =>
+          a.input === b.input && !isEffectivelyEmpty(a.input)));
+        if (same) {
+          const sample = listA[0];
+          dupes.push(`${tierA} 与 ${tierB} 输入相同（${sample.input.slice(0, 30)}）`);
+        }
+      }
+    }
+    if (dupes.length) {
+      violations.push({
+        field,
+        detail: `${field} 的边界档位没有真正区分：${dupes.slice(0, 2).join('；')}`,
+      });
+    }
+  }
+  return { total: list.length, groups, violations, overLimit: violations.length > 0 };
+}
+
+/**
+ * 用例不得把协议预检方法当作被测接口（2026-12-01）
+ *
+ * 实测任务 7c520ec3 审核判：
+ *   「约 40 条字段长度用例统一调用 OPTIONS /custody/getAuthUrlInfo，
+ *     clawUid/skillName/creditToken/password 等字段归属接口与信号全错」
+ *   「TM-004 断言打到 OPTIONS 预检接口」
+ * OPTIONS/HEAD 是 CORS 预检与元信息查询，不承载业务语义，
+ * 对它们断言业务码/字段必然是错的。
+ *
+ * @param {Array} cases
+ * @returns {{total:number, checked:number, violations:Array, overLimit:boolean}}
+ */
+export function checkNoPreflightEndpoints(cases) {
+  const list = Array.isArray(cases) ? cases : [];
+  const empty = { total: 0, checked: 0, violations: [], overLimit: false };
+  if (!list.length) return { ...empty, skipped: 'no-cases' };
+
+  const violations = [];
+  let checked = 0;
+  for (const c of list) {
+    const steps = String(c.steps || '');
+    if (!steps) continue;
+    checked += 1;
+    const hit = steps.match(/\b(OPTIONS|HEAD)\s+(\/[\w\-./{}$:]+)/i);
+    if (hit) {
+      violations.push({
+        id: c.id || '',
+        method: hit[1].toUpperCase(),
+        path: hit[2],
+        detail: `${c.id || ''} 对 ${hit[1].toUpperCase()} ${hit[2]} 断言业务结果——预检请求不承载业务语义`,
+      });
+    }
+  }
+  return { total: list.length, checked, violations, overLimit: violations.length > 0 };
+}
+
 export function checkDeliverable(text, options = {}) {
   const minRate = Number(options.minUsabilityRate ?? 0.85);
   const original = String(options.originalInput || '');
@@ -1892,6 +2072,14 @@ export function checkDeliverable(text, options = {}) {
   const codeConsistency = checkCodeConsistencyPerEndpoint(cases);
   const codeConsistencyPass = !codeConsistency.overLimit;
 
+  // ⑩ 边界档位必须真对应不同输入（2026-12-01）
+  const boundaryDistinct = checkBoundaryInputsDistinct(cases);
+  const boundaryDistinctPass = !boundaryDistinct.overLimit;
+
+  // ⑪ 不得把 OPTIONS/HEAD 预检当作被测接口（2026-12-01）
+  const preflight = checkNoPreflightEndpoints(cases);
+  const preflightPass = !preflight.overLimit;
+
   const fabrication = {
     quantityIssues,
     quantityPass,
@@ -1948,11 +2136,19 @@ export function checkDeliverable(text, options = {}) {
     codeConsistencyViolations: codeConsistency.violations,
     codeConsistencySamples: (codeConsistency.violations || []).slice(0, 6).map((v) => v.detail),
     codeConsistencyPass,
+    boundaryDistinctGroups: boundaryDistinct.groups,
+    boundaryDistinctViolations: boundaryDistinct.violations,
+    boundaryDistinctSamples: (boundaryDistinct.violations || []).slice(0, 6).map((v) => v.detail),
+    boundaryDistinctPass,
+    preflightViolations: preflight.violations,
+    preflightSamples: (preflight.violations || []).slice(0, 6).map((v) => v.detail),
+    preflightPass,
   };
 
   const pass = usabilityPass && dimensionPass && quantityPass && inventionPass && constraintPass
     && declaredTotalPass && traceabilityPass && assertionPass && dbObjectPass && endpointCodePass
-    && dataConsistencyPass && responseFieldPass && formatSelfPass && codeConsistencyPass;
+    && dataConsistencyPass && responseFieldPass && formatSelfPass && codeConsistencyPass
+    && boundaryDistinctPass && preflightPass;
 
   return {
     applicable: true,

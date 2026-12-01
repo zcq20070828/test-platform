@@ -161,7 +161,14 @@ function extractEndpoints(text) {
   const src = String(text || '');
   const eps = [];
   const seen = new Set();
-  const re = /\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\/[\w\-./{}$:]+)/gi;
+  /**
+   * 只收业务方法（2026-12-01）
+   *
+   * 实测任务 7c520ec3：约 40 条字段长度用例统一调用
+   * `OPTIONS /custody/getAuthUrlInfo` —— OPTIONS/HEAD 是协议预检，
+   * 不是被测业务接口；把它们当接口会生成「对预检请求断言业务码」这类无意义用例。
+   */
+  const re = /\b(GET|POST|PUT|PATCH|DELETE)\s+(\/[\w\-./{}$:]+)/gi;
   for (const m of src.matchAll(re)) {
     const key = `${m[1].toUpperCase()} ${m[2]}`;
     if (seen.has(key)) continue;

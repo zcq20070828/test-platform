@@ -1158,5 +1158,89 @@ t('带分项括号的统计也要校正', () => {
   assert.ok(/14/.test(r2.text), '误改业务计数');
 });
 
+
+// 实测任务 7c520ec3 审核判的三类真实缺陷，都属「确定性可判但当时漏了」。
+
+t('输入数据与执行步骤不一致能被判出（原来只比前置 vs 步骤）', () => {
+  const gate = require(path.join(BACKEND, 'lib', 'case-quality-gate.js'));
+  const a64 = 'a'.repeat(64);
+  const cases = [
+    { id: 'TC-006', precondition: '系统已部署', input: `clawUid="${a64}"`, steps: `传 clawUid="${'b'.repeat(64)}"` },
+    { id: 'TC-009', precondition: '系统已部署', input: `描述="${'邮'.repeat(8)}"`, steps: `传描述="${'s'.repeat(8)}"` },
+    { id: 'OK-1', precondition: 'clawUid=CU1001 已绑定', input: 'clawUid=CU1001', steps: '传 clawUid=CU1001' },
+  ];
+  const r = gate.checkCaseDataConsistency(cases);
+  const ids = r.violations.map((v) => v.id).sort();
+  assert.deepStrictEqual(ids, ['TC-006', 'TC-009'], `误报/漏报：${ids.join(',')}`);
+  assert.ok(!ids.includes('OK-1'), '三处一致的用例被误判');
+});
+
+t('纯字母/中文的长串取值也参与比对（原来只认含数字的）', () => {
+  const gate = require(path.join(BACKEND, 'lib', 'case-quality-gate.js'));
+  const r = gate.checkCaseDataConsistency([
+    { id: 'L1', input: `clawUid="${'x'.repeat(20)}"`, steps: `传 clawUid="${'y'.repeat(20)}"` },
+  ]);
+  assert.strictEqual(r.violations.length, 1, '纯字母长度串没被比对');
+});
+
+// 「clawUid maxLength(64) 与 maxLength+1(65) 输入完全相同，边界未真正构造」
+t('边界档位给出同一输入能被判出', () => {
+  const gate = require(path.join(BACKEND, 'lib', 'case-quality-gate.js'));
+  const a64 = 'a'.repeat(64);
+  const r = gate.checkBoundaryInputsDistinct([
+    { id: 'DC-041', name: '边界值-clawUid-maxLength(64字符)', input: `clawUid="${a64}"` },
+    { id: 'DC-042', name: '边界值-clawUid-maxLength+1(65字符)', input: `clawUid="${a64}"` },
+  ]);
+  assert.strictEqual(r.violations.length, 1, '同值边界未判出');
+  assert.ok(/maxLength/.test(r.violations[0].detail), '未指出具体档位');
+});
+
+t('交替分支按长优先（maxLength+1 不能被截成 maxLength）', () => {
+  // 这条是上面那个检查曾静默空转的根因：交替顺序错了 → 两档归一档 → groups=0
+  const gate = fs.readFileSync(path.join(BACKEND, 'lib', 'case-quality-gate.js'), 'utf8');
+  const m = gate.match(/const TIER = '((?:[^']|\\.)*)'/);
+  assert.ok(m, '找不到 TIER 定义');
+  const tier = m[1];
+  assert.ok(tier.indexOf('maxLength\\+1') < tier.indexOf('|maxLength|'),
+    `交替顺序错误：${tier.slice(0, 80)}`);
+});
+
+t('不同档位真给不同值时放行', () => {
+  const gate = require(path.join(BACKEND, 'lib', 'case-quality-gate.js'));
+  const r = gate.checkBoundaryInputsDistinct([
+    { id: 'OK-1', name: '边界值-sign-maxLength(32字符)', input: `sign="${'x'.repeat(32)}"` },
+    { id: 'OK-2', name: '边界值-sign-maxLength+1(33字符)', input: `sign="${'x'.repeat(33)}"` },
+  ]);
+  assert.strictEqual(r.violations.length, 0, `误判：${r.violations.map((v) => v.detail).join(';')}`);
+});
+
+t('「空值」与「minLength-1」同为空的语义重叠不算缺陷', () => {
+  const gate = require(path.join(BACKEND, 'lib', 'case-quality-gate.js'));
+  const r = gate.checkBoundaryInputsDistinct([
+    { id: 'E1', name: '边界值-clawUid-minLength-1(0字符)', input: 'clawUid=""' },
+    { id: 'E2', name: '边界值-clawUid-空值', input: 'clawUid=""' },
+  ]);
+  assert.strictEqual(r.violations.length, 0, '空值语义重叠被误判');
+});
+
+// 「约 40 条字段长度用例统一调用 OPTIONS /custody/getAuthUrlInfo」
+t('对 OPTIONS/HEAD 预检断言业务结果能被判出', () => {
+  const gate = require(path.join(BACKEND, 'lib', 'case-quality-gate.js'));
+  const r = gate.checkNoPreflightEndpoints([
+    { id: 'DC-001', steps: '1.调用 OPTIONS /custody/getAuthUrlInfo 2.核对业务码' },
+    { id: 'DC-002', steps: '1.调用 HEAD /custody/unbinding 2.核对' },
+    { id: 'OK-1', steps: '1.调用 POST /custody/preAuth 2.核对' },
+  ]);
+  assert.deepStrictEqual(r.violations.map((v) => v.id).sort(), ['DC-001', 'DC-002'], '预检接口未判出');
+});
+
+t('接口提取不再收 OPTIONS/HEAD', () => {
+  const ctxLocal = require(path.join(SKILL, 'requirement-context.js'));
+  const eps = ctxLocal.extractEndpoints('OPTIONS /custody/getAuthUrlInfo\nPOST /custody/preAuth');
+  const methods = eps.map((e) => e.method);
+  assert.ok(!methods.includes('OPTIONS'), `OPTIONS 仍被当接口：${methods.join(',')}`);
+  assert.ok(methods.includes('POST'), '正常方法被误删');
+});
+
 console.log(`\n结果：${passed} 通过 / ${failed} 失败`);
 process.exit(failed ? 1 : 0);
