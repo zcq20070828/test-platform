@@ -200,6 +200,30 @@ export const useMainStore = defineStore('main', () => {
     return avgMin < 1 ? '<1分钟' : `${avgMin}分钟`
   })
 
+  // 当前会话 id：用于判断「完成的任务是不是本会话产出的」，
+  // 会话内各环节由不同智能体执行，不能只按智能体判断要不要渲染交付物。
+  //
+  // 必须持久化：这个值原来只活在内存里，刷新页面即丢失。而需求分析 + 三审 + 修复
+  // 实测 8~20 分钟，用户十有八九会在中途刷新或换设备，刷新后会话归属就断了，
+  // 恢复历史时只能退回「按智能体过滤」，同会话其它环节的交付物再次丢失
+  // （实测任务 c19bc696：3 个文件都在磁盘和 DB，面板里看不到）。
+  //
+  // 声明位置必须在 resetUserState 之前：登出清理要调 setActiveSessionId，
+  // 而 const/ref 不参与函数提升，放后面会触发 TDZ（2026-11-26 那次 TDZ
+  // 让每次 invoke 都抛错、600s 超时，全部任务连败，教训见 tdz-broke-all-tasks）。
+  const ACTIVE_SESSION_KEY = 'activeSessionId'
+  const activeSessionId = ref<string>(
+    (typeof localStorage !== 'undefined' && localStorage.getItem(ACTIVE_SESSION_KEY)) || ''
+  )
+  function setActiveSessionId(sid: string | null | undefined) {
+    const v = sid ? String(sid) : ''
+    activeSessionId.value = v
+    try {
+      if (v) localStorage.setItem(ACTIVE_SESSION_KEY, v)
+      else localStorage.removeItem(ACTIVE_SESSION_KEY)
+    } catch { /* 隐私模式写入失败不影响内存态 */ }
+  }
+
   // 🔒 用户隔离：完整清理所有用户级状态（切换/退出登录时调用）
   async function resetUserState() {
     messages.value = []
@@ -217,6 +241,12 @@ export const useMainStore = defineStore('main', () => {
     try {
       workflowMessages.value = []
       localStorage.removeItem(WF_STORAGE_KEY)
+    } catch { /* store 尚未初始化时忽略 */ }
+    // 🔒 同理：activeSessionId 现在也持久化了，不清掉的话 B 登录后会拿着 A 的
+    // 会话 id 去恢复历史（loadRecentTaskResults 会话优先），等于把 A 的交付物
+    // 恢复进 B 的面板。会话归属是同用户隔离的一部分，必须一起清。
+    try {
+      setActiveSessionId(null)
     } catch { /* store 尚未初始化时忽略 */ }
     // 🔒 重置所有其他 store
     try {
@@ -605,10 +635,6 @@ export const useMainStore = defineStore('main', () => {
     return (Array.isArray(artifacts) ? artifacts : []).filter((a: any) => a && a.type !== 'evidence')
   }
 
-  // 当前会话 id：用于判断「完成的任务是不是本会话产出的」，
-  // 会话内各环节由不同智能体执行，不能只按智能体判断要不要渲染交付物。
-  const activeSessionId = ref<string>('')
-
   // SSE 断线兜底：提交任务后轮询任务状态，完成后从 GET /api/tasks/:id 拉取 artifacts，
   // 确保聊天面板必现交付物（即使 task_completed 的 SSE 事件被丢也不会漏）。
   // 轮询上限按「任务真实耗时」定：需求分析 + 三审 + 定向修复实测 8~20 分钟，
@@ -974,22 +1000,45 @@ export const useMainStore = defineStore('main', () => {
 
   // 加载最近已完成任务的完整结果到 messages（用于刷新页面后恢复历史）
   // 解决：刷新后 chat panel 空白、或流式中断导致 agent 消息只显示部分内容的问题
-  // 【串台修复-草案A】仅加载当前选中智能体(agentId)的任务；切换智能体时由调用方传入新 agentId 重新加载。
-  // 避免把其它智能体(如安全测试 scan-*、性能测试)的最近任务混进当前智能体对话流，造成"串台"。
+  //
+  // 恢复口径（2026-12-01）：**会话优先，智能体兜底**
+  //
+  //   原来只按 agentId 过滤，而一轮验收里各环节由不同智能体执行
+  //   （需求分析 test-requirement-analyzer → 用例 test-case-generator）。
+  //   用户在同一个会话里跑完需求分析、切到用例生成再看回来，需求分析那轮的
+  //   交付物就被这条过滤整条丢掉；刷新页面同理——实测任务 c19bc696 的 3 个
+  //   文件（md/docx/xlsx）全在磁盘和 DB 里，下载接口也都 200，但面板里看不到。
+  //
+  //   现在：属于当前会话的任务一律恢复（会话本身就是"这些产物属于同一件事"
+  //   的显式记录）；没有会话归属的老任务仍按智能体过滤，避免串台。
   async function loadRecentTaskResults(limit: number = 5, agentId?: string) {
     try {
       const allTasks = await taskApi.getAll()
       // 【修复】过滤掉"测试流水线"（workflow）运行记录，避免分步测试页面显示"测试流水线"消息
       // 后端 GET /api/tasks 合并了 workflows 表的运行记录（source='workflow'、isWorkflow=true、agentName='测试流水线'），
       // 这些是工作流场景，dashboard 是分步测试入口，不需要显示
-      const completed = (allTasks || [])
+      const completedAll = (allTasks || [])
         .filter((t: any) => t.status === 'completed' && !t.isWorkflow && t.source !== 'workflow' && (t.result || t.output))
-        // 【串台修复】按当前选中智能体过滤：只恢复本智能体自己的最近任务
-        .filter((t: any) => !agentId || (t.agentId || t.agent) === agentId)
         .sort((a: any, b: any) => {
           const ta = new Date(a.completedAt || a.updatedAt || a.createdAt || 0).getTime()
           const tb = new Date(b.completedAt || b.updatedAt || b.createdAt || 0).getTime()
           return tb - ta
+        })
+
+      // 会话兜底：刷新后 localStorage 可能没有记录（本次改动之前跑的任务），
+      // 但任务自己的 sessionId 是权威事实。取「本智能体最近一个带会话的任务」
+      // 反查出会话，再用会话口径收齐同会话的其它环节产物。
+      if (!activeSessionId.value && agentId) {
+        const seed = completedAll.find((t: any) => (t.agentId || t.agent) === agentId && (t as any).sessionId)
+        if (seed) setActiveSessionId((seed as any).sessionId)
+      }
+
+      const completed = completedAll
+        // 【串台修复】会话内的任务全收；无会话归属的才按智能体过滤
+        .filter((t: any) => {
+          const sid = (t as any).sessionId
+          if (activeSessionId.value && sid && sid === activeSessionId.value) return true
+          return !agentId || (t.agentId || t.agent) === agentId
         })
         .slice(0, limit)
       let loadedCount = 0
@@ -1072,7 +1121,7 @@ export const useMainStore = defineStore('main', () => {
       console.log('[Store] createTask result:', res)
       if (res.success && res.task) {
         const sid = (res as any).sessionId || (res.task as any).sessionId || ''
-        if (sid) activeSessionId.value = String(sid)
+        if (sid) setActiveSessionId(sid)
         tasks.value.unshift(res.task)
         addMessage({
           id: Date.now().toString(),
