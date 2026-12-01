@@ -605,9 +605,16 @@ export const useMainStore = defineStore('main', () => {
     return (Array.isArray(artifacts) ? artifacts : []).filter((a: any) => a && a.type !== 'evidence')
   }
 
+  // 当前会话 id：用于判断「完成的任务是不是本会话产出的」，
+  // 会话内各环节由不同智能体执行，不能只按智能体判断要不要渲染交付物。
+  const activeSessionId = ref<string>('')
+
   // SSE 断线兜底：提交任务后轮询任务状态，完成后从 GET /api/tasks/:id 拉取 artifacts，
   // 确保聊天面板必现交付物（即使 task_completed 的 SSE 事件被丢也不会漏）。
-  async function ensureTaskDeliverable(taskId: string, agentId: string, maxAttempts = 240) {
+  // 轮询上限按「任务真实耗时」定：需求分析 + 三审 + 定向修复实测 8~20 分钟，
+  // 原来 240 次 × 2.5s = 10 分钟，长任务会在拿到 artifacts 之前就结束轮询，
+  // 结果就是「任务完成了但面板里没有交付物」。改为 480 次 = 20 分钟。
+  async function ensureTaskDeliverable(taskId: string, agentId: string, maxAttempts = 480) {
     let artifactWait = 0
     for (let i = 0; i < maxAttempts; i++) {
       await new Promise((r) => setTimeout(r, 2500))
@@ -1064,6 +1071,8 @@ export const useMainStore = defineStore('main', () => {
       const res = await taskApi.create(agentId, input, files, withSession)
       console.log('[Store] createTask result:', res)
       if (res.success && res.task) {
+        const sid = (res as any).sessionId || (res.task as any).sessionId || ''
+        if (sid) activeSessionId.value = String(sid)
         tasks.value.unshift(res.task)
         addMessage({
           id: Date.now().toString(),
@@ -1749,9 +1758,20 @@ export const useMainStore = defineStore('main', () => {
 
           // 【串台修复-草案A】实时完成事件仅同步到当前选中智能体的对话流：
           // 其它智能体(如安全测试 scan-*)的任务完成时，不要混入当前智能体对话，避免"串台"。
-          // 注意：上面的 tasks.value 更新是全局任务列表，对所有用户都保留；此处仅跳过聊天面板写入。
+          //
+          // 2026-12-01 修：不能只按智能体判。一轮会话里各环节由不同智能体执行
+          // （需求分析 test-requirement-analyzer → 用例 test-case-generator），
+          // 用户面板里选中的是其中一个，于是**同会话其它环节的交付物被整条丢掉**。
+          // 实测任务 04dd855d（需求分析，属会话 de1c6b2f）：文件已落盘 3 个、
+          // 后端 task_completed 也带 artifacts 广播了，但面板里一个都看不到。
+          // 判据改为「同一会话 OR 同一智能体」，两者满足其一即渲染。
           const taskAgent = taskData.agentId || taskData.agent
-          if (currentAgent.value && taskAgent && taskAgent !== currentAgent.value.id) {
+          const taskSession = (taskData as any).sessionId
+          const sameSession = !!(activeSessionId.value && taskSession && taskSession === activeSessionId.value)
+          if (!sameSession && currentAgent.value && taskAgent && taskAgent !== currentAgent.value.id) {
+            // 实时渲染跳过，但仍要走轮询兜底：交付物必须能在面板里出现
+            // （tasks.value 已在上面更新，任务列表也能看到；这里补聊天面板）
+            ensureTaskDeliverable(taskData.id, taskAgent || currentAgent.value.id).catch(() => {})
             break
           }
 
