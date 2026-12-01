@@ -13469,7 +13469,24 @@ function reconcileDeclaredTotal(text, actual) {
   let patched = 0;
   const n = Number(actual) || 0;
   if (!n) return { text, patched };
-  const out = String(text || '').replace(
+  /**
+   * 先改「总计 N 条(TC108+DC42)」这种带分项的写法（2026-12-01）
+   *
+   * 实测审核判：「统计称总计 150 条(TC108+DC42)，文末另附 DC-043~DC-170
+   * 共 128 条，实际 278 条」——只改总数不改分项，
+   * 「150(108+42)」和实际 278 仍然对不上，分项加起来也不等于总数。
+   * 必须**先**整体替换这一种形态，再处理其它「总计 N」。
+   */
+  let out = String(text || '').replace(
+    /((?:总计|合计|共计)\s*[:：]?\s*)\d{2,5}\s*(?:条|个)(?:\s*用例)?[（(][^（()）]{0,40}[)）]/g,
+    (m, pre) => {
+      // 括号里是「TC108+DC42」这类分项统计，整体作废（分项已不准），只留总数
+      patched += 1;
+      return `${pre}${n} 条用例`;
+    },
+  );
+
+  out = out.replace(
     // 「个」后面常跟「（去重后）」这类括注，不能要求必须紧跟「用例」
     /((?:总计|合计|共计)\s*[:：]?\s*)(\d{2,5})(\s*(?:条|个)\s*(?:用例|测试用例)?)/g,
     (m, pre, num, post) => {

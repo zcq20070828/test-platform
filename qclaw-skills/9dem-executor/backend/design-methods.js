@@ -547,9 +547,36 @@ function causeLabelMap(causes) {
   const m = new Map();
   for (const c of toArray(causes)) {
     if (!c || c.id == null) continue;
-    m.set(String(c.id), String(c.name || c.desc || c.id));
+    // 只收「有业务含义的名称」。模型常只给编号（name 缺省或等于 id），
+    // 那种条目无法落到真实字段，帮不上忙（2026-12-01）。
+    const name = String(c.name || c.desc || '').trim();
+    if (name && name !== String(c.id)) m.set(String(c.id), name);
   }
   return m;
+}
+
+/**
+ * 判断这份 rules 是否「只有符号、没有业务含义」
+ *
+ * 实测任务 42c09835 的 blocker：
+ *   「因果图/判定表用例仅给 C1~C8、E1~E7 符号，无字段映射与取值，
+ *     输入列不构成报文，无法执行」
+ * 根因：模型传的 causes/effects 只有 id，没有 name；
+ * 渲染出来就是 `C1=true 且 C2=true` → `产生结果：E1`，
+ * 执行的人不知道要改哪个字段、断言什么结果。
+ *
+ * 判据：所有参与规则的原因都没有名称 → 这类用例不该生成。
+ */
+function rulesLackBusinessMeaning(causes, rules) {
+  const labelMap = causeLabelMap(causes);
+  if (!labelMap.size) return true;
+  const used = new Set();
+  for (const r of rules) for (const c of r.conditions) used.add(String(c.id));
+  if (!used.size) return true;
+  let named = 0;
+  for (const id of used) if (labelMap.has(id)) named += 1;
+  // 超过一半的原因没有名称 → 判为无业务含义
+  return named / used.size < 0.5;
 }
 
 function renderRuleConditions(rule, labelMap, withYesNo) {
@@ -594,6 +621,15 @@ function genCauseEffect(input) {
   if (!causes.length || !effects.length || !rules.length) {
     return { cases: [], skipped: true, reason: '缺少 causes / effects / rules' };
   }
+  // 只有符号没有业务名称时不生成：产出的用例无法执行（2026-12-01）
+  if (rulesLackBusinessMeaning(causes, rules)) {
+    return {
+      cases: [],
+      skipped: true,
+      reason: 'causes/effects 只有编号没有字段名（如仅 C1/E1），无法映射到真实入参与结果；'
+        + '请在 causes[].name 中给出字段级描述（如「clawUid 为空」）后重试',
+    };
+  }
   const cases = [];
   const labelMap = causeLabelMap(causes);
   for (const rule of rules) {
@@ -635,9 +671,17 @@ function genCauseEffect(input) {
 // ---------------------------------------------------------------- M4 判定表法
 
 function genDecisionTable(input) {
-  const { rules } = normalizeRules(input);
+  const { causes, rules } = normalizeRules(input);
   if (!rules.length) {
     return { cases: [], skipped: true, reason: '缺少 rules（含 conditions/actions）' };
+  }
+  // 同因果图：只有符号不生成
+  if (rulesLackBusinessMeaning(causes, rules)) {
+    return {
+      cases: [],
+      skipped: true,
+      reason: 'rules 的条件/动作只有编号（如 C1/E1）没有业务名称，无法映射到真实入参与结果',
+    };
   }
   const cases = [];
   const labelMap = causeLabelMap(input && input.causes);

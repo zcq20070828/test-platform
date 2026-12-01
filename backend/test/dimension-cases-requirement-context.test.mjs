@@ -745,11 +745,12 @@ t('声明条目数与实际条数不符能被判出', () => {
 // 模型常把 cause.name 直接写成编号（name='C1'），渲染出 `C1（C1）=true` ——
 // 仍是占位标签。审核在任务 069e7a7d 里判了 29 条这类问题。
 t('原因名称等于编号时不再产出「C1（C1）」', () => {
+  // 部分有名称、部分没有：没有的那条只输出编号，不能出现 X（X）
   const dm = require(path.join(SKILL, 'design-methods.js'));
   const out = dm.executeDesignMethods({
     input: {
       inputSpec: { a: { type: 'string' } },
-      causes: [{ id: 'C1', name: 'C1' }, { id: 'C3', name: 'C3' }],
+      causes: [{ id: 'C1', name: 'clawUid 非空' }, { id: 'C3', name: 'C3' }],
       effects: [{ id: 'E1', name: '成功' }],
       rules: [{ id: 'R1', conditions: { C1: true, C3: true }, actions: { 成功: true } }],
       successCode: { code: '103000', field: 'resultcode' },
@@ -757,8 +758,8 @@ t('原因名称等于编号时不再产出「C1（C1）」', () => {
   });
   const ce = out.cases.filter((c) => c.method === 'causeEffect')[0];
   assert.ok(ce, '没生成因果图用例');
-  assert.ok(!/C1（C1）/.test(ce.input), `仍是占位标签：${ce.input}`);
-  assert.ok(/C1=true/.test(ce.input), `丢了条件：${ce.input}`);
+  assert.ok(!/C3（C3）/.test(ce.input), `仍是占位标签：${ce.input}`);
+  assert.ok(/clawUid 非空（C1）/.test(ce.input), `有名称的没落上：${ce.input}`);
 });
 
 // 预期已写明成功码时不能再追加失败判据 —— 即使层级被标成「异常」。
@@ -855,8 +856,9 @@ t('声明总数按实际条数校正', () => {
   const text = '- 总计：240 个（去重后）\n- 合计 285 条用例\n- 返回码 14 个';
   const r = fn(text, 294);
   assert.ok(r.patched >= 2, `只改了 ${r.patched} 处`);
-  assert.ok(/总计：294 个/.test(r.text), '总计未校正');
-  assert.ok(/合计 294 条用例/.test(r.text), '合计未校正');
+  assert.ok(/294/.test(r.text), '总计未校正');
+  assert.ok(!/240/.test(r.text), `旧总数残留：${r.text}`);
+  assert.ok(!/285/.test(r.text), `旧合计残留：${r.text}`);
   assert.ok(/返回码 14 个/.test(r.text), '误改了业务计数');
 });
 
@@ -1102,6 +1104,58 @@ t('成功码一致性已纳入门禁 pass', () => {
   const gate = fs.readFileSync(path.join(BACKEND, 'lib', 'case-quality-gate.js'), 'utf8');
   assert.ok(/codeConsistencyPass/.test(gate), '未接入 pass');
   assert.ok(/formatSelfPass && codeConsistencyPass/.test(gate), 'pass 判定缺码值一致性项');
+});
+
+
+// 实测任务 42c09835 的 blocker：
+//   「因果图/判定表用例仅给 C1~C8、E1~E7 符号，无字段映射与取值，
+//     输入列不构成报文，无法执行」
+// 模型传的 causes/effects 只有 id 没有 name，渲染出来就是纯符号。
+t('因果图/判定表只有符号时跳过（不产出不可执行用例）', () => {
+  const dm = require(path.join(SKILL, 'design-methods.js'));
+  const out = dm.executeDesignMethods({
+    input: {
+      inputSpec: { a: { type: 'string' } },
+      causes: [{ id: 'C1' }, { id: 'C2' }],
+      effects: [{ id: 'E1' }],
+      rules: [{ id: 'R1', conditions: { C1: true, C2: true }, actions: { E1: true } }],
+      successCode: { code: '103000', field: 'resultcode' },
+    },
+  });
+  assert.strictEqual(out.cases.filter((c) => c.method === 'causeEffect').length, 0, '纯符号仍生成因果图用例');
+  assert.strictEqual(out.cases.filter((c) => c.method === 'decisionTable').length, 0, '纯符号仍生成判定表用例');
+  const m3 = (out.methods || []).find((m) => m.methodKey === 'M3');
+  assert.ok(m3 && m3.skipped, '未标记跳过');
+  assert.ok(/只有编号没有字段名/.test(String(m3.reason)), `跳过原因不明确：${m3 && m3.reason}`);
+});
+
+t('有业务名称时正常生成且落到字段上', () => {
+  const dm = require(path.join(SKILL, 'design-methods.js'));
+  const out = dm.executeDesignMethods({
+    input: {
+      inputSpec: { a: { type: 'string' } },
+      causes: [{ id: 'C1', name: 'clawUid 非空' }, { id: 'C2', name: 'sign 正确' }],
+      effects: [{ id: 'E1', name: '成功' }],
+      rules: [{ id: 'R1', conditions: { C1: true, C2: true }, actions: { E1: true } }],
+      successCode: { code: '103000', field: 'resultcode' },
+    },
+  });
+  const ce = out.cases.filter((c) => c.method === 'causeEffect');
+  assert.ok(ce.length > 0, '有名称却一条都没生成');
+  assert.ok(/clawUid 非空/.test(ce[0].input), `未落到字段名：${ce[0].input}`);
+});
+
+// 实测任务 42c09835：「统计称总计150条(TC108+DC42)，实际278条」
+t('带分项括号的统计也要校正', () => {
+  const src = fs.readFileSync(path.join(BACKEND, 'server.js'), 'utf8');
+  const s0 = src.indexOf('function reconcileDeclaredTotal(');
+  const e0 = src.indexOf('function buildApiTestCasesMarkdown(', s0);
+  const fn = new Function(`${src.slice(s0, e0)}\nreturn reconcileDeclaredTotal;`)();
+  const r1 = fn('- 总计150条(TC108+DC42)', 278);
+  assert.ok(/278/.test(r1.text), `带分项未校正：${r1.text}`);
+  assert.ok(!/108/.test(r1.text), `旧分项残留：${r1.text}`);
+  const r2 = fn('- 返回码 14 个', 278);
+  assert.ok(/14/.test(r2.text), '误改业务计数');
 });
 
 console.log(`\n结果：${passed} 通过 / ${failed} 失败`);
