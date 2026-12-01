@@ -122,5 +122,36 @@ t('真注入路径的说明还在（不能为了修上传路径把自动注入�
     '自动注入路径的编号约束说明丢了');
 });
 
+// ---- 长任务的超时预算 ----
+
+t('用例生成的单次模型调用超时要够长（实测要 20~40 分钟）', () => {
+  // 实测 996a4371 / 1f2d3a24 都是 Gateway timeout(900s) 后整条失败，
+  // result 只剩 141 字。而超时错误是**不重试**的（AbortError 分支直接抛），
+  // 一次掐断就没了 —— 这是「测试需求生成用例得分低」的第二层原因：
+  // 输入是需求分析报告时模型要读的更密（验收标准/FR 编号/返回码表），
+  // 生成时间超过 900s 就被掐断。
+  const idx = SERVER.indexOf('const HEAVY_AGENTS = new Set([');
+  assert.ok(idx > 0, '没有按智能体分档的超时预算');
+  const block = SERVER.slice(idx, idx + 700);
+  assert.ok(/'test-case-generator'/.test(block), '用例生成不在重活名单里');
+  assert.ok(/'test-requirement-analyzer'/.test(block), '需求分析不在重活名单里');
+  const m = SERVER.match(/defaultTimeoutMs = HEAVY_AGENTS\.has\(agentId\) \? (\d+) : (\d+)/);
+  assert.ok(m, '找不到分档赋值');
+  const heavy = Number(m[1]);
+  const normal = Number(m[2]);
+  assert.ok(heavy >= 25 * 60 * 1000, `重活只有 ${heavy / 60000} 分钟，覆盖不了实测 20~40 分钟`);
+  // 轻活不能被一起放大：短任务占着长预算会让并发任务排队
+  assert.ok(normal === 900000, `轻活超时被改成 ${normal}，应保持 900000`);
+});
+
+t('环境变量仍能统一覆盖分档值', () => {
+  assert.ok(/process\.env\.AGENT_CALL_TIMEOUT_MS/.test(SERVER),
+    'AGENT_CALL_TIMEOUT_MS 覆盖入口丢了');
+  const idx = SERVER.indexOf('const defaultTimeoutMs = HEAVY_AGENTS');
+  const after = SERVER.slice(idx, idx + 400);
+  assert.ok(/process\.env\.AGENT_CALL_TIMEOUT_MS/.test(after),
+    '分档后没有保留环境变量覆盖');
+});
+
 console.log(`\n结果：${pass} 通过 / ${fail} 失败`);
 process.exit(fail ? 1 : 0);
