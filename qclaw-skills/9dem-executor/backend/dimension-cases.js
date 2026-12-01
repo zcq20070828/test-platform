@@ -134,6 +134,10 @@ function detectShape(text) {
     hasStreaming: /SSE|EventSource|WebSocket|长连接|推送|订阅/.test(t),
     hasMultiTenant: /租户|tenant|多租户|业务方隔离/.test(t),
     hasSensitivePII: /脱敏|掩码|身份证|银行卡|隐私/.test(t),
+    // 有没有「角色/权限矩阵」体系：托管这类接口靠 clientId+sign 鉴权，没有角色
+    hasRoles: /角色|管理员|只读|权限矩阵|RBAC|role/i.test(t),
+    // 有没有状态机：只有 bind_status 0/1 这类布尔字段的需求不是状态机
+    hasRealStateMachine: /状态(?:机|流转|迁移)|待处理|处理中|已解决|待支付|已支付|已完成|审核中/.test(t),
     // 需求里实际存在哪些敏感字段：探针提到需求没有的字段要改写掉
     hasPhone: /手机号|mobile|phone/i.test(t),
     hasIdCard: /身份证/.test(t),
@@ -236,6 +240,133 @@ function deforeignize(text, shape) {
       .replace(/操作日志列表/g, '变更记录')
       .replace(/操作日志/g, '变更记录');
   }
+
+  // 角色 / 权限矩阵（2026-12-01）
+  //
+  // 实测任务 c0bf9eff：被测系统靠 clientId+sign 鉴权，没有角色概念，
+  // 但探针 U2/S2 讲「管理员/只读角色/低权限账号」，
+  // 审核判「编造管理员/只读角色、横向纵向越权」。
+  // 改成按鉴权凭据维度描述，语义等价、仍然可测。
+  if (!shape.hasRoles) {
+    out = out
+      .replace(/分别用管理员、普通用户、只读角色登录，逐个访问同一功能并尝试写操作/g,
+        '分别用有效凭据、缺失凭据、伪造凭据调用同一接口')
+      .replace(/用低权限账号调用管理员接口；用租户A的 token 读取租户B的资源ID/g,
+        '用业务方A的有效凭据读取业务方B的资源ID')
+      .replace(/管理员可见全部操作按钮且写操作返回 200；只读角色看不到写操作按钮，直接调用写接口返回 403 且响应体含业务错误码/g,
+        '有效凭据调用成功并返回业务成功码；缺失/伪造凭据调用失败并返回鉴权失败码，响应体不含任何业务数据')
+      .replace(/角色|管理员|只读/g, '鉴权身份');
+  }
+
+  // 状态机（2026-12-01）
+  //
+  // 需求只有 bind_status 0/1 这类布尔字段时，没有「状态变更记录表」「cancelled 状态」。
+  if (!shape.hasRealStateMachine) {
+    out = out
+      .replace(/按状态机逐条触发合法迁移（如 待支付→已支付、待支付→已取消）/g,
+        '按需求定义的取值逐条触发合法变更')
+      .replace(/对当前状态发起非法迁移（如 已取消→已支付、跳过中间状态直接完成）/g,
+        '对当前状态发起需求未定义的非法变更')
+      .replace(/数据库状态字段变为目标状态，状态变更记录表新增 1 条记录/g,
+        '数据库对应字段变为需求定义的目标取值，且只写入 1 条记录')
+      .replace(/业务错误码 STATE_NOT_ALLOWED/g, '业务失败码')
+      .replace(/状态变更记录表/g, '对应业务表记录')
+      .replace(/cancelled 状态|状态变更记录/g, '需求定义的状态取值');
+  }
+
+  // 幂等的通用模板值（2026-12-01）
+  //
+  // 「409 或业务码 DUPLICATE_SUBMIT」「重复派奖/扣减」是电商模板，
+  // 与需求码体系无关（实测 c0bf9eff 里 45 条接口用例套的全是这套）。
+  out = out
+    .replace(/返回 409 或业务码 DUPLICATE_SUBMIT，响应体含已存在的单据ID/g,
+      '返回业务失败码且响应体说明记录已存在')
+    .replace(/不产生重复派奖\/扣减/g, '不产生重复业务数据')
+    .replace(/409 或业务码 DUPLICATE_SUBMIT/g, '业务失败码')
+    .replace(/派奖\/扣减/g, '业务数据');
+
+  // 网络 / 终端：没有 UI 时改成接口层的网络异常与并发语义
+  if (!shape.hasUI) {
+    out = out
+      .replace(/用 Chrome DevTools 限速为 Slow 3G（下载 400kbps、往返延迟 400ms）后走一遍主流程/g,
+        '注入 400ms 往返延迟与 400kbps 带宽限制后调用主接口')
+      .replace(/页面在 30 秒内完成加载，操作请求均返回 200，加载期间显示骨架屏或 loading 提示/g,
+        '请求在超时阈值内完成并返回业务成功码；超时则返回明确错误，不产生重复写入')
+      .replace(/断网期间请求失败并提示「网络异常」；恢复后 10 秒内自动重连，重试请求返回 200，数据库无重复记录/g,
+        '连接中断期间请求失败并返回明确错误；恢复后重试成功，数据库无重复记录')
+      .replace(/在 WiFi 与 4G 之间来回切换，并开启飞行模式 10 秒后关闭/g, '在网络路径切换/中断 10 秒后恢复')
+      .replace(/切网后会话保持有效，后续请求返回 200；飞行模式期间提示离线，关闭后自动恢复数据同步/g,
+        '恢复后各接口调用正常；中断期间不产生半写入数据')
+      .replace(/操作进行中把应用或浏览器切到后台 2 分钟，再回到前台/g, '调用进行中断开客户端连接 2 分钟后再重试')
+      .replace(/提交前锁屏 5 分钟，再解锁继续操作/g, '凭据临近过期时等待到临界点后再调用')
+      .replace(/同一账号在两个标签页同时打开同一表单，分别提交不同的数据/g,
+        '同一凭据并发发起两次不同内容的提交')
+      .replace(/在提交确认页按 F5 刷新，再按浏览器后退与前进/g, '重复提交同一请求后再查询结果')
+      .replace(/回到前台后页面状态与离开时一致，未提交的数据仍在输入框中，后续请求返回 200/g,
+        '重试后服务端状态与中断前一致，未产生重复或半写入数据')
+      .replace(/解锁后页面不出现白屏，输入框中已填数据仍在/g, '重新调用后会话状态与凭据一致')
+      .replace(/刷新后不产生重复提交（数据库仍只有 1 条记录）；后退前进后页面状态与服务端一致，列表显示最新数据/g,
+        '重复提交不产生重复记录；查询结果与最后一次成功提交一致')
+      .replace(/两个标签页各自收到明确结果；数据库产生 2 条独立记录，或返回冲突提示 409，不出现静默覆盖/g,
+        '两次请求各自给出明确结果；数据库不出现静默覆盖');
+  }
+
+  /**
+   * 词级兜底替换（2026-12-01）
+   *
+   * 上面的整句替换要求探针原文逐字一致，而 deforeignize 是分别作用于
+   * title / action / assertion 的，跨句组合的写法永远匹配不上 ——
+   * 实测仍有「返回 403」「状态变更记录表」「骨架屏」「cancelled」漏出来。
+   * 这里按词兜底，保证这些外域词汇不会出现在交付物里。
+   */
+  if (!shape.hasRoles) {
+    out = out
+      .replace(/\b403\b/g, '鉴权失败码')
+      .replace(/\b401\b/g, '未认证错误码')
+      .replace(/低权限账号|只读角色|管理员账号|管理员|只读/g, '鉴权身份');
+  }
+  if (!shape.hasRealStateMachine) {
+    out = out
+      .replace(/状态变为\s*cancelled/g, '对应字段变为需求定义的取值')
+      .replace(/cancelled/g, '需求定义的终止取值')
+      .replace(/状态变更记录表/g, '对应业务表记录')
+      .replace(/撤销接口|撤回接口|取消\/撤销按钮/g, '撤销类接口（若需求定义）');
+  }
+  if (!shape.hasMultiTenant) {
+    out = out.replace(/租户/g, '业务方');
+  }
+  // 电商/交易域残留词 + 英文状态常量（无条件）
+  //
+  // 这两类词在任何中文交付物里都不该出现：
+  //   · 「派奖/扣减」是交易域模板词；
+  //   · 「cancelled」是探针 O4 自带的英文常量，需求里没有英文状态时
+  //     写进断言会变成「数据库状态变为 cancelled」这种半截英文。
+  out = out
+    .replace(/派奖\/扣减|重复扣减|扣减/g, '重复业务写入')
+    .replace(/DUPLICATE_SUBMIT/g, '业务失败码')
+    .replace(/数据库状态变为\s*cancelled/g, '数据库对应字段变为需求定义的终止取值')
+    .replace(/\bcancelled\b/g, '需求定义的终止取值');
+  if (!shape.hasUI) {
+    out = out
+      .replace(/骨架屏或 loading 提示|骨架屏|loading 提示/g, '进度提示')
+      .replace(/输入框/g, '请求入参')
+      .replace(/标签页|多窗口/g, '并发会话')
+      .replace(/飞行模式/g, '网络中断')
+      .replace(/按 F5 刷新/g, '重复提交同一请求')
+      .replace(/锁屏/g, '凭据失效窗口')
+      .replace(/解锁/g, '重新认证');
+  }
+  // 分页/导出：性能探针里的具体数值（total=10000、5000 条）
+  // 只在需求原文真的出现过这些数字时才保留 —— 按关键词判会漏
+  // （需求提到「分页」但没给上限时，10000/5000 仍是编造）。
+  const reqText = String(shape._reqText || '');
+  if (!/\b10000\b/.test(reqText) || !/\b5000\b/.test(reqText)) {
+    out = out
+      .replace(/分页接口响应 ≤ 3 秒且 total=\d+；导出文件行数与查询条件一致，超出上限时返回 \d+ 并提示「[^」]*」/g,
+        '大数据量输入在超时阈值内返回业务成功码；超出容量限制时返回明确错误，不返回 5xx')
+      .replace(/total=\d+/g, 'total 与查询条件一致')
+      .replace(/单次导出不超过 \d+ 条/g, '单次导出不超过需求定义的上限');
+  }
   return out;
 }
 
@@ -330,8 +461,16 @@ function adaptAssertion(assertion, ctx) {
   const stateValues = (ctx && ctx.stateValues) || [];
   const hasStateMachine = stateValues.length >= 2;
   if (hasStateMachine) {
-    // 需求有状态机 → 用需求里最后出现的那个状态作为终态
-    const finalState = stateValues[stateValues.length - 1];
+    // 需求有状态机 → 用需求里最后出现的那个状态作为终态。
+    // 只认中文状态词：extractStateValues 也会返回英文常量（cancelled/approved…），
+    // 直接写进断言会变成「状态变为「cancelled」」这种半截英文，审核判为可读性问题。
+    const zhStates = stateValues.filter((v) => /^[\u4e00-\u9fa5]{2,8}$/.test(String(v)));
+    const finalState = zhStates.length ? zhStates[zhStates.length - 1] : '';
+    if (!finalState) {
+      out = out.replace(/状态变为「已完成」/g, '状态变更为需求定义的目标状态');
+      out = out.replace(/状态字段值为\s*completed/g, '状态字段值与需求定义一致');
+      return out;
+    }
     out = out.replace(/状态变为「已完成」/g, `状态变为「${finalState}」`);
     out = out.replace(/状态字段值为\s*completed/g, '状态字段值与需求定义一致');
   } else {
@@ -478,13 +617,31 @@ function generateDimensionCases(params = {}) {
   // 「浏览器兼容」「长连接」这类本来有可能适用的必测点也砍掉 ——
   // 实测这会让九维必测点覆盖率从 100% 掉到 98%，且原因不可解释。
   // 与「查不到真值就降级」同一原则：判不了就保持原样。
+  const PERMISSIVE_SHAPE = {
+    hasUI: true, hasCommerce: true, hasStateMachine: true, hasRealStateMachine: true,
+    hasStreaming: true, hasMultiTenant: true, hasSensitivePII: true, hasPhone: true,
+    hasIdCard: true, hasEmail: true, hasAudit: true, hasRoles: true, _reqText: '',
+  };
   const shape = reqCtx && reqCtx.hasAny
-    ? detectShape(params.task || '')
-    : {
-      hasUI: true, hasCommerce: true, hasStateMachine: true, hasStreaming: true,
-      hasMultiTenant: true, hasSensitivePII: true, hasPhone: true, hasIdCard: true,
-      hasEmail: true, hasAudit: true,
+    ? { ...detectShape(params.task || ''), _reqText: String(params.task || '') }
+    : { ...PERMISSIVE_SHAPE };
+  if (reqCtx && reqCtx.hasAny) {
+    // 状态机不能靠关键词判：需求里出现「状态」「流转」字样很常见
+    // （「解绑后状态置 0」「状态字段」），但那不是状态机。
+    // 只有真正抽到 ≥2 个状态取值（待处理→处理中→已解决 这种链条）才算。
+    // 实测 c0bf9eff：靠关键词判成有状态机，于是保留了「cancelled 状态」
+    // 「状态变更记录表」这类需求外内容。
+    // 清洗后再判：extractStateValues 会从散文中抓到「已过期」「授权页收到成功通」
+    // 这类噪声（它们不是状态机的一环）。只认短、干净、典型的状态词，
+    // 且必须凑够 2 个才认为这份需求真有状态机。
+    const CLEAN_STATE = (v) => {
+      const s = String(v || '').trim();
+      if (s.length > 6) return false;
+      if (/令牌|授权页|未定义|解绑|绑定|通证|响应|字段/.test(s)) return false;
+      return /^(?:待|已|未|处理中|进行中|审核中|复核中|草稿|新建)/.test(s);
     };
+    shape.hasRealStateMachine = (reqCtx.stateValues || []).filter(CLEAN_STATE).length >= 2;
+  }
 
   // 数据/安全维把输入落到真实字段上；其余维度不给「输入数据」，
   // 由执行步骤描述构造条件——否则会出现「输入=按探针要求构造」这种占位描述被门禁判为不合格。

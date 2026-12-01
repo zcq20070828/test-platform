@@ -198,10 +198,22 @@ function fieldBounds(spec) {
     const type = String(s.type || 'string').toLowerCase();
     const info = { type, values: toArray(s.values || s.enum) };
     if (type === 'number' || type === 'integer') {
-      info.min = s.min != null ? Number(s.min) : (Array.isArray(s.range) ? Number(s.range[0]) : 0);
-      info.max = s.max != null ? Number(s.max) : (Array.isArray(s.range) ? Number(s.range[1]) : 100);
-      if (!Number.isFinite(info.min)) info.min = 0;
-      if (!Number.isFinite(info.max)) info.max = 100;
+      // 数值字段没有显式范围时，**不再默认 0~100**（2026-12-01）
+      //
+      // 与字符串 maxLength 默认 255 是同一类错误：把行业默认值当需求事实。
+      // 实测任务 c0bf9eff：authType（需求只定义 0/1/2）、expireTime（毫秒正整数）
+      // 被当成 0~100 的数值域，生成了 50/99/100 的等价类与边界用例，
+      // 审核判 2 个 blocker「编造取值范围」。
+      //
+      // 现在：需求给了 min/max/range 才当有界；否则 hasNumericBounds=false，
+      // 不生成「范围内/越界」这类依赖范围的用例。
+      const hasMin = s.min != null && Number.isFinite(Number(s.min));
+      const hasMax = s.max != null && Number.isFinite(Number(s.max));
+      const rangeArr = Array.isArray(s.range) ? s.range : null;
+      const rangeOk = !!(rangeArr && Number.isFinite(Number(rangeArr[0])) && Number.isFinite(Number(rangeArr[1])));
+      info.min = hasMin ? Number(s.min) : (rangeOk ? Number(rangeArr[0]) : null);
+      info.max = hasMax ? Number(s.max) : (rangeOk ? Number(rangeArr[1]) : null);
+      info.hasNumericBounds = Number.isFinite(info.min) && Number.isFinite(info.max) && info.max >= info.min;
     } else if (type === 'string') {
       const len = Array.isArray(s.length) ? s.length : null;
       info.minLength = s.minLength != null ? Number(s.minLength) : (len ? Number(len[0]) : 0);
@@ -309,6 +321,17 @@ function genEquivalence(input) {
   const cases = [];
   for (const [field, info] of Object.entries(bounds)) {
     if (info.type === 'number' || info.type === 'integer') {
+      // 需求没给范围就只生成一条「典型值」用例，不编造 min/max
+      if (!info.hasNumericBounds) {
+        cases.push(makeCase('equivalence', {
+          name: `等价类-${field}-有效取值`,
+          layer: '正常',
+          input: `${field}=1`,
+          expected: '正常接受并处理',
+          trace: `有效等价类 ${field} 取正数（取值范围需求未定义，不设边界用例）`,
+        }));
+        continue;
+      }
       const mid = Math.floor((info.min + info.max) / 2);
       cases.push(makeCase('equivalence', {
         name: `等价类-${field}-范围内有效值`,
@@ -440,6 +463,8 @@ function genBoundary(input) {
   const cases = [];
   for (const [field, info] of Object.entries(bounds)) {
     if (info.type === 'number' || info.type === 'integer') {
+      // 没有范围就没有边界点，硬造 min-1/max+1 就是编造取值域
+      if (!info.hasNumericBounds) continue;
       const points = [
         { v: info.min - 1, tag: 'min-1', layer: '异常' },
         { v: info.min, tag: 'min', layer: '边界' },
@@ -878,7 +903,7 @@ function genErrorGuessing(input) {
     dimension: '④ 操作',
     layer: '异常',
     input: '同一请求连续提交两次（相同业务单号/相同幂等键）',
-    expected: '幂等或限流生效，不产生重复写入/重复扣减',
+    expected: '幂等或限流生效，不产生重复业务写入',  // 不写「扣减」：那是交易域词，通用系统里属编造
     priority: '高',
     trace: '经验规则 幂等',
   }));

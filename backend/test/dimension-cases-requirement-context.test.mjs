@@ -770,5 +770,69 @@ t('预期断言成功码时不再追加失败判据（防层级误标）', () =>
     'isReject 未优先看「是否断言了成功码」');
 });
 
+
+// ── 第十八~二十条：c0bf9eff 的 4 个 blocker 对应缺陷 ──
+//
+// 实测任务 c0bf9eff（托管系统）审核判 4 个 blocker：
+//   ① 45 条接口用例统一套用 code=0/401/403/409/DUPLICATE_SUBMIT/派奖扣减
+//   ② authType（需求只定义 0/1/2）、expireTime 被当成 0~100 数值域
+//   ③ 编造管理员/只读角色、越权、审计表
+//   ④ 弱网骨架屏/切后台/标签页/缩放等 UI 内容（需求明确不做 UI 适配）
+t('数值字段无范围时不编造 0~100', () => {
+  const dm = require(path.join(SKILL, 'design-methods.js'));
+  const out = dm.executeDesignMethods({ input: { inputSpec: {
+    authType: { type: 'number' },
+    expireTime: { type: 'number' },
+  } } });
+  const fake = out.cases.filter((c) => /=100|=99|=50\b/.test(String(c.input)));
+  assert.strictEqual(fake.length, 0, `仍编造 0~100 取值域：${fake.slice(0, 3).map((c) => c.input).join(' / ')}`);
+  const bounded = dm.executeDesignMethods({ input: { inputSpec: { amount: { type: 'number', min: 1, max: 1000 } } } });
+  assert.ok(bounded.cases.filter((c) => /边界值-amount/.test(String(c.name))).length > 0, '有范围的字段反而没生成边界用例');
+});
+
+t('接口用例模板落在需求码体系上（不再 code=0/409/派奖）', () => {
+  const src = fs.readFileSync(path.join(BACKEND, 'server.js'), 'utf8');
+  const start = src.indexOf('function buildApiTestCaseRows(');
+  const end = src.indexOf('function buildApiTestCasesMarkdown(', start);
+  // 剥掉注释再判：注释里记录了「原来写死 code=0」的历史，不能算违规
+  const body = src.slice(start, end)
+    .split('\n')
+    .filter((l) => !/^\s*(?:\/\/|\*|\/\*)/.test(l))
+    .join('\n');
+  assert.ok(/reqCtx/.test(body), '接口用例模板没有接需求上下文');
+  assert.ok(!/code=0/.test(body), '仍写死 code=0');
+  assert.ok(!/DUPLICATE_SUBMIT/.test(body), '仍写死 DUPLICATE_SUBMIT');
+  assert.ok(!/派奖|扣减/.test(body), '仍写死派奖/扣减');
+  assert.ok(/不等于成功码/.test(body), '失败判据不是可判定写法');
+});
+
+t('无角色体系时不产出管理员/只读/租户', () => {
+  const casesMod = require(path.join(SKILL, 'dimension-cases.js'));
+  const gen = casesMod.generateDimensionCases({ task: API_REQ, module: '托管系统' });
+  const blob = gen.cases.map((c) => `${c.name} ${c.steps} ${c.expected}`).join('\n');
+  for (const re of [/管理员/, /只读/, /租户/]) {
+    assert.ok(!re.test(blob), `仍出现 ${re} 角色体系内容`);
+  }
+});
+
+t('无状态机时不产出 cancelled/状态变更记录表', () => {
+  const casesMod = require(path.join(SKILL, 'dimension-cases.js'));
+  const gen = casesMod.generateDimensionCases({ task: API_REQ, module: '托管系统' });
+  const blob = gen.cases.map((c) => `${c.steps} ${c.expected}`).join('\n');
+  assert.ok(!/cancelled/.test(blob), '仍出现 cancelled');
+  assert.ok(!/状态变更记录表/.test(blob), '仍出现状态变更记录表');
+});
+
+t('有状态机的需求仍保留其状态词（不回归）', () => {
+  const casesMod = require(path.join(SKILL, 'dimension-cases.js'));
+  const gen = casesMod.generateDimensionCases({
+    task: '用户提交工单后为待处理，客服领取后变为处理中，处理完成变为已解决。',
+    module: '工单系统',
+  });
+  const blob = gen.cases.map((c) => `${c.steps} ${c.expected}`).join('\n');
+  assert.ok(/已解决/.test(blob), '真实状态机被误删');
+  assert.ok(!/cancelled/.test(blob), '英文状态常量泄漏进断言');
+});
+
 console.log(`\n结果：${passed} 通过 / ${failed} 失败`);
 process.exit(failed ? 1 : 0);

@@ -13350,12 +13350,35 @@ function extractApiRequirements(input) {
   return [...map.values()];
 }
 
-function buildApiTestCaseRows(apis, existingText = '') {
+function buildApiTestCaseRows(apis, existingText = '', reqCtx = null) {
   // 只有在原文确实存在“接口测试”章节时才按 API 编号去重；
   // 否则即使正文偶然提到 API-001，也要为每个接口补齐用例。
   const hasApiSection = /接口测试用例|接口测试|API\s*测试/i.test(existingText);
   const missing = apis.filter((a) => !hasApiSection || !new RegExp(`\\b${a.id}\\b`, 'i').test(existingText));
   if (!missing.length) return [];
+  /**
+   * 断言必须落在本系统的码体系上（2026-12-01）
+   *
+   * 这里原来写死 `HTTP 200 / code=0 / 401 或 403 / INVALID_PARAM / 409 /
+   * DUPLICATE_SUBMIT / 重复派奖扣减` —— 全是电商/通用模板。
+   * 实测任务 c0bf9eff：45 条接口用例（IT-API-*）整批套用这套模板，
+   * 与需求的 resultcode 体系（103000/103001/130xxx）和鉴权方式
+   * （clientId+sign，无角色无 token）完全不符，审核判 4 个 blocker。
+   *
+   * 现在按需求上下文生成：成功码用需求真值，失败判据用「不等于成功码」这种
+   * 可唯一判定的写法；需求没给码表时降级为中性表述，不套行业默认值。
+   */
+  const okCode = reqCtx && reqCtx.successCode && reqCtx.successCode.code ? reqCtx.successCode.code : '';
+  const okField = reqCtx && reqCtx.successCode && reqCtx.successCode.field && reqCtx.successCode.field !== '业务成功码'
+    ? reqCtx.successCode.field
+    : 'resultcode';
+  const okHint = okCode ? `${okField}=${okCode}` : '业务成功码';
+  const failHint = okCode ? `${okField} 不等于成功码 ${okCode}` : '返回业务失败码';
+  // 鉴权方式按需求描述取词，拿不到就用中性表述
+  const authWord = /clientId.*sign|sign.*clientId/i.test(String(reqCtx && (reqCtx.sourceText || reqCtx._text) || ''))
+    ? 'clientId + sign 签名'
+    : (/token/i.test(String(reqCtx && reqCtx._text || '')) ? '令牌' : '鉴权凭据');
+
   const rows = [];
   for (const api of missing) {
     const name = api.name || api.id;
@@ -13363,33 +13386,33 @@ function buildApiTestCaseRows(apis, existingText = '') {
     // 层级必须写：门禁把「层级」列为必填，系统自己补的用例不写层级，
     // 会自己把自己的用例判成不可用（实测任务 590f：39 条全中招，直接拉低 16 个百分点）。
     rows.push({ ...base, suffix: '01', type: '正向', layer: '正常', priority: '高', dimension: '② 数据 / 等价类划分法',
-      pre: '接口已部署；准备合法测试账号/令牌',
-      steps: `1. 按接口文档构造合法请求\n2. 调用 ${api.method} ${name}\n3. 校验响应体与落库结果`,
-      expect: `HTTP 200；响应体 code=0 且含 data 对象；${name} 返回的必填字段齐全且类型与接口文档一致` });
+      pre: '接口已部署；按需求准备好该接口要求的入参与鉴权材料',
+      steps: `1. 按需求文档构造合法请求\n2. 调用 ${api.method} ${name}\n3. 校验响应体与落库结果`,
+      expect: `返回成功状态且 ${okHint}；${name} 按需求返回的字段齐全且取值符合需求；不返回 5xx` });
     rows.push({ ...base, suffix: '02', type: '鉴权', layer: '异常', priority: '高', dimension: '① 用户 / 错误推测法',
-      pre: '未登录或使用无权限账号',
-      steps: `1. 不携带登录态\n2. 调用 ${api.method} ${name}\n3. 换用越权账号再调用一次`,
-      expect: '返回 401 或 403；响应体含错误码 unauthorized；不返回任何业务字段与其他用户数据' });
+      pre: `缺少或伪造${authWord}`,
+      steps: `1. 不携带${authWord}调用 ${api.method} ${name}\n2. 篡改${authWord}后再调用一次`,
+      expect: `两次均 ${failHint}；响应体含错误描述；不返回任何业务字段与数据` });
     rows.push({ ...base, suffix: '03', type: '参数异常', layer: '异常', priority: '中', dimension: '② 数据 / 边界值分析法+错误推测法',
       pre: '接口已部署',
-      steps: `1. 缺失必填参数调用 ${api.method} ${name}\n2. 参数类型错误再调用\n3. 超长/边界值再调用`,
-      expect: '三次均返回 400 或业务参数错误码 INVALID_PARAM；服务不返回 5xx，响应体不含堆栈或数据库信息' });
+      steps: `1. 缺失必填参数调用 ${api.method} ${name}\n2. 参数类型错误再调用\n3. 特殊字符/注入载荷再调用`,
+      expect: `三次均 ${failHint}；服务不返回 5xx，响应体不含堆栈或数据库信息` });
     rows.push({ ...base, suffix: '04', type: '边界', layer: '边界', priority: '中', dimension: '② 数据 / 边界值分析法',
-      pre: '接口已部署；已确定关键数值/长度字段的取值范围',
-      steps: `1. 取关键字段最小值与最大值调用 ${api.method} ${name}\n2. 取最小值-1 与最大值+1 再调用`,
-      expect: '最小值与最大值返回 200 且字段值原样回显；越界值返回 400 并在响应体给出字段名与允许范围' });
+      pre: '接口已部署；已按需求确定关键字段的取值范围（需求未定义时不做边界断言）',
+      steps: `1. 取需求定义的关键字段边界值调用 ${api.method} ${name}\n2. 取越界值再调用`,
+      expect: `边界内取值返回成功且 ${okHint}；越界值 ${failHint}，并在响应体给出字段名` });
     if (api.method === 'POST' || api.method === 'PUT' || api.method === 'PATCH') {
       rows.push({ ...base, suffix: '05', type: '幂等/重复提交', layer: '异常', priority: '中', dimension: '④ 操作 / 错误推测法',
-        pre: '同一用户/同一业务单号',
+        pre: '同一业务主键/同一幂等键',
         steps: `1. 连续两次提交相同请求调用 ${api.method} ${name}\n2. 查询业务表记录数`,
-        expect: '仅产生 1 条业务记录；第二次请求返回 409 或业务码 DUPLICATE_SUBMIT；不产生重复派奖/扣减' });
+        expect: `仅产生 1 条业务记录；第二次请求 ${failHint} 或返回与首次一致的结果；不产生重复业务数据` });
     }
   }
   return rows;
 }
 
-function buildApiTestCasesMarkdown(apis, existingText = '') {
-  const rows = buildApiTestCaseRows(apis, existingText);
+function buildApiTestCasesMarkdown(apis, existingText = '', reqCtx = null) {
+  const rows = buildApiTestCaseRows(apis, existingText, reqCtx);
   if (!rows.length) return '';
   const lines = [];
   lines.push('');
@@ -14464,6 +14487,8 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
                       const src = taskInput || a.task || '';
                       const ctx = ctxApi.deriveRequirementContext(src);
                       if (ctx && ctx.hasAny) {
+                        // 需求原文一并带上：接口用例模板要按「鉴权方式」等措辞生成
+                        ctx.sourceText = String(src).slice(0, 20000);
                         a.requirementContext = ctx;
                         // 存一份给基线用例落地用（落地在门禁循环之前）
                         toolRequirementContext = ctx;
@@ -14642,7 +14667,7 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
       if (agentId === 'test-case-generator') {
         const apis = extractApiRequirements(taskInput);
         if (apis.length > 0) {
-          const extra = buildApiTestCasesMarkdown(apis, text);
+          const extra = buildApiTestCasesMarkdown(apis, text, toolRequirementContext);
           if (extra) {
             text = appendToPrimaryDeliverable(text, extra);
             console.log(`[ApiCases] 已补齐 ${apis.length} 个接口的测试用例`);
