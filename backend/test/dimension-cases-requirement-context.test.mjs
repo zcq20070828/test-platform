@@ -1030,5 +1030,44 @@ t('响应字段契约已纳入门禁 pass', () => {
   assert.ok(/dataConsistencyPass && responseFieldPass/.test(gate), 'pass 判定缺响应字段项');
 });
 
+
+// 实测任务 db8bf86b 审核判：
+//   「写『17 位当前毫秒时间戳（如 1740460800000）』实为 13 位，
+//     与自定的 17 位 yyyyMMddHHmmssSSS 基线矛盾」
+// 用例自己声明格式、自己给的样例却不符，属自相矛盾。
+t('声明 N 位时间戳却用 13 位毫秒能被判出', () => {
+  const gate = require(path.join(BACKEND, 'lib', 'case-quality-gate.js'));
+  const cases = [
+    { id: 'G1', input: 'timestamp=20261201102030123', steps: '传 17 位时间戳=20261201102030123', expected: '成功' },
+    { id: 'G2', input: 'timestamp=1740460800000', steps: '取 17 位当前毫秒时间戳（如 1740460800000）', expected: '成功' },
+  ];
+  const r = gate.checkDeclaredFormatSelfConsistency(cases);
+  assert.deepStrictEqual(r.violations.map((v) => v.id), ['G2'], `误报/漏报：${r.violations.map((v) => v.id).join(',')}`);
+});
+
+t('sign 声明 MD5 但样例不是 32 位能被判出', () => {
+  const gate = require(path.join(BACKEND, 'lib', 'case-quality-gate.js'));
+  const r = gate.checkDeclaredFormatSelfConsistency([
+    { id: 'F1', input: 'sign=abc123', steps: 'sign 为 MD5（32 位）', expected: '签名正确' },
+    { id: 'F2', input: `sign=${'a'.repeat(32)}`, steps: 'sign 为 MD5（32 位）', expected: '签名正确' },
+  ]);
+  assert.deepStrictEqual(r.violations.map((v) => v.id), ['F1'], `误报/漏报：${r.violations.map((v) => v.id).join(',')}`);
+});
+
+t('不误伤「密钥前 16 位」这类非样例声明', () => {
+  const gate = require(path.join(BACKEND, 'lib', 'case-quality-gate.js'));
+  const r = gate.checkDeclaredFormatSelfConsistency([
+    { id: 'K1', input: '手机号 13800138000', steps: 'sign 取 ClientSecret 前 16 位', expected: '签名正确' },
+    { id: 'K2', input: 'resultcode=103000', steps: '查 10 位返回码', expected: '成功' },
+  ]);
+  assert.strictEqual(r.violations.length, 0, `误报：${r.violations.map((v) => v.detail).join(';')}`);
+});
+
+t('格式自洽已纳入门禁 pass', () => {
+  const gate = fs.readFileSync(path.join(BACKEND, 'lib', 'case-quality-gate.js'), 'utf8');
+  assert.ok(/formatSelfPass/.test(gate), '未接入 pass');
+  assert.ok(/responseFieldPass && formatSelfPass/.test(gate), 'pass 判定缺格式自洽项');
+});
+
 console.log(`\n结果：${passed} 通过 / ${failed} 失败`);
 process.exit(failed ? 1 : 0);

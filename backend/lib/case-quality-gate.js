@@ -1543,6 +1543,101 @@ export function checkResponseFieldContract(cases, ctx = {}) {
   return { total: cases.length, checked, violations, overLimit: violations.length > 0 };
 }
 
+/**
+ * 用例自定的格式基线必须被它自己的数据遵守（2026-12-01）
+ *
+ * 实测任务 db8bf86b 审核判：
+ *   「TC-037~TC-041 写『17 位当前毫秒时间戳（如 1740460800000）』实为 13 位，
+ *     另有『当前秒级时间戳』，与自定的 17 位 yyyyMMddHHmmssSSS 基线矛盾」
+ *   「TC-053 getUserInfo 入参 expireTime=1800000000000（13 位毫秒），
+ *     与需求『年月日粒度如 20261231』及落库断言矛盾」
+ * 这类是**自相矛盾**：用例自己声明了格式，自己给的样例却不符。
+ *
+ * 判据（只认明确的格式声明，不猜）：
+ *   ① 文本里声明「N 位」且样例值位数 ≠ N；
+ *   ② 声明 yyyyMMddHHmmssSSS（17 位）但样例是 13 位毫秒时间戳；
+ *   ③ 声明 MD5（32 位）但样例长度不是 32。
+ *
+ * @param {Array} cases
+ * @returns {{total:number, checked:number, violations:Array, overLimit:boolean}}
+ */
+export function checkDeclaredFormatSelfConsistency(cases) {
+  const list = Array.isArray(cases) ? cases : [];
+  const empty = { total: 0, checked: 0, violations: [], overLimit: false };
+  if (!list.length) return { ...empty, skipped: 'no-cases' };
+
+  const violations = [];
+  let checked = 0;
+  for (const c of list) {
+    const blob = `${c.input || ''} ${c.steps || ''} ${c.expected || ''}`;
+    const issues = [];
+
+    // ① 声明「N 位」+ 紧邻的样例值，位数必须一致
+    //
+    // 必须紧邻。第一版允许中间隔 24 个字，误报一片：
+    //   「签名取 ClientSecret 前 16 位」+「手机号 13800138000」→ 判 16 vs 11
+    //   「返回码 103000」+ 前面某句的「10 位」→ 判 10 vs 6
+    // 现在只认 `N 位时间戳=xxxx` / `N 位的 xxxx` / `xxxx（N 位）` 三种紧邻形态。
+    const nearForms = [
+      /(\d{1,2})\s*位(?:的)?(?:纯数字)?(?:时间戳|字符串|编码|数字)?\s*[=＝:：]\s*["“']?(\d{6,40})["”']?/g,
+      /["“']?(\d{6,40})["”']?\s*[（(]\s*(\d{1,2})\s*位\s*[)）]/g,
+    ];
+    for (const re of nearForms) {
+      for (const m of blob.matchAll(re)) {
+        const a = m[1];
+        const b = m[2];
+        const declared = Number(/^\d{1,2}$/.test(a) ? a : b);
+        const sample = /^\d{1,2}$/.test(a) ? b : a;
+        if (!Number.isFinite(declared) || !sample) continue;
+        if (declared !== String(sample).length) {
+          issues.push(`声明 ${declared} 位，样例「${sample}」实为 ${String(sample).length} 位`);
+        }
+        break;
+      }
+      if (issues.length) break;
+    }
+
+    // ② 声明 N 位时间戳却给 13 位毫秒时间戳
+    //
+    // 实测：「17 位当前毫秒时间戳（如 1740460800000）」——13 位毫秒是**位数不对**，
+    // 不只是 yyyyMMddHHmmssSSS 场景。判据：声明 N（N≥14）位时间戳，
+    // 同时出现 13 位毫秒数，且没有给出符合 N 位的样例。
+    const declaredTsBits = [...blob.matchAll(/(\d{2})\s*位(?:的)?(?:当前)?(?:毫秒)?时间戳/g)].map((m) => Number(m[1]));
+    if (declaredTsBits.some((n) => n >= 14)) {
+      const need = Math.max(...declaredTsBits.filter((n) => n >= 14));
+      const samples = [...blob.matchAll(/\b(\d{10,20})\b/g)].map((m) => m[1]);
+      const millis13 = samples.filter((v) => v.length === 13);
+      const okSample = samples.some((v) => v.length === need);
+      if (millis13.length && !okSample) {
+        issues.push(`声明 ${need} 位时间戳，样例却用 13 位毫秒 ${millis13[0]}`);
+      }
+    }
+
+    // ③ sign=xxx 宣称 MD5（32 位）但值不是 32 位
+    //
+    // 只认 `sign=值` 这种明确赋值。第一版扫全篇 8~64 位十六进制，
+    // 把 17 位时间戳也当成签名样例比对，误报 4~8 条。
+    for (const m of blob.matchAll(/\bsign\s*[=＝:：]\s*["“']?([A-Za-z0-9]{6,64})["”']?/g)) {
+      const v = m[1];
+      if (!/MD5|32\s*位/i.test(blob)) break;
+      if (!/^[0-9a-fA-F]+$/.test(v)) continue;      // 非十六进制不按 MD5 判
+      if (v.length !== 32) {
+        issues.push(`sign 声明 MD5（32 位），样例「${v}」实为 ${v.length} 位`);
+        break;
+      }
+    }
+
+    if (issues.length) {
+      checked += 1;
+      violations.push({
+        id: c.id || '',
+        detail: `${c.id || ''} 格式声明与数据不符：${issues[0]}`,
+      });
+    }
+  }
+  return { total: list.length, checked, violations, overLimit: violations.length > 0 };
+}
+
 export function checkDeliverable(text, options = {}) {
   const minRate = Number(options.minUsabilityRate ?? 0.85);
   const original = String(options.originalInput || '');
@@ -1694,6 +1789,10 @@ export function checkDeliverable(text, options = {}) {
   const responseFields = checkResponseFieldContract(cases, options.reqContext || {});
   const responseFieldPass = !responseFields.overLimit;
 
+  // ⑧ 用例自定的格式基线必须被自己的数据遵守（2026-12-01）
+  const fmtSelf = checkDeclaredFormatSelfConsistency(cases);
+  const formatSelfPass = !fmtSelf.overLimit;
+
   const fabrication = {
     quantityIssues,
     quantityPass,
@@ -1739,11 +1838,14 @@ export function checkDeliverable(text, options = {}) {
     responseFieldViolations: responseFields.violations,
     responseFieldSamples: (responseFields.violations || []).slice(0, 6).map((v) => v.detail),
     responseFieldPass,
+    formatSelfViolations: fmtSelf.violations,
+    formatSelfSamples: (fmtSelf.violations || []).slice(0, 6).map((v) => v.detail),
+    formatSelfPass,
   };
 
   const pass = usabilityPass && dimensionPass && quantityPass && inventionPass && constraintPass
     && declaredTotalPass && traceabilityPass && assertionPass && dbObjectPass && endpointCodePass
-    && dataConsistencyPass && responseFieldPass;
+    && dataConsistencyPass && responseFieldPass && formatSelfPass;
 
   return {
     applicable: true,
