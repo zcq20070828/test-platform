@@ -1584,3 +1584,81 @@ export const qualityApi = {
     return request('/api/quality/threshold', { method: 'POST', body: JSON.stringify({ rate }) })
   },
 }
+
+/**
+ * 本机自动化执行（2026-12-01）
+ *
+ * 中台部署在公网，待测网页只监听测试电脑的回环地址。这里对接的是
+ * 「已配对电脑 + 预登记套件」的建单与状态，执行本身由本机 Runner 完成。
+ * 接口说明见 backend/local-runner/routes.js 顶部。
+ */
+export const localTestApi = {
+  /** 生成一次性配对码（短时有效，只能给一台电脑用一次） */
+  async createPairCode(): Promise<ApiResponse<{ code: string; expiresAt: string; ttlSeconds: number; hint: string }>> {
+    return request('/api/local-test/pair-codes', { method: 'POST', body: JSON.stringify({}) })
+  },
+
+  /** 本人已配对的电脑（含在线状态与已登记套件） */
+  async listRunners(): Promise<ApiResponse<{ runners: RunnerDevice[]; supportedTestTypes: string[] }>> {
+    return request('/api/local-test/runners')
+  },
+
+  /** 吊销设备凭据（丢失电脑时用） */
+  async revokeRunner(runnerId: string): Promise<ApiResponse<{ success: boolean }>> {
+    return request(`/api/local-test/runners/${runnerId}/revoke`, { method: 'POST', body: JSON.stringify({}) })
+  },
+
+  /**
+   * 在本机运行：创建任务 + 运行记录，任务直接进队列等 Runner 领。
+   * requestId 由调用方生成并复用（重复点击同一个 requestId 只会建一单）。
+   */
+  async createRun(payload: {
+    runnerId: string
+    suiteId: string
+    suiteVersion: string
+    requestId: string
+    input?: string
+  }): Promise<ApiResponse<{ taskId: string; runId: string; reused: boolean }>> {
+    return request('/api/local-test/runs', { method: 'POST', body: JSON.stringify(payload) })
+  },
+
+  /** 运行状态（任务详情里已带 localRun，这个用于轮询兜底） */
+  async getRun(runId: string): Promise<ApiResponse<{ run: LocalRunInfo }>> {
+    return request(`/api/local-test/runs/${runId}`)
+  },
+}
+
+/** 已配对设备（后端 local_runners 列表项） */
+export interface RunnerDevice {
+  id: string
+  name: string
+  platform?: string | null
+  arch?: string | null
+  status: 'active' | 'revoked'
+  online: boolean
+  lastSeenAt?: string | null
+  runnerVersion?: string | null
+  capabilities?: {
+    testTypes?: string[]
+    browsers?: string[]
+    suites?: Array<{ id: string; name?: string; version: string }>
+  } | null
+}
+
+/** 本机运行记录摘要（任务详情/运行面板共用） */
+export interface LocalRunInfo {
+  id: string
+  status: 'queued' | 'claimed' | 'running' | 'completed' | 'failed' | 'interrupted'
+  statusLabel?: string
+  verdict?: 'passed' | 'failed' | 'error' | 'skipped' | null
+  suiteId: string
+  suiteVersion: string
+  runnerId: string
+  runnerName?: string | null
+  attempt?: number
+  leaseExpiresMs?: number | null
+  startedAt?: string | null
+  finishedAt?: string | null
+  summary?: { total: number; passed: number; failed: number; skipped: number; duration: number } | null
+  error?: string | null
+}

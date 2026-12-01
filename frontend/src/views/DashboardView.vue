@@ -9,6 +9,7 @@ import IntentConfirmDialog from '@/components/IntentConfirmDialog.vue'
 import type { AttachmentFile, ChatMessage } from '@/types'
 import { getAuthHeaders, request, taskApi } from '@/api'
 import MsIcon from '@/components/MsIcon.vue'
+import LocalRunnerPanel from '@/components/LocalRunnerPanel.vue'
 import { getAgentIcon } from '@/utils/agentIcons'
 import { toAttachmentPayloads, describeAttachments, type AttachmentPayload } from '@/utils/attachment'
 
@@ -154,6 +155,35 @@ const hasRunningTask = computed(() => {
   // 备用:检查 currentRunningTaskId
   return !!currentRunningTaskId.value
 })
+
+/**
+ * 本机运行建单成功（2026-12-01）
+ *
+ * 任务已经进队列等 Runner 领，这里立刻把它补进对话流，
+ * 否则用户点完「本机运行」看不到任何反馈，只能切到任务页去确认。
+ */
+async function onLocalRunCreated({ taskId }: { taskId: string; runId: string }) {
+  try {
+    const task = await taskApi.getById(taskId)
+    if (task && !store.tasks.some((t) => t.id === task.id)) {
+      store.tasks.unshift(task)
+    }
+  } catch (e) {
+    console.warn('[Dashboard] 读回本机任务失败（Runner 执行完成后仍会推送结果）:', e)
+  }
+  writeLocalRunMessage(taskId)
+}
+
+/** 写一条系统消息，说明任务在排队等本机领取 */
+function writeLocalRunMessage(taskId: string) {
+  store.messages.push({
+    id: `local-run-${taskId}`,
+    role: 'system',
+    type: 'system',
+    content: `任务 ${taskId} 已提交到本机，等待 Runner 领取。执行结果与失败截图会回到这条任务。`,
+    timestamp: new Date().toISOString(),
+  } as ChatMessage)
+}
 
 // 监听选中智能体变化,自动保存/恢复消息
 
@@ -867,6 +897,14 @@ onUnmounted(() => {
         <span class="pto-badge pto-badge--running">任务执行中</span>
       </span>
     </div>
+
+    <!-- 本机运行（2026-12-01）：待测网页只监听测试电脑的回环地址时，
+         服务器上的 Playwright 访问不到它，改由已配对的本机 Runner 执行。
+         只有 UI/E2E 智能体才显示——首版套件只覆盖 Web。 -->
+    <LocalRunnerPanel
+      :agent-id="selectedAgentId"
+      @created="onLocalRunCreated"
+    />
 
     <!-- AI评估智能体提示 -->
     <div v-if="selectedAgentId === 'ai-evaluation-agent'" class="evaluation-hint">

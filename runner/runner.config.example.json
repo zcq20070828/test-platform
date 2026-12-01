@@ -1,0 +1,42 @@
+{
+  "// 说明": "Runner 配置。复制成 runner.config.json 后按实际情况改；runner.config.json 与 .runner-state.json 都不进版本库。",
+  "server": "https://qa.example.com",
+  "suites": [
+    {
+      "// 说明": "套件由项目组发布带版本；中台只认 id + version，步骤与本机地址留在电脑上。",
+      "id": "web-smoke",
+      "name": "Web 冒烟",
+      "version": "1.0.0",
+      "baseUrl": "http://127.0.0.1:5173",
+      "timeout": 15000,
+      "headless": true,
+      "screenshotOnFail": true,
+      "stopOnFail": false,
+      "vars": {
+        "username": "替换成本机测试账号",
+        "password": "替换成本机测试口令"
+      },
+      "cases": [
+        {
+          "name": "首页可打开并显示标题",
+          "steps": [
+            { "action": "goto", "url": "/" },
+            { "action": "waitfor", "selector": "body" },
+            { "action": "expecttext", "selector": "body", "text": "测试中台" }
+          ]
+        },
+        {
+          "name": "登录后进入工作台",
+          "steps": [
+            { "action": "goto", "url": "/login" },
+            { "action": "fill", "selector": "input[placeholder*='用户名']", "value": "{{username}}" },
+            { "action": "fill", "selector": "input[type='password']", "value": "{{password}}" },
+            { "action": "click", "selector": "button[type='submit']" },
+            { "action": "waitfor", "selector": ".dashboard", "timeout": 20000 },
+            { "action": "expectvisible", "selector": ".dashboard" }
+          ]
+        }
+      ]
+    }
+  ]
+}

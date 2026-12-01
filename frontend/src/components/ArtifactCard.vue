@@ -285,9 +285,21 @@ async function onPreview() {
     }
     const ct = String(res.headers.get('content-type') || '')
     if (ct.startsWith('image/')) {
-      // 图片：转成 data URL 直接展示
+      // 图片：转 **data URL** 直接展示（2026-12-01 修）
+      //
+      // 原来用 URL.createObjectURL(blob) 生成 blob: URL，但预览内容要过
+      // sanitizeHtml(DOMPurify) 才能进 v-html，而 DOMPurify 默认只放行
+      // http/https/mailto/tel 等已知协议，blob: 会被判为未知协议把 src 清空 ——
+      // 现场表现是「预览弹窗打开、标题正确、图是空的」，失败截图看不到。
+      // data: 在图片上是 DOMPurify 默认允许的，且不需要回收 objectURL。
       const blob = await res.blob()
-      previewHtml.value = `<p style="text-align:center"><img src="${URL.createObjectURL(blob)}" style="max-width:100%" /></p>`
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader()
+        reader.onload = () => resolve(String(reader.result || ''))
+        reader.onerror = () => reject(reader.error)
+        reader.readAsDataURL(blob)
+      })
+      previewHtml.value = `<p class="preview-image"><img src="${dataUrl}" alt="${escapeHtml(String(props.artifact.name || '截图'))}" /></p>`
     } else {
       // 服务端已转成 HTML（CSP sandbox 保护过），直接展示
       previewHtml.value = await res.text()
@@ -479,5 +491,15 @@ defineExpose({ hasContent, canPreview, resolveContent })
   border: 1px solid var(--el-border-color);
   padding: 6px 8px;
   font-size: 13px;
+}
+/* 图片预览：宽高写在 CSS 里而不是内联 style —— sanitizeHtml 会剥掉 style 属性
+   （防注入），内联样式进不到 DOM，图片会按原始像素撑破弹窗。 */
+.artifact-preview :deep(.preview-image) {
+  text-align: center;
+  margin: 0;
+}
+.artifact-preview :deep(.preview-image img) {
+  max-width: 100%;
+  height: auto;
 }
 </style>

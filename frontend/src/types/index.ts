@@ -99,6 +99,33 @@ export interface Task {
   createdAt?: string
   updatedAt?: string
   completedAt?: string
+  /**
+   * 本机运行信息（2026-12-01）
+   *
+   * 只有「本机运行」建的单才有这个字段。运行状态（跑没跑完）与
+   * runVerdict（应用对不对）分开存，前端据此显示「已完成 · 用例失败」
+   * 这类组合结论，而不是把两者混成一个 status。
+   */
+  localRun?: {
+    id: string
+    status: 'queued' | 'claimed' | 'running' | 'completed' | 'failed' | 'interrupted'
+    statusLabel?: string
+    verdict?: 'passed' | 'failed' | 'error' | 'skipped' | null
+    suiteId: string
+    suiteVersion: string
+    runnerId: string
+    runnerName?: string | null
+    attempt?: number
+    leaseExpiresMs?: number | null
+    startedAt?: string | null
+    finishedAt?: string | null
+    summary?: { total: number; passed: number; failed: number; skipped: number; duration: number } | null
+    error?: string | null
+  } | null
+  /** 本机运行的断言结论（passed / failed / error / skipped） */
+  runVerdict?: 'passed' | 'failed' | 'error' | 'skipped' | null
+  /** 断言结论的中文标签（后端生成，保证措辞统一） */
+  runVerdictLabel?: string | null
   // 成本统计字段（数据库 tasks 表映射）
   manualHours?: number | null
   actualCost?: number | null
