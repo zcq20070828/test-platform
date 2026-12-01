@@ -237,5 +237,53 @@ t('本机文件路径不算接口', () => {
   }
 });
 
+
+console.log('\n-- 模板残留检测 --');
+
+// 实测任务 9d76ceeb：审核判出 3 条「操作操作」+ 4 条 SOLD_OUT/readyState/pageNum，
+// 这些在生成端有清理逻辑但漏到了交付物里，门禁当时也不查。
+t('电商/长连接/分页模板词能被判出', () => {
+  const gate = require(path.join(ROOT, 'backend', 'lib', 'case-quality-gate.js'));
+  const cases = [
+    { id: 'A', name: '弹性', expected: '返回 SOLD_OUT' },
+    { id: 'B', name: '实时', expected: 'readyState=1' },
+    { id: 'C', name: '分页', input: 'pageNum=1&pageSize=20' },
+    { id: 'D', name: '残缺', expected: '鉴权身份可见全部操作操作' },
+    { id: 'OK', name: '正常', expected: '返回 resultcode=103000 且 data.mobile 非空' },
+  ];
+  const r = gate.checkTemplateResidue(cases, {});
+  const ids = r.violations.map((v) => v.id).sort();
+  assert.deepStrictEqual(ids, ['A', 'B', 'C', 'D'], `误报/漏报：${ids.join(',')}`);
+  assert.ok(!ids.includes('OK'), '正常用例被误判');
+});
+
+t('需求本身含该领域特征时不判（不误伤电商系统）', () => {
+  const gate = require(path.join(ROOT, 'backend', 'lib', 'case-quality-gate.js'));
+  const cases = [
+    { id: 'E1', expected: '库存不足返回 SOLD_OUT' },
+    { id: 'E2', expected: 'SSE 推送 readyState=1' },
+  ];
+  const r = gate.checkTemplateResidue(cases, { hasCommerce: true, hasStreaming: true });
+  assert.strictEqual(r.violations.length, 0, `电商/流式需求被误判：${r.violations.map((v) => v.detail).join(';')}`);
+});
+
+t('合法中文叠用不算残缺串', () => {
+  const gate = require(path.join(ROOT, 'backend', 'lib', 'case-quality-gate.js'));
+  const r = gate.checkTemplateResidue([
+    { id: 'L1', expected: '一对一对地提交' },
+    { id: 'L2', expected: '一步一步执行' },
+  ], {});
+  assert.strictEqual(r.violations.length, 0, `合法叠用被误判：${r.violations.map((v) => v.detail).join(';')}`);
+});
+
+t('模板残留已纳入 pass 且会触发修复指令', () => {
+  const gateSrc = fs.readFileSync(path.join(ROOT, 'backend', 'lib', 'case-quality-gate.js'), 'utf8');
+  assert.ok(/templateResiduePass/.test(gateSrc), '未纳入 pass');
+  assert.ok(/preflightPass && templateResiduePass/.test(gateSrc), 'pass 判定缺残留项');
+  assert.ok(/含模板残留（\$\{residue\.length\} 条）/.test(gateSrc), '修复指令未包含残留段');
+  const serverSrc = fs.readFileSync(path.join(ROOT, 'backend', 'server.js'), 'utf8');
+  assert.ok(/templateResiduePass === false/.test(serverSrc), '未纳入全文重写触发条件');
+});
+
 console.log(`\n结果：${pass} 通过 / ${fail} 失败`);
 process.exit(fail ? 1 : 0);

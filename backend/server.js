@@ -15207,11 +15207,19 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
           // 「整批用例建立在同一个虚构约束上」（实测 195/222 条基于长度 255）。
           // 外科式修复按用例行替换动不到根，模型只会给每行补一句「原文未定义」，
           // 而门禁认的是类别级说明，补完还是不过 → 空转到轮次耗尽被一票否决。
+          /**
+           * 事实性问题都走全文重写（2026-12-01 补模板残留）
+           *
+           * 模板残留（SOLD_OUT/readyState/pageNum/「操作操作」）散布在多条用例里，
+           * 外科式修复只改「预期结果/执行步骤」这类字段改不到它们；
+           * 而且实测审核会因此判 fact/format major 并拉低中位数。
+           */
           const hasFabricationIssue = gateReport.applicable && !gateReport.pass
             && gateReport.fabrication
             && (gateReport.fabrication.quantityPass === false
               || gateReport.fabrication.inventionPass === false
-              || gateReport.fabrication.constraintPass === false);
+              || gateReport.fabrication.constraintPass === false
+              || gateReport.fabrication.templateResiduePass === false);
 
           if (hasFabricationIssue && CASE_QUALITY_AUTO_REPAIR && repairRound < CASE_QUALITY_MAX_REPAIR_ROUNDS) {
             repairRound += 1;
@@ -15220,6 +15228,7 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
               gateReport.fabrication.quantityPass === false ? '数量自相矛盾' : '',
               gateReport.fabrication.inventionPass === false ? '疑似编造' : '',
               gateReport.fabrication.constraintPass === false ? '约束值无依据' : '',
+              gateReport.fabrication.templateResiduePass === false ? '模板残留' : '',
             ].filter(Boolean);
             console.log(`[CaseGate] ${agentId} 事实性不通过（${fabLabels.join('/')}），发起第 ${repairRound} 轮全文重写修复`);
             broadcast({
@@ -15272,7 +15281,8 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
                   && (fabAfter.inventionPass !== false || gateReport.fabrication.inventionPass !== false)
                   // 约束项同理：重写后仍然无依据就别采纳，否则会「修了一轮等于没修」，
                   // 下一轮门禁再判一次不通过，白白烧一轮额度。
-                  && (fabAfter.constraintPass !== false || gateReport.fabrication.constraintPass !== false);
+                  && (fabAfter.constraintPass !== false || gateReport.fabrication.constraintPass !== false)
+                  && (fabAfter.templateResiduePass !== false || gateReport.fabrication.templateResiduePass !== false);
                 if (better) {
                   text = rewritten;
                   console.log(`[CaseGate] 全文重写已采纳（可用率 ${(gateReport.usabilityRate * 100).toFixed(1)}% → ${(recheck.usabilityRate * 100).toFixed(1)}%）`);

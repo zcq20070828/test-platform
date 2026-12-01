@@ -1937,6 +1937,78 @@ export function checkNoPreflightEndpoints(cases) {
   return { total: list.length, checked, violations, overLimit: violations.length > 0 };
 }
 
+/**
+ * 检测交付物里的「模板残留」（2026-12-01）
+ *
+ * 实测任务 9d76ceeb 的审核意见里，有两类经得起复核的真缺陷：
+ *   ① 「鉴权身份可见全部操作操作」「鉴权失败码」—— 生成端替换词时留下的残缺串
+ *   ② 「SOLD_OUT」「readyState=1」「pageNum/pageSize/list/total」——
+ *      电商/前端模板词，而需求是被测托管系统（无库存概念、无 SSE、无分页）
+ *
+ * 这两类在生成端（dimension-cases / design-methods）已有清理逻辑，
+ * 但实测仍会漏到交付物里。门禁侧再验一遍，成本极低、收益直接。
+ *
+ * 判据只收「明确不属于当前需求」的词：
+ *   · 电商域：SOLD_OUT / 库存 / 超卖 / 下单 / 优惠券 / 购物车
+ *   · SSE/长连接：readyState / EventSource / SSE
+ *   · 分页约定：pageNum / pageSize / pageIndex / pageNo
+ *   · 残缺串：连续重复的二字词（操作操作 / 列表列表）
+ * 不判「返回」「成功」这类通用词，避免误伤。
+ *
+ * @param {Array} cases
+ * @param {Object} [ctx] { hasUI, hasCommerce, hasStreaming }
+ * @returns {{total:number, checked:number, violations:Array, overLimit:boolean}}
+ */
+export function checkTemplateResidue(cases, ctx = {}) {
+  const list = Array.isArray(cases) ? cases : [];
+  const empty = { total: 0, checked: 0, violations: [], overLimit: false };
+  if (!list.length) return { ...empty, skipped: 'no-cases' };
+
+  // 需求本身具备该领域特征时不判（例如真做电商系统的需求）
+  const allowCommerce = ctx.hasCommerce === true;
+  const allowStreaming = ctx.hasStreaming === true;
+
+  const violations = [];
+  let checked = 0;
+  for (const c of list) {
+    const blob = `${c.name || ''} ${c.input || ''} ${c.steps || ''} ${c.expected || ''} ${c.precondition || ''}`;
+    if (!blob.trim()) continue;
+    checked += 1;
+    const hits = [];
+
+    if (!allowCommerce) {
+      const m = blob.match(/\bSOLD_OUT\b|库存|超卖|优惠券|购物车|下单成功/);
+      if (m) hits.push(`电商模板词「${m[0]}」`);
+    }
+    if (!allowStreaming) {
+      const m = blob.match(/\breadyState\b|\bEventSource\b|\bSSE\b/);
+      if (m) hits.push(`长连接模板词「${m[0]}」`);
+    }
+    const page = blob.match(/\bpageNum\b|\bpageSize\b|\bpageIndex\b|\bpageNo\b/);
+    if (page) hits.push(`分页模板词「${page[0]}」`);
+
+    /**
+     * 残缺串：同一个二字词紧邻重复（操作操作 / 列表列表）
+     *
+     * 但中文里「一对一对」「一步一步」这类叠用是正常表达，
+     * 实测把它们判成残缺是误报（任务 0129d8f1 的 TC-131）。
+     * 排除常见的合法叠用词。
+     */
+    const LEGIT_REDUP = /一对|一步|一个|一条|一天|一遍|一家|一次|一点|一般|一起|一样|一直|一边/;
+    const dup = blob.match(/([\u4e00-\u9fa5]{2})\1/);
+    if (dup && !LEGIT_REDUP.test(dup[1])) hits.push(`残缺重复串「${dup[1]}${dup[1]}」`);
+
+    if (hits.length) {
+      violations.push({
+        id: c.id || '',
+        hits: [...new Set(hits)],
+        detail: `${c.id || ''} 含模板残留：${[...new Set(hits)].join('；')}`,
+      });
+    }
+  }
+  return { total: list.length, checked, violations, overLimit: violations.length > 0 };
+}
+
 export function checkDeliverable(text, options = {}) {
   const minRate = Number(options.minUsabilityRate ?? 0.85);
   const original = String(options.originalInput || '');
@@ -2112,6 +2184,13 @@ export function checkDeliverable(text, options = {}) {
   const preflight = checkNoPreflightEndpoints(cases);
   const preflightPass = !preflight.overLimit;
 
+  // ⑫ 模板残留：电商/长连接/分页模板词与残缺重复串（2026-12-01）
+  const residue = checkTemplateResidue(cases, {
+    hasCommerce: !!(options.reqContext && options.reqContext.hasCommerce),
+    hasStreaming: !!(options.reqContext && options.reqContext.hasStreaming),
+  });
+  const templateResiduePass = !residue.overLimit;
+
   const fabrication = {
     quantityIssues,
     quantityPass,
@@ -2175,12 +2254,15 @@ export function checkDeliverable(text, options = {}) {
     preflightViolations: preflight.violations,
     preflightSamples: (preflight.violations || []).slice(0, 6).map((v) => v.detail),
     preflightPass,
+    templateResidueViolations: residue.violations,
+    templateResidueSamples: (residue.violations || []).slice(0, 6).map((v) => v.detail),
+    templateResiduePass,
   };
 
   const pass = usabilityPass && dimensionPass && quantityPass && inventionPass && constraintPass
     && declaredTotalPass && traceabilityPass && assertionPass && dbObjectPass && endpointCodePass
     && dataConsistencyPass && responseFieldPass && formatSelfPass && codeConsistencyPass
-    && boundaryDistinctPass && preflightPass;
+    && boundaryDistinctPass && preflightPass && templateResiduePass;
 
   return {
     applicable: true,
@@ -2397,6 +2479,29 @@ export function buildRepairPrompt(report, options = {}) {
   // 这两类以前只由审核 LLM 主观提出、作为建议放行；现在会直接阻断交付，
   // 所以必须在修复指令里写清楚「错在哪、怎么改」，否则模型无从下手。
   const fab = report.fabrication;
+  /**
+   * 模板残留（2026-12-01）
+   *
+   * 实测任务 9d76ceeb：审核判出 3 条模板占位（「操作操作」）+ 4 条电商/前端残留
+   * （SOLD_OUT/readyState/pageNum），但门禁的修复指令里没提这一类，
+   * 模型不知道要改，于是一轮轮重写都改不掉。
+   */
+  const residue = (report.fabrication && Array.isArray(report.fabrication.templateResidueViolations))
+    ? report.fabrication.templateResidueViolations
+    : [];
+  if (residue.length) {
+    lines.push('');
+    lines.push(`16. 含模板残留（${residue.length} 条）：以下用例里有不属于本需求的模板词或残缺串。`);
+    for (const v of residue.slice(0, maxList)) {
+      lines.push(`   - ${v.detail}`);
+    }
+    lines.push('   改法：');
+    lines.push('   - 电商类词（SOLD_OUT/库存/超卖/优惠券/购物车）→ 换成该接口实际定义的业务状态或码值；');
+    lines.push('   - 长连接类词（readyState/EventSource/SSE）→ 本需求无长连接时直接删除该断言；');
+    lines.push('   - 分页类词（pageNum/pageSize）→ 本需求无分页时删除，或改成需求定义的字段名；');
+    lines.push('   - 残缺重复串（如「操作操作」）→ 修正为正常表述（如「操作」）。');
+  }
+
   if (fab?.quantityIssues?.length) {
     lines.push('');
     lines.push(`13. 数量自相矛盾（${fab.quantityIssues.length} 处）：文中声明的数量与实际列举不符，必须改成一致。`);
