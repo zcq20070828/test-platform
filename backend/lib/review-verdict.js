@@ -565,7 +565,26 @@ export function decideReviewVerdictByDensity(results, options = {}) {
   const median = sorted.length === 0 ? null
     : (sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2);
 
-  const density = totalCases > 0 ? union.major / totalCases : (union.major > 0 ? 1 : 0);
+  /**
+   * major 密度：分母缺失时不假装「100%」（2026-12-01）
+   *
+   * 原写法 `totalCases > 0 ? major/totalCases : (major > 0 ? 1 : 0)` ——
+   * 非用例类交付物（需求分析报告、方案、报告）根本没有用例总数，
+   * 于是只要审核报了 1 条 major，density 就变成 1（100%），
+   * 必然触发「密度超限」判定。这是隐性 bug：
+   * 实测 review_stats 里大量出现「major密度=100.0%（分母 0）」。
+   *
+   * 现在：分母为 0 时 density 记 null，判定改用**绝对条数**兜底
+   * （major 数超过 majorAbsoluteLimit 才判超限，默认 8 条）。
+   */
+  const density = totalCases > 0 ? union.major / totalCases : null;
+  const majorAbsoluteLimit = Number(options.majorAbsoluteLimit ?? 8);
+  const densityOverLimit = density === null
+    ? union.major > majorAbsoluteLimit
+    : density > majorLimit;
+  const densityWarn = density === null
+    ? union.major > majorAbsoluteLimit * 0.6
+    : density > majorWarn;
   const base = {
     scores,
     median,
@@ -574,7 +593,10 @@ export function decideReviewVerdictByDensity(results, options = {}) {
     vetoTriggered,
     gatePassed,
     union: { blocker: union.blocker, major: union.major, minor: union.minor, total: union.issues.length },
-    majorDensity: Math.round(density * 1000) / 1000,
+    majorDensity: density === null ? null : Math.round(density * 1000) / 1000,
+    majorAbsolute: union.major,
+    densityOverLimit,
+    densityWarn,
     totalCases,
     issues: union.issues,
   };
@@ -623,30 +645,34 @@ export function decideReviewVerdictByDensity(results, options = {}) {
   // 门禁已达标：按问题密度判定（不依赖中位数，因此单审核员跑出结果也能判）
   const enoughForMedian = validScores.length >= minValid;
 
-  const pct = (density * 100).toFixed(1);
+  // density 为 null（非用例类交付物）时，文案用绝对条数表达
+  const pct = density === null ? null : (density * 100).toFixed(1);
+  const densityText = density === null
+    ? `major ${union.major} 条（无用例分母，按绝对值判定）`
+    : `major 密度 ${pct}%（${union.major}/${totalCases}）`;
   // 综合分兜底：模型给的综合分很高时，不再因密度卡人（避免密度分母失真导致的误判）
   if (enoughForMedian && median != null && median >= threshold) {
     return {
       ...base,
       passed: true,
       verdict: 'passed',
-      reason: `门禁客观达标，审核中位数 ${median} ≥ ${threshold}（去重问题 ${union.issues.length} 条，major 密度 ${pct}%）`,
+      reason: `门禁客观达标，审核中位数 ${median} ≥ ${threshold}（去重问题 ${union.issues.length} 条，${densityText}）`,
     };
   }
-  if (density <= majorLimit) {
+  if (!densityOverLimit) {
     return {
       ...base,
       passed: true,
       verdict: 'passed',
-      reason: `门禁客观达标，无 blocker，major 密度 ${pct}%（${union.major}/${totalCases}）≤ ${(majorLimit * 100).toFixed(0)}%`,
+      reason: `门禁客观达标，无 blocker，${densityText} 未超限`,
     };
   }
-  if (density <= majorWarn) {
+  if (!densityWarn) {
     return {
       ...base,
       passed: true,
       verdict: 'passed_with_notes',
-      reason: `门禁客观达标、无 blocker，major 密度 ${pct}% ≤ ${(majorWarn * 100).toFixed(0)}%：允许交付，${union.issues.length} 条审核意见作为改进建议保留`,
+      reason: `门禁客观达标、无 blocker，${densityText} 处于告警区间：允许交付，${union.issues.length} 条审核意见作为改进建议保留`,
     };
   }
   // 密度高但综合分仍 ≥ softThreshold → 说明问题是「同类大量重复」，不是整体崩坏
@@ -655,14 +681,14 @@ export function decideReviewVerdictByDensity(results, options = {}) {
       ...base,
       passed: true,
       verdict: 'passed_with_notes',
-      reason: `门禁客观达标、无 blocker，major 密度 ${pct}% 偏高但审核中位数 ${median} ≥ ${softThreshold}：允许交付并保留 ${union.issues.length} 条改进意见`,
+      reason: `门禁客观达标、无 blocker，${densityText} 偏高但审核中位数 ${median} ≥ ${softThreshold}：允许交付并保留 ${union.issues.length} 条改进意见`,
     };
   }
   return {
     ...base,
     passed: false,
     verdict: 'failed',
-    reason: `门禁客观达标但 major 密度 ${pct}%（${union.major}/${totalCases}）超过 ${(majorWarn * 100).toFixed(0)}%，且审核中位数 ${median} < ${softThreshold}，内容质量需整改`,
+    reason: `门禁客观达标但 ${densityText} 超过上限，且审核中位数 ${median} < ${softThreshold}，内容质量需整改`,
   };
 }
 

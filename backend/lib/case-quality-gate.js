@@ -1019,6 +1019,17 @@ export function checkUnsupportedConstraints(delivered, original, opts = {}) {
     samples,
     // 只有「大量无依据约束 + 完全没说明」才判不通过。
     // 单看比例会误伤合理推断；单看有说明又太松。
+    /**
+     * 约束比例判定（2026-12-01 复核后改回纯比例）
+     *
+     * 我曾想加「无依据行数 >= 3 才判」的绝对兜底，方向是错的：
+     * 小样本上**应该更严**，不是更松 ——
+     * 5 行约束里 2 行无依据（40%），比 100 行里 40 行（40%）同样严重，
+     * 而且小样本意味着这份交付物本身就很薄，更没有资本用假设值。
+     * 实测这条兜底直接让「原文没提长度、用例用 255」这个真实故障漏判。
+     *
+     * 保持纯比例（>50% 且无类别级说明），不做绝对条数放行。
+     */
     overLimit: ratio > maxRatio && !disclosed,
     disclosed,
   };
@@ -1210,11 +1221,21 @@ export function checkTraceability(cases, ctx = {}) {
   }
   const ratio = Math.round((traced / list.length) * 1000) / 1000;
   const minRatio = Number(ctx.minRatio ?? 0.5);
+  /**
+   * 追溯率 + 绝对条数兜底（2026-12-01）
+   *
+   * 纯比例在小样本上不可靠：10 条里 5 条追溯上就算「达标」，
+   * 但 5 条对不上的用例同样是 5 条缺陷。
+   * 兜底：未追溯条数 > maxUntraced 时直接判超限（默认 3）。
+   */
+  const maxUntraced = Number(ctx.maxUntraced ?? 3);
+  const untraced = list.length - traced;
   return {
     total: list.length,
     traced,
     ratio,
-    overLimit: ratio < minRatio,
+    untraced,
+    overLimit: ratio < minRatio || untraced > maxUntraced,
     sample: ratio < minRatio
       ? `仅 ${traced}/${list.length} 条关联到真实需求编号；样例 ${bad.slice(0, 3).join(' | ')}`
       : '',
@@ -2089,6 +2110,21 @@ export function checkDeliverable(text, options = {}) {
     for (const reason of r.reasons) byReason[reason] = (byReason[reason] || 0) + 1;
   }
 
+  /**
+   * 可用率判定（2026-12-01 复核后调整）
+   *
+   * 纯比值有个通病：分母变小它自然变高 ——
+   * 实测任务 0abfae03：319 条里 298 可用（93.4%）→ 重写后只剩 148 条
+   * 但全部可用（100%），于是「丢了一半内容」被判成「改善」。
+   *
+   * 但**这一层不该用「最少条数」兜底**：只有 3 条用例的交付物也可能是
+   * 合理的（小需求），一刀切判死会误杀。真正该防的是
+   * 「**同一份交付物在修复前后被腰斩**」——
+   * 那个判断在 server.js 的重写采纳条件里做（shrankBadly，<90% 即拒），
+   * 那里才有 before/after 两个数可比。
+   *
+   * 所以这里保持纯比例；条数合理性由调用方按场景判断。
+   */
   const usabilityPass = usabilityRate >= minRate;
   const dimensionPass = !dimensions || !requireDimensionCoverage || dimensions.pass;
 
@@ -2141,8 +2177,19 @@ export function checkDeliverable(text, options = {}) {
       ambiguous.push({ id: (r.caseRef && r.caseRef.id) || '', issues: a.issues });
     }
   }
+  /**
+   * 断言歧义：小样本看绝对条数，大样本看比例（2026-12-01）
+   *
+   * 纯比例在小样本上失真：10 条里 1 条歧义就是 10%，直接判死；
+   * 而 1000 条里 49 条（4.9%）却放行 —— 绝对问题数差了 49 倍。
+   * 判据：总条数 < 40 时，歧义条数 > 1 即判；否则按比例判。
+   */
   const ambiguousRate = results.length ? ambiguous.length / results.length : 0;
-  const assertionPass = ambiguousRate <= Number(options.maxAmbiguousRate ?? 0.05);
+  const maxAmbiguousRate = Number(options.maxAmbiguousRate ?? 0.05);
+  const smallSampleAmbiguous = results.length > 0 && results.length < 40;
+  const assertionPass = smallSampleAmbiguous
+    ? ambiguous.length <= 1
+    : ambiguousRate <= maxAmbiguousRate;
 
   // ④ 编造「表.列」
   const dbObjects = checkInventedDbObjects(text, original);
