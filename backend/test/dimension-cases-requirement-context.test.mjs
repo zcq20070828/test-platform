@@ -860,5 +860,54 @@ t('声明总数按实际条数校正', () => {
   assert.ok(/返回码 14 个/.test(r.text), '误改了业务计数');
 });
 
+
+// ── 第二十一条：接口级成功码 ──
+//
+// 实测审核：「preAuth 首次未绑定期望 resultcode=103000，FR-001 应为 103001」。
+// 同一系统不同接口/分支的成功码可以不同，全局码套不对。
+t('从需求提取接口级返回码', () => {
+  const ctxLocal = require(path.join(SKILL, 'requirement-context.js'));
+  const map = ctxLocal.extractEndpointCodes([
+    '| FR-001 | 预凭证—未绑定 | POST /custody/preAuth | ①无绑定记录 → resultcode="103001" |',
+    '| FR-005 | 短信下发 | POST /custody/smsSend | ①合法密文 → resultcode="103000" |',
+  ].join('\n'));
+  assert.deepStrictEqual(map['/custody/preAuth'], ['103001'], `preAuth 取错：${JSON.stringify(map['/custody/preAuth'])}`);
+  assert.deepStrictEqual(map['/custody/smsSend'], ['103000']);
+});
+
+t('接口码值校验：专属码错配判出，系统级通用码不误伤', () => {
+  const gate = require(path.join(BACKEND, 'lib', 'case-quality-gate.js'));
+  const ctx = {
+    endpointCodes: {
+      '/custody/preAuth': ['103001'],
+      '/custody/smsSend': ['103000'],
+      '/custody/getUserInfo': ['103000'],
+      '/custody/unbinding': ['103000'],
+    },
+  };
+  const cases = [
+    { id: 'TC-1', layer: '正常', steps: '1.调用 POST /custody/preAuth', expected: 'resultcode=103000' },
+    { id: 'TC-2', layer: '正常', steps: '1.调用 POST /custody/preAuth', expected: 'resultcode=103001' },
+    { id: 'TC-3', layer: '正常', steps: '1.调用 POST /custody/smsSend', expected: 'resultcode=103001' },
+    { id: 'TC-4', layer: '异常', steps: '1.调用 POST /custody/preAuth', expected: 'resultcode=130082' },
+  ];
+  const r = gate.checkEndpointSuccessCodes(cases, ctx);
+  const ids = r.violations.map((v) => v.id);
+  assert.ok(!ids.includes('TC-1'), '系统级通用码 103000 被误判');
+  assert.ok(!ids.includes('TC-2'), '正确码被误判');
+  assert.ok(ids.includes('TC-3'), '专属码错配未判出');
+  assert.ok(!ids.includes('TC-4'), '异常层用例不该判');
+  assert.strictEqual(r.overLimit, true, '有违规却没触发拦截');
+});
+
+t('门禁 pass 已包含接口码值校验，且调用点传入需求上下文', () => {
+  const gate = fs.readFileSync(path.join(BACKEND, 'lib', 'case-quality-gate.js'), 'utf8');
+  assert.ok(/endpointCodePass/.test(gate), '未接入 pass');
+  assert.ok(/dbObjectPass && endpointCodePass/.test(gate), 'pass 判定缺接口码值项');
+  const server = fs.readFileSync(path.join(BACKEND, 'server.js'), 'utf8');
+  const hits = (server.match(/reqContext: toolRequirementContext,/g) || []).length;
+  assert.ok(hits >= 5, `门禁调用点只有 ${hits} 处传了需求上下文`);
+});
+
 console.log(`\n结果：${passed} 通过 / ${failed} 失败`);
 process.exit(failed ? 1 : 0);

@@ -295,6 +295,40 @@ function detectHasUI(text) {
 }
 
 /**
+ * 提取「接口 → 该接口定义的返回码」映射（2026-12-01）
+ *
+ * 实测审核意见：「preAuth 首次未绑定期望 resultcode=103000，FR-001 应为 103001」
+ * —— 全局只有一个成功码（103000）是不够的：同一个系统里不同接口、
+ * 不同分支的成功码可以不同（preAuth 未绑定返回授权页是 103001，
+ * 已绑定返回令牌才是 103000）。
+ *
+ * 判据：需求的功能需求表每行既有接口路径、又有 resultcode 取值，
+ * 取该行的码值计入这个接口的「允许码集合」。
+ * 同一路径出现多行（不同分支）时集合取并集 —— 两个都算对。
+ *
+ * @param {string} text 需求原文
+ * @returns {Object} { '/custody/preAuth': ['103001','103000'], ... }
+ */
+function extractEndpointCodes(text) {
+  const src = String(text || '');
+  const map = {};
+  if (!src) return map;
+  for (const line of src.split(/\r?\n/)) {
+    // 只看「含接口路径」的行（表格行或需求条目）
+    const paths = [...line.matchAll(/(\/custody\/[\w\-./]+|\/(?:api|v[1-9])\/[\w\-./]+)/g)].map((m) => m[1]);
+    if (!paths.length) continue;
+    // 该行出现的业务码：resultcode=103000 / resultCode="103001"
+    const codes = [...line.matchAll(/result_?code\s*[=:：]\s*["“']?(\d{4,8})["”']?/gi)].map((m) => m[1]);
+    if (!codes.length) continue;
+    for (const p of paths) {
+      if (!map[p]) map[p] = [];
+      for (const c of codes) if (!map[p].includes(c)) map[p].push(c);
+    }
+  }
+  return map;
+}
+
+/**
  * 一次性提取完整需求上下文
  *
  * @param {string} requirementText - 原始需求文本
@@ -310,6 +344,8 @@ function deriveRequirementContext(requirementText) {
     httpCodes: extractHttpCodes(text),
     endpoints,
     fieldEndpointMap: extractFieldEndpointMap(text),
+    // 接口级返回码：不同接口/分支的成功码可以不同（preAuth 未绑定是 103001）
+    endpointCodes: extractEndpointCodes(text),
     hasUI: detectHasUI(text),
     stateValues: extractStateValues(text),
     fieldConstraints: extractFieldConstraints(text),
@@ -326,6 +362,7 @@ module.exports = {
   extractHttpCodes,
   extractEndpoints,
   extractFieldEndpointMap,
+  extractEndpointCodes,
   extractStateValues,
   extractFieldConstraints,
 };

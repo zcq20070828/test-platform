@@ -1325,6 +1325,77 @@ export function checkInventedDbObjects(delivered, original, opts = {}) {
  * @param {Object} [opts]
  * @returns {Object}
  */
+/**
+ * 校验「用例断言的成功码」是否属于它调用的那个接口（2026-12-01）
+ *
+ * 实测审核判：「preAuth 首次未绑定期望 resultcode=103000，FR-001 应为 103001」
+ * —— 全局只有一个成功码是不够的，同一系统不同接口/分支的成功码可以不同。
+ *
+ * 判据要防误伤：
+ *   ① 只判「正常层」用例（异常层断言失败码本来就不是成功码）；
+ *   ② 用例必须能定位到接口（步骤里写了路径，或用例自带 endpoint）；
+ *   ③ 该接口在需求里有登记的码集合；
+ *   ④ 用例断言的码 **既不在该接口集合里**，又**不是系统级通用码**
+ *      （通用码 = 出现在 ≥3 个接口集合里的码，如全局成功码）。
+ *      这样 preAuth 用 103000（所有接口都有）不判，而
+ *      给 smsSend 断言 103001（只有 preAuth 有）会被判出。
+ *
+ * @param {Array} cases parseCaseTable 的结果（含 steps/expected/layer）
+ * @param {Object} ctx { endpointCodes, endpoints }
+ * @returns {{total:number, checked:number, violations:Array, overLimit:boolean, skipped?:string}}
+ */
+export function checkEndpointSuccessCodes(cases, ctx = {}) {
+  const endpointCodes = ctx.endpointCodes && typeof ctx.endpointCodes === 'object' ? ctx.endpointCodes : {};
+  const paths = Object.keys(endpointCodes);
+  const empty = { total: 0, checked: 0, violations: [], overLimit: false };
+  if (!paths.length) return { ...empty, skipped: 'no-endpoint-codes' };
+  if (!Array.isArray(cases) || !cases.length) return { ...empty, skipped: 'no-cases' };
+
+  // 通用码：出现在 ≥3 个接口的集合里 → 视为系统级，不参与判定
+  const freq = new Map();
+  for (const p of paths) for (const c of endpointCodes[p]) freq.set(c, (freq.get(c) || 0) + 1);
+  const genericCodes = new Set([...freq.entries()].filter(([, n]) => n >= 3).map(([c]) => c));
+
+  const violations = [];
+  let checked = 0;
+  for (const c of cases) {
+    const layer = String(c.layer || '').trim();
+    if (layer && layer !== '正常') continue;
+
+    const steps = String(c.steps || '');
+    const own = c.endpoint && c.endpoint.path ? String(c.endpoint.path) : '';
+    const calledPath = own && endpointCodes[own]
+      ? own
+      : paths.find((p) => steps.includes(p));
+    if (!calledPath) continue;
+
+    const allowed = endpointCodes[calledPath];
+    if (!Array.isArray(allowed) || !allowed.length) continue;
+
+    const expected = String(c.expected || '');
+    const asserted = [...expected.matchAll(/\b(\d{4,8})\b/g)].map((m) => m[1]);
+    if (!asserted.length) continue;
+
+    checked += 1;
+    const bad = asserted.filter((code) => !allowed.includes(code) && !genericCodes.has(code));
+    if (bad.length) {
+      violations.push({
+        id: c.id || '',
+        path: calledPath,
+        asserted: bad,
+        allowed: allowed.slice(0, 4),
+        detail: `${c.id || ''} 调用 ${calledPath} 却断言 ${bad.join('/')}，该接口需求定义的码是 ${allowed.slice(0, 3).join('/')}`,
+      });
+    }
+  }
+  return {
+    total: cases.length,
+    checked,
+    violations,
+    overLimit: violations.length > Number(ctx.maxViolations ?? 0),
+  };
+}
+
 export function checkDeliverable(text, options = {}) {
   const minRate = Number(options.minUsabilityRate ?? 0.85);
   const original = String(options.originalInput || '');
@@ -1464,6 +1535,10 @@ export function checkDeliverable(text, options = {}) {
   const dbObjects = checkInventedDbObjects(text, original);
   const dbObjectPass = !dbObjects.overLimit;
 
+  // ⑤ 接口级成功码：用例断言的码必须属于它调用的那个接口（2026-12-01）
+  const endpointCodes = checkEndpointSuccessCodes(cases, options.reqContext || {});
+  const endpointCodePass = !endpointCodes.overLimit;
+
   const fabrication = {
     quantityIssues,
     quantityPass,
@@ -1496,10 +1571,15 @@ export function checkDeliverable(text, options = {}) {
     inventedDbObjects: dbObjects.invented,
     DbObjectRatio: dbObjects.ratio,
     dbObjectPass,
+    endpointCodeChecked: endpointCodes.checked,
+    endpointCodeViolations: endpointCodes.violations,
+    endpointCodeSamples: (endpointCodes.violations || []).slice(0, 6).map((v) => v.detail),
+    endpointCodeSkipped: endpointCodes.skipped || null,
+    endpointCodePass,
   };
 
   const pass = usabilityPass && dimensionPass && quantityPass && inventionPass && constraintPass
-    && declaredTotalPass && traceabilityPass && assertionPass && dbObjectPass;
+    && declaredTotalPass && traceabilityPass && assertionPass && dbObjectPass && endpointCodePass;
 
   return {
     applicable: true,

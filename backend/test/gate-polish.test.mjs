@@ -90,7 +90,9 @@ t('★★ 打磨改坏了要整轮回退（可用率下降就作废）', () => {
   const body = gateLoopBody();
   const idx = body.indexOf('if (polishBaseline && isPolishRound)');
   assert.ok(idx > 0, '没有打磨回退保护');
-  const block = body.slice(idx, idx + 1400);
+  // 窗口要给足：这个分支里含一次门禁复检调用，每新增一个门禁参数都会往后推
+  // （实测加 reqContext 后 break 落到 1429 字符处，1400 窗口刚好截断）
+  const block = body.slice(idx, idx + 2400);
   assert.ok(/after\.usabilityRate < polishBaseline\.usabilityRate/.test(block),
     '没有比较打磨前后的可用率');
   assert.ok(/text = polishBaseline\.text/.test(block), '没有回退到打磨前内容');

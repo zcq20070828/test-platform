@@ -13563,8 +13563,22 @@ function strengthenAssertion(expected, c, rowCtx, reqCtx = null) {
   if (/["「『'][^"」』']{2,}["」』']/.test(e)) return e;
   if (/[A-Za-z_][A-Za-z0-9_]*\s*[=＝:]\s*\S+/.test(e)) return e;
 
-  // 需求里查到的成功码；查不到就用中性表述（不许回落成 code=0）
-  const success = reqCtx && reqCtx.successCode;
+  /**
+   * 优先用「该用例所调接口」自己的成功码（2026-12-01）
+   *
+   * 实测：preAuth 未绑定分支的成功码是 103001，全局成功码是 103000。
+   * 只用全局码会给 preAuth 的用例断言错码，审核判
+   * 「preAuth 首次未绑定期望 103000，FR-001 应为 103001」。
+   * 用例自带 endpoint 且需求为该接口登记过码时，以接口码为准。
+   */
+  const epPath = c && c.endpoint && c.endpoint.path ? String(c.endpoint.path) : '';
+  const epCodes = epPath && reqCtx && reqCtx.endpointCodes && Array.isArray(reqCtx.endpointCodes[epPath])
+    ? reqCtx.endpointCodes[epPath]
+    : [];
+  const globalSuccess = reqCtx && reqCtx.successCode;
+  const success = epCodes.length
+    ? { code: epCodes[0], field: (globalSuccess && globalSuccess.field) || 'resultcode' }
+    : globalSuccess;
   const successHint = success && success.code
     ? `业务成功码 ${success.field && success.field !== '业务成功码' ? success.field + '=' : ''}${success.code}`
     : '业务成功码';
@@ -14785,6 +14799,8 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
               requireDimension: true,
               minProbeCoverage: CASE_QUALITY_MIN_PROBE_COVERAGE,
               targetKind: gateTargetKind,
+              // 需求上下文：接口级码值 / 错误码表，用于断言歧义与接口码值校验
+              reqContext: toolRequirementContext,
             });
             if (gatePreview.applicable && gatePreview.dimensions && !gatePreview.dimensions.pass) {
               const backfill = buildDimensionCasesMarkdown(text, toolDimensionCases, gatePreview.dimensions);
@@ -14841,6 +14857,8 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
             requireDimension: true,
             minProbeCoverage: CASE_QUALITY_MIN_PROBE_COVERAGE,
             targetKind: gateTargetKind,
+            // 需求上下文：接口级码值 / 错误码表，用于断言歧义与接口码值校验
+            reqContext: toolRequirementContext,
           });
           addGateDefects(gateReport.byReason, (gateReport.cases || []).map((c) => c.id));
 
@@ -14855,6 +14873,8 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
                 requireDimension: true,
                 minProbeCoverage: CASE_QUALITY_MIN_PROBE_COVERAGE,
                 targetKind: gateTargetKind,
+                // 需求上下文：接口级码值 / 错误码表，用于断言歧义与接口码值校验
+                reqContext: toolRequirementContext,
               });
               addGateDefects(gateReport.byReason, (gateReport.cases || []).map((c) => c.id));
             }
@@ -14984,6 +15004,8 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
                   requireDimension: true,
                   minProbeCoverage: CASE_QUALITY_MIN_PROBE_COVERAGE,
                   targetKind: gateTargetKind,
+                  // 需求上下文：接口级码值 / 错误码表，用于断言歧义与接口码值校验
+                  reqContext: toolRequirementContext,
                 });
                 const fabAfter = recheck.fabrication || {};
                 const better = recheck.applicable
@@ -15163,6 +15185,8 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
                 requireDimension: true,
                 minProbeCoverage: CASE_QUALITY_MIN_PROBE_COVERAGE,
                 targetKind: gateTargetKind,
+                // 需求上下文：接口级码值 / 错误码表，用于断言歧义与接口码值校验
+                reqContext: toolRequirementContext,
               });
               if (after.applicable && after.usabilityRate < polishBaseline.usabilityRate) {
                 console.warn(
@@ -15176,6 +15200,8 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
                   requireDimension: true,
                   minProbeCoverage: CASE_QUALITY_MIN_PROBE_COVERAGE,
                   targetKind: gateTargetKind,
+                  // 需求上下文：接口级码值 / 错误码表，用于断言歧义与接口码值校验
+                  reqContext: toolRequirementContext,
                 });
                 addGateDefects(gateReport.byReason, (gateReport.cases || []).map((c) => c.id));
                 polishBaseline = null;
@@ -15197,6 +15223,8 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
               agentId,
               // 前端据此决定维度标签用九维还是七个 AI 风险维度
               targetKind: gateTargetKind,
+              // 需求上下文：接口级码值 / 错误码表，用于断言歧义与接口码值校验
+              reqContext: toolRequirementContext,
               total: gateReport.total,
               usable: gateReport.usable,
               usabilityRate: gateReport.usabilityRate,
