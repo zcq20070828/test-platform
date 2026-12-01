@@ -934,8 +934,43 @@ function truncateForReview(content, limit = 12000) {
 // ── 容灾:后端启动时清理孤儿任务(崩溃重启后,DB 仍 running 但无人执行) ──
 async function cleanupOrphanTasksOnStartup() {
   try {
+    // 扫描两类孤儿（2026-12-01 补第二类）：
+    //
+    //   ① status ∈ running/pending/reviewing —— 执行阶段就没跑完。
+    //   ② status = completed 但 review_passed IS NULL —— **执行完了、审核被中断**。
+    //
+    // ② 是实测出来的：executeTaskAsync 在 agent 返回后立刻把任务置 completed，
+    // 三审要在这之后才跑。所以「审核中」的任务在 DB 里就是 completed。
+    // 重启时原来只扫 ①，这类任务既不会被清理、也不会重审，永远卡在
+    // 「completed 但 review_passed=null」——用户看到的就是一条孤零零的
+    // 「交付物质量检查 100% 通过」然后没了下文（实测任务 1ebf8912：
+    // 时间线停在三条 reviewer_started，一个审核员都没返回）。
+    //
+    // 同时排除两类「压根不进审核流程」的智能体，避免把它们的正常任务
+    // 误标成「审核未完成」：
+    //   · 三个审核员自己 + test-master（executeTaskWithReview 直接跳过审核）
+    //
+    // 这里写字面量而不是引用 REVIEWER_AGENTS：那个 const 声明在 8600 行之后，
+    // 本函数定义在 934 行。虽然实际调用发生在启动回调里（那时模块已初始化），
+    // 但一旦有人把它挪到更早的初始化阶段就是 TDZ（见 tdz-broke-all-tasks 的教训）。
+    //
+    // 只处理「最近 2 小时内还在动的」：dev 库里躺着 30 多个 10~11 月的历史任务，
+    // 它们当年就停在 completed+null（旧代码的遗留），给它们批量打「审核未完成」
+    // 只会污染用户的历史视图，也修不好任何东西。真正需要救的是「这次重启刚刚
+    // 打断的」——即 updated_at 还在近期窗口内的。
+    const skipReviewAgents = [
+      'ai-quality-reviewer-1', 'ai-quality-reviewer-2', 'ai-quality-reviewer-3',
+      'test-master',
+    ];
     const [rows] = await pool.execute(
-      "SELECT id FROM tasks WHERE status IN ('running','pending','reviewing')"
+      `SELECT id, status FROM tasks
+        WHERE status IN ('running','pending','reviewing')
+           OR (status = 'completed'
+               AND review_passed IS NULL
+               AND require_review = 1
+               AND updated_at >= DATE_SUB(NOW(), INTERVAL 2 HOUR)
+               AND (agent_id IS NULL OR agent_id NOT IN (${skipReviewAgents.map(() => '?').join(',')})))`,
+      skipReviewAgents
     );
     if (!rows.length) return;
 
@@ -962,15 +997,39 @@ async function cleanupOrphanTasksOnStartup() {
     // 实测 21 天里 5 个任务因为服务重启被判 failed，用户看到的是普通失败，
     // 不知道该不该重提。加 [可重试] 前缀后，前端与失败诊断能识别这一类，
     // 直接引导重新提交（这类失败与内容质量无关，重提即可）。
-    const note = '[可重试] 服务重启，正在执行的任务已中断；这不是内容问题，请直接重新提交任务';
-    const ids = orphans.map(r => r.id);
-    await pool.execute(
-      `UPDATE tasks SET status='failed', error=?, completed_at=NOW(), updated_at=NOW()
-        WHERE id IN (${ids.map(() => '?').join(',')}) AND status IN ('running','pending','reviewing')`,
-      [note, ...ids]
+    const execNote = '[可重试] 服务重启，正在执行的任务已中断；这不是内容问题，请直接重新提交任务';
+    // 审核阶段被打断的任务：交付物已经生成好了，只是没过三审。
+    // 文案必须区分开 —— 让用户重跑一遍生成纯属浪费（实测一次要 4~20 分钟）。
+    const reviewNote = '[可重试] 服务重启，AI 审核被中断；交付物已生成但未经审核，可查看下载，或重新提交以获得审核结论';
+
+    const execIds = orphans.filter(r => r.status !== 'completed').map(r => r.id);
+    const reviewIds = orphans.filter(r => r.status === 'completed').map(r => r.id);
+
+    if (execIds.length) {
+      await pool.execute(
+        `UPDATE tasks SET status='failed', error=?, completed_at=NOW(), updated_at=NOW()
+          WHERE id IN (${execIds.map(() => '?').join(',')}) AND status IN ('running','pending','reviewing')`,
+        [execNote, ...execIds]
+      );
+    }
+    if (reviewIds.length) {
+      // 交付物保留（status 不动，仍可下载）；只把结论标成「审核未完成」。
+      // review_passed 保持 NULL 不放 false —— false 的含义是「审了但没过」，
+      // 这里根本没审完，混为一谈会让用户以为交付物质量有问题。
+      await pool.execute(
+        `UPDATE tasks SET error=?, updated_at=NOW()
+          WHERE id IN (${reviewIds.map(() => '?').join(',')})
+            AND status='completed' AND review_passed IS NULL`,
+        [reviewNote, ...reviewIds]
+      );
+    }
+    orphans.forEach(r => {
+      if (r.status !== 'completed') tasks.delete(r.id); // 同步内存 Map（已完成的保留，产物可用）
+    });
+    console.log(
+      `[StartupCleanup] 标记 ${execIds.length} 个中断任务为 failed、` +
+      `${reviewIds.length} 个审核未完成任务为「可重试」(服务重启容灾)`
     );
-    ids.forEach(id => tasks.delete(id)); // 同步内存 Map
-    console.log(`[StartupCleanup] 标记 ${ids.length} 个中断任务为 failed(服务重启容灾)`);
   } catch (err) {
     console.error(`[StartupCleanup] 清理失败: ${err.message}`);
   }
@@ -4209,12 +4268,19 @@ app.get('/api/tasks/:id', authenticate, async (req, res) => {
   //   会导致「报告无预估工时」。运行中任务内存与 DB 均为 0，覆盖无副作用。
   try {
     const raw = await query(
-      'SELECT chat_history, artifacts, manual_hours, labor_cost, estimated_cost, saved_cost, actual_cost, token_cost, input_tokens, output_tokens FROM tasks WHERE id = ?',
+      'SELECT chat_history, artifacts, error, manual_hours, labor_cost, estimated_cost, saved_cost, actual_cost, token_cost, input_tokens, output_tokens FROM tasks WHERE id = ?',
       [id]
     );
     if (raw.length > 0) {
       const r = raw[0];
       if (task.chat_history === undefined) task.chat_history = r.chat_history || null;
+      // error 以 DB 为权威源（2026-12-01）
+      //
+      // 启动清理会把「执行完了但审核被中断」的任务在 DB 里写上可重试说明
+      // （实测任务 1ebf8912）。但内存快照可能是重启前重建的、error 为空，
+      // 详情接口直接返回内存对象的话，这条说明就丢了 —— 用户看到
+      // 「completed + 3 个交付物」，不知道这批产物其实没过审核。
+      if (r.error && !task.error) task.error = r.error;
       // artifacts 优先采用 DB 中真实落盘的记彔（含正确 path）；内存中可能为启动重载时派生的占位
       const dbArts = normalizeArtifactsField(r.artifacts);
       if (dbArts.length) {
