@@ -834,5 +834,31 @@ t('有状态机的需求仍保留其状态词（不回归）', () => {
   assert.ok(!/cancelled/.test(blob), '英文状态常量泄漏进断言');
 });
 
+
+// 实测任务 2edd19c4：系统回填的 45 条 IT-API 模板与模型自写的契约版**同编号并存**，
+// 审核判 4 条 duplicate「执行者无法判定采用哪套」。
+t('接口用例回填按编号去重，不与模型已有用例并存', () => {
+  const src = fs.readFileSync(path.join(BACKEND, 'server.js'), 'utf8');
+  const start = src.indexOf('function buildApiTestCaseRows(');
+  const end = src.indexOf('function buildApiTestCasesMarkdown(', start);
+  const body = src.slice(start, end);
+  assert.ok(/existingIds/.test(body), '没有按编号去重');
+  assert.ok(/IT-\$\{row\.apiId\}-\$\{row\.suffix\}/.test(body), '去重键不是用例编号');
+});
+
+// 同一份任务：正文 240 / 接口章 285 / 系统检查 294，三处口径冲突。
+t('声明总数按实际条数校正', () => {
+  const src = fs.readFileSync(path.join(BACKEND, 'server.js'), 'utf8');
+  const start = src.indexOf('function reconcileDeclaredTotal(');
+  const end = src.indexOf('function buildApiTestCasesMarkdown(', start);
+  const fn = new Function(`${src.slice(start, end)}\nreturn reconcileDeclaredTotal;`)();
+  const text = '- 总计：240 个（去重后）\n- 合计 285 条用例\n- 返回码 14 个';
+  const r = fn(text, 294);
+  assert.ok(r.patched >= 2, `只改了 ${r.patched} 处`);
+  assert.ok(/总计：294 个/.test(r.text), '总计未校正');
+  assert.ok(/合计 294 条用例/.test(r.text), '合计未校正');
+  assert.ok(/返回码 14 个/.test(r.text), '误改了业务计数');
+});
+
 console.log(`\n结果：${passed} 通过 / ${failed} 失败`);
 process.exit(failed ? 1 : 0);

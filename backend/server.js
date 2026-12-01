@@ -13379,36 +13379,88 @@ function buildApiTestCaseRows(apis, existingText = '', reqCtx = null) {
     ? 'clientId + sign 签名'
     : (/token/i.test(String(reqCtx && reqCtx._text || '')) ? '令牌' : '鉴权凭据');
 
+  /**
+   * 按**用例编号**去重（2026-12-01）
+   *
+   * 原来只按「原文出现过 API-001」判断要不要补，依赖 hasApiSection 这个
+   * 章节标题正则。模型自己写的接口用例章节标题不叫「接口测试用例」时
+   * hasApiSection=false，于是 45 条模板版被整批补进去，
+   * 与模型已有的 45 条契约版**同编号并存**。
+   * 实测任务 2edd19c4 审核判 4 条 duplicate：「执行者无法判定采用哪套」。
+   *
+   * 判据改成看编号本身：`IT-${apiId}-${suffix}` 已存在就跳过。
+   */
+  const existingIds = new Set(
+    [...String(existingText).matchAll(/\b(IT-[A-Z]+-\d{2,4}-\d{2})\b/gi)].map((m) => m[1].toUpperCase()),
+  );
+
   const rows = [];
   for (const api of missing) {
     const name = api.name || api.id;
     const base = { apiId: api.id, name, method: api.method };
     // 层级必须写：门禁把「层级」列为必填，系统自己补的用例不写层级，
     // 会自己把自己的用例判成不可用（实测任务 590f：39 条全中招，直接拉低 16 个百分点）。
-    rows.push({ ...base, suffix: '01', type: '正向', layer: '正常', priority: '高', dimension: '② 数据 / 等价类划分法',
+    const push = (row) => {
+      const id = `IT-${row.apiId}-${row.suffix}`.toUpperCase();
+      if (existingIds.has(id)) return;          // 模型已写过同编号，不重复补
+      existingIds.add(id);
+      rows.push(row);
+    };
+    push({ ...base, suffix: '01', type: '正向', layer: '正常', priority: '高', dimension: '② 数据 / 等价类划分法',
       pre: '接口已部署；按需求准备好该接口要求的入参与鉴权材料',
       steps: `1. 按需求文档构造合法请求\n2. 调用 ${api.method} ${name}\n3. 校验响应体与落库结果`,
       expect: `返回成功状态且 ${okHint}；${name} 按需求返回的字段齐全且取值符合需求；不返回 5xx` });
-    rows.push({ ...base, suffix: '02', type: '鉴权', layer: '异常', priority: '高', dimension: '① 用户 / 错误推测法',
+    push({ ...base, suffix: '02', type: '鉴权', layer: '异常', priority: '高', dimension: '① 用户 / 错误推测法',
       pre: `缺少或伪造${authWord}`,
       steps: `1. 不携带${authWord}调用 ${api.method} ${name}\n2. 篡改${authWord}后再调用一次`,
       expect: `两次均 ${failHint}；响应体含错误描述；不返回任何业务字段与数据` });
-    rows.push({ ...base, suffix: '03', type: '参数异常', layer: '异常', priority: '中', dimension: '② 数据 / 边界值分析法+错误推测法',
+    push({ ...base, suffix: '03', type: '参数异常', layer: '异常', priority: '中', dimension: '② 数据 / 边界值分析法+错误推测法',
       pre: '接口已部署',
       steps: `1. 缺失必填参数调用 ${api.method} ${name}\n2. 参数类型错误再调用\n3. 特殊字符/注入载荷再调用`,
       expect: `三次均 ${failHint}；服务不返回 5xx，响应体不含堆栈或数据库信息` });
-    rows.push({ ...base, suffix: '04', type: '边界', layer: '边界', priority: '中', dimension: '② 数据 / 边界值分析法',
+    push({ ...base, suffix: '04', type: '边界', layer: '边界', priority: '中', dimension: '② 数据 / 边界值分析法',
       pre: '接口已部署；已按需求确定关键字段的取值范围（需求未定义时不做边界断言）',
       steps: `1. 取需求定义的关键字段边界值调用 ${api.method} ${name}\n2. 取越界值再调用`,
       expect: `边界内取值返回成功且 ${okHint}；越界值 ${failHint}，并在响应体给出字段名` });
     if (api.method === 'POST' || api.method === 'PUT' || api.method === 'PATCH') {
-      rows.push({ ...base, suffix: '05', type: '幂等/重复提交', layer: '异常', priority: '中', dimension: '④ 操作 / 错误推测法',
+      push({ ...base, suffix: '05', type: '幂等/重复提交', layer: '异常', priority: '中', dimension: '④ 操作 / 错误推测法',
         pre: '同一业务主键/同一幂等键',
         steps: `1. 连续两次提交相同请求调用 ${api.method} ${name}\n2. 查询业务表记录数`,
         expect: `仅产生 1 条业务记录；第二次请求 ${failHint} 或返回与首次一致的结果；不产生重复业务数据` });
     }
   }
   return rows;
+}
+
+/**
+ * 把交付物里自报的用例总数改成实际条数（2026-12-01）
+ *
+ * 系统会陆续回填三类用例（接口用例 / 黑盒基线 / 九维必测点），
+ * 每回填一批，正文里模型当初写的「总计 N 条」就不再成立：
+ * 实测任务 2edd19c4 出现「正文统计 240 / 接口章合计 285 / 系统检查 294」三处冲突，
+ * 审核判 fact major「覆盖分母失真」。
+ *
+ * 既然最终条数只有系统知道，就在所有回填完成后把声明数字改写掉。
+ * 只改「总计/合计 + N + 条(用例)」这类明确口径，不动业务计数（如「14 个返回码」）。
+ *
+ * @param {string} text
+ * @param {number} actual
+ * @returns {{text:string, patched:number}}
+ */
+function reconcileDeclaredTotal(text, actual) {
+  let patched = 0;
+  const n = Number(actual) || 0;
+  if (!n) return { text, patched };
+  const out = String(text || '').replace(
+    // 「个」后面常跟「（去重后）」这类括注，不能要求必须紧跟「用例」
+    /((?:总计|合计|共计)\s*[:：]?\s*)(\d{2,5})(\s*(?:条|个)\s*(?:用例|测试用例)?)/g,
+    (m, pre, num, post) => {
+      if (Number(num) === n) return m;
+      patched += 1;
+      return `${pre}${n}${post}`;
+    },
+  );
+  return { text: out, patched };
 }
 
 function buildApiTestCasesMarkdown(apis, existingText = '', reqCtx = null) {
@@ -14672,6 +14724,23 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
             text = appendToPrimaryDeliverable(text, extra);
             console.log(`[ApiCases] 已补齐 ${apis.length} 个接口的测试用例`);
           }
+        }
+      }
+
+      // 所有系统回填（接口用例/黑盒基线/九维必测点）都在上面完成，
+      // 这里把正文自报的用例总数校正成实际条数，避免「三处口径冲突」
+      if (CASE_QUALITY_GATE_AGENTS.has(agentId)) {
+        try {
+          const counted = parseCaseTableForCount(text);
+          if (counted && counted.cases && counted.cases.length) {
+            const fixedTotal = reconcileDeclaredTotal(text, counted.cases.length);
+            if (fixedTotal.patched > 0) {
+              text = fixedTotal.text;
+              console.log(`[TotalFix] 用例总数按实际 ${counted.cases.length} 条校正 ${fixedTotal.patched} 处`);
+            }
+          }
+        } catch (totalErr) {
+          console.warn(`[TotalFix] 总数校正失败（不影响主流程）: ${totalErr.message}`);
         }
       }
 
