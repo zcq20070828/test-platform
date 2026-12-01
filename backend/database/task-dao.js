@@ -31,7 +31,11 @@ function safeText(v, maxBytes = SAFE_WRITE_BYTES) {
  * 创建任务
  */
 async function createTask(task) {
-  const sql = `
+  return insertTaskRow(query, task);
+}
+
+/** 同一 INSERT 语句的两种执行方式：走 pool（普通建单）或走事务连接（本机运行建单） */
+const INSERT_TASK_SQL = `
     INSERT INTO tasks (
       id, type, source, status, input, agent_id, priority, user_id,
       result, error, require_review, review_passed, created_at, updated_at,
@@ -41,7 +45,8 @@ async function createTask(task) {
       ?, ?, ?, ?, ?, ?, ?, ?)
   `;
 
-  const params = [
+function taskInsertParams(task) {
+  return [
     task.id,
     task.type || 'general',
     task.source || 'step',
@@ -65,8 +70,22 @@ async function createTask(task) {
     task.estimatedCost || 0,
     task.savedCost || 0,
   ];
-  
-  await query(sql, params);
+}
+
+async function insertTaskRow(runner, task) {
+  await runner(INSERT_TASK_SQL, taskInsertParams(task));
+  return task.id;
+}
+
+/**
+ * 在外部事务连接里插入任务（本机建单用）。
+ *
+ * 方案要求「建单时在同一事务内创建任务与运行记录」。DAO 之间不互相 import，
+ * 这里只暴露一个「用给定连接插任务」的函数，由 local-runner 路由把它交给
+ * localRunnerDAO.createRunWithTask，两边各管自己那张表。
+ */
+async function insertTaskWithConn(conn, task) {
+  await conn.execute(INSERT_TASK_SQL, taskInsertParams(task));
   return task.id;
 }
 
@@ -487,6 +506,7 @@ async function getAllTaskOutputFiles() {
 
 export {
   createTask,
+  insertTaskWithConn,
   getTaskById,
   updateTask,
   deleteTask,

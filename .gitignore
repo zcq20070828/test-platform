@@ -15,6 +15,10 @@ frontend/.vite/
 .env*
 !.env.example
 
+# 本机 Runner：凭据与套件含测试账号，只留示例（2026-12-01）
+runner/runner.config.json
+runner/.runner-state.json
+
 # 数据库文件
 *.sqlite
 *.sqlite3
