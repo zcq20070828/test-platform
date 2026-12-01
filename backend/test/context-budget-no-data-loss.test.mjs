@@ -285,5 +285,37 @@ t('模板残留已纳入 pass 且会触发修复指令', () => {
   assert.ok(/templateResiduePass === false/.test(serverSrc), '未纳入全文重写触发条件');
 });
 
+
+console.log('\n-- 全文重写必须保留用例数 --');
+
+// 实测任务 0abfae03：重写前 319 条（298 可用 / 93.4%），
+// 重写后 148 条（148 可用 / 100%）—— 被判「更好」并采纳，
+// 实际是模型把系统补齐的 171 条 DC 用例整批丢了。
+// 危害：分母消失后可用率自然变高，**丢内容反而被判成改善**。
+t('全文重写采纳条件含缩水拦截（不得低于原 90%）', () => {
+  const src = fs.readFileSync(path.join(ROOT, 'backend', 'server.js'), 'utf8');
+  const start = src.indexOf('const fabAfter = recheck.fabrication || {}');
+  assert.ok(start > 0, '找不到重写复检块');
+  const block = src.slice(start, start + 2200);
+  assert.ok(/beforeTotal/.test(block) && /afterTotal/.test(block), '未比较重写前后条数');
+  assert.ok(/shrankBadly/.test(block), '没有缩水判定');
+  assert.ok(/afterTotal < beforeTotal \* 0\.9/.test(block), '阈值不是 90%');
+  assert.ok(/&& !shrankBadly/.test(block), '缩水未被纳入 better 条件');
+});
+
+t('缩水时明确告知「属丢内容不是改善」', () => {
+  const src = fs.readFileSync(path.join(ROOT, 'backend', 'server.js'), 'utf8');
+  assert.ok(/缩水 .*属丢内容不是改善/.test(src), '缩水时没有可读的日志说明');
+});
+
+t('重写 system prompt 要求保留 DC 段与全部用例', () => {
+  const src = fs.readFileSync(path.join(ROOT, 'backend', 'server.js'), 'utf8');
+  assert.ok(/编号以 DC- 开头的用例是系统按九维必测矩阵确定性补齐/.test(src),
+    '未说明 DC 段必须保留');
+  // 提示词里 DC- 那句带 ** 加粗标记，正则要容得下
+  assert.ok(/整段必须原样保留\*\*，不得删除、不得合并/.test(src), '未禁止删除/合并 DC 段');
+  assert.ok(/修正后的用例总行数必须不少于原文的 95%/.test(src), '未给出输出前的自检要求');
+});
+
 console.log(`\n结果：${pass} 通过 / ${fail} 失败`);
 process.exit(fail ? 1 : 0);

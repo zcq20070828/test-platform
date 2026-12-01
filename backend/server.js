@@ -15248,8 +15248,20 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
               const out = await callDeepSeekRewrite([
                 {
                   role: 'system',
-                  content: '你是测试用例评审专家。你必须输出**完整修正后的测试用例文档**（Markdown），'
-                    + '保持原有的章节结构与表格格式，只修正指出的问题。不要输出解释、不要只输出差异。',
+                  content: [
+                    '你是测试用例评审专家。你必须输出**完整修正后的测试用例文档**（Markdown），',
+                    '保持原有的章节结构与表格格式，只修正指出的问题。不要输出解释、不要只输出差异。',
+                    '',
+                    '【必须完整保留的内容（2026-12-01）】',
+                    '1. 所有用例行一条都不能少：修正问题不等于删用例。',
+                    '   - 编号以 DC- 开头的用例是系统按九维必测矩阵确定性补齐的覆盖基线，',
+                    '     **整段必须原样保留**，不得删除、不得合并、不得只保留一部分。',
+                    '   - 编号以 TC-/UD-/OD-/SD-/PF-/NW-/TM-/CP- 等开头的用例同样全部保留。',
+                    '2. 若某条用例只是「预期结果」或「输入数据」有问题，改那两列即可，',
+                    '   不要因此删掉整条用例。',
+                    '3. 输出前的自检：修正后的用例总行数必须不少于原文的 95%。',
+                    '   如果做不到，说明你把内容改丢了，请重新输出完整版本。',
+                  ].join('\n'),
                 },
                 {
                   role: 'user',
@@ -15275,7 +15287,25 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
                   reqContext: toolRequirementContext,
                 });
                 const fabAfter = recheck.fabrication || {};
+                /**
+                 * 重写结果必须「没有缩水」才采纳（2026-12-01）
+                 *
+                 * 实测任务 0abfae03：重写前 319 条（298 可用，93.4%），
+                 * 重写后 148 条（148 可用，100%）—— 被判定「更好」并采纳，
+                 * 但实际是模型把系统补齐的 171 条 DC 用例整批丢了。
+                 *
+                 * 危害：可用率的分母消失后自然更容易变高，于是**丢内容反而
+                 * 被判成改善**。这条与「局部改写」分支的 shrank 检查应同一口径，
+                 * 那条早就有（缩水 >10% 拒绝），全文重写这条路漏了。
+                 *
+                 * 判据：重写后条数不得低于重写前的 90%；同时不允许
+                 * 「事实性项从不过变过」式的水分改善——条数腰斩时直接不采纳。
+                 */
+                const beforeTotal = Number(gateReport.total) || 0;
+                const afterTotal = Number(recheck.total) || 0;
+                const shrankBadly = beforeTotal > 0 && afterTotal < beforeTotal * 0.9;
                 const better = recheck.applicable
+                  && !shrankBadly
                   && recheck.usabilityRate >= gateReport.usabilityRate - 0.02
                   && (fabAfter.quantityPass !== false || gateReport.fabrication.quantityPass !== false)
                   && (fabAfter.inventionPass !== false || gateReport.fabrication.inventionPass !== false)
@@ -15286,6 +15316,8 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
                 if (better) {
                   text = rewritten;
                   console.log(`[CaseGate] 全文重写已采纳（可用率 ${(gateReport.usabilityRate * 100).toFixed(1)}% → ${(recheck.usabilityRate * 100).toFixed(1)}%）`);
+                } else if (shrankBadly) {
+                  console.warn(`[CaseGate] 全文重写被拒：用例数 ${beforeTotal} → ${afterTotal} 缩水 ${((1 - afterTotal / beforeTotal) * 100).toFixed(0)}%（>10%），属丢内容不是改善，保留原输出`);
                 } else {
                   console.warn(`[CaseGate] 全文重写未改善（可用率 ${(recheck.usabilityRate * 100).toFixed(1)}%，事实性仍不过），保留原输出`);
                 }
