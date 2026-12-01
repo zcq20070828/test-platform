@@ -1617,6 +1617,47 @@ export const useMainStore = defineStore('main', () => {
         }
         break
 
+      /**
+       * 本机运行状态（2026-12-01）
+       *
+       * 「等待领取 → 执行中 → 完成/中断」都在同一条任务上推进。
+       * 任务的最终结果仍由 task_completed / task_error 收尾（后端两条都会发），
+       * 这里只负责中间态——否则点完「本机运行」到出结果之间界面上什么都不动，
+       * 用户无法判断电脑到底有没有在跑。
+       */
+      case 'local_run_status': {
+        message = `本机运行：${data.message || data.status || ''}`
+        status = data.status === 'interrupted' || data.status === 'failed' ? 'error' : 'info'
+        if (data.taskId) {
+          const task = tasks.value.find(t => t.id === data.taskId)
+          if (task) {
+            if (['queued', 'claimed', 'running'].includes(data.status)) {
+              task.status = 'running'
+            }
+            ;(task as any).localRun = {
+              ...((task as any).localRun || {}),
+              id: data.runId,
+              status: data.status,
+              verdict: data.verdict ?? (task as any).localRun?.verdict ?? null,
+            }
+          }
+        }
+        // 只把用户需要知道的状态写进对话流：running 会由 task_completed 收尾，
+        // 每条状态都写会把报告淹掉。
+        if (data.status === 'queued' || data.status === 'interrupted') {
+          writeMsg({
+            id: `local-run-status-${data.runId}-${data.status}`,
+            role: 'system',
+            type: 'system',
+            content: data.status === 'queued'
+              ? `任务已提交到本机，等待 Runner 领取（运行 ${data.runId}）。`
+              : `执行中断：${data.message || '本机未在租约时间内续租'}。可在「本机运行」重新发起。`,
+            timestamp: new Date().toISOString(),
+          })
+        }
+        break
+      }
+
       case 'task_interaction':
         message = `[${data.agentId}] ${data.message || '交互中'} `
         status = 'info'

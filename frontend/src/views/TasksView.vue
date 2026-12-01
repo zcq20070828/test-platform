@@ -158,6 +158,28 @@ function getStatusType(status: string) {
   return types[status] || 'info'
 }
 
+/**
+ * 本机运行的状态与结论上色（2026-12-01）
+ *
+ * 运行状态回答「跑没跑完」，断言结论回答「应用对不对」。
+ * 两者分开上色，用户才能一眼分清「已完成但用例失败」（改代码）
+ * 与「执行中断/异常」（改环境或重新发起）。
+ */
+function localRunStatusType(status: string) {
+  const types: Record<string, string> = {
+    queued: 'info', claimed: 'warning', running: 'warning',
+    completed: 'success', failed: 'danger', interrupted: 'danger',
+  }
+  return types[status] || 'info'
+}
+
+function localRunVerdictType(verdict?: string | null) {
+  if (verdict === 'passed') return 'success'
+  if (verdict === 'failed') return 'danger'
+  if (verdict === 'skipped') return 'warning'
+  return 'info'
+}
+
 /** 详情页的失败说明（markdown → 清洗后的 HTML） */
 function renderFailure(task: any): string {
   if (!task) return ''
@@ -930,6 +952,48 @@ onMounted(() => {
           </el-descriptions-item>
         </el-descriptions>
 
+        <!-- 本机运行（2026-12-01）：设备、套件、租约与断言结论。
+             断言结论与执行状态分开显示——「已完成 · 用例失败」是正常跑完但应用不符合预期，
+             与「执行异常」不是一回事，混成一个状态用户分不清该改代码还是改环境。 -->
+        <div v-if="selectedTask.localRun" class="section local-run-section">
+          <h4 class="tab-label"><MsIcon name="computer" :size="16" /> 本机运行</h4>
+          <el-descriptions :column="3" border size="small">
+            <el-descriptions-item label="设备">
+              {{ selectedTask.localRun.runnerName || selectedTask.localRun.runnerId }}
+            </el-descriptions-item>
+            <el-descriptions-item label="套件">
+              {{ selectedTask.localRun.suiteId }} @ {{ selectedTask.localRun.suiteVersion }}
+            </el-descriptions-item>
+            <el-descriptions-item label="运行状态">
+              <el-tag
+                size="small"
+                :type="localRunStatusType(selectedTask.localRun.status)"
+                effect="light"
+              >{{ selectedTask.localRun.statusLabel || selectedTask.localRun.status }}</el-tag>
+            </el-descriptions-item>
+            <el-descriptions-item v-if="selectedTask.runVerdictLabel" label="断言结论" :span="2">
+              <el-tag size="small" :type="localRunVerdictType(selectedTask.runVerdict)" effect="plain">
+                {{ selectedTask.runVerdictLabel }}
+              </el-tag>
+            </el-descriptions-item>
+            <el-descriptions-item v-if="selectedTask.localRun.summary" label="用例">
+              共 {{ selectedTask.localRun.summary.total }} ·
+              通过 {{ selectedTask.localRun.summary.passed }} ·
+              失败 {{ selectedTask.localRun.summary.failed }} ·
+              跳过 {{ selectedTask.localRun.summary.skipped }}
+            </el-descriptions-item>
+            <el-descriptions-item label="尝试次数">
+              {{ selectedTask.localRun.attempt || 0 }}
+            </el-descriptions-item>
+          </el-descriptions>
+          <p v-if="selectedTask.localRun.status === 'interrupted'" class="local-run-note">
+            执行中断：本机超过租约时间未续租。可回到「分步测试」重新发起本机运行。
+          </p>
+          <p v-else-if="selectedTask.localRun.error" class="local-run-note is-error">
+            {{ selectedTask.localRun.error }}
+          </p>
+        </div>
+
         <!-- 成本与工作量统计 -->
         <div v-if="hasCostInfo(selectedTask)" class="section cost-section">
           <h4 class="tab-label"><MsIcon name="payments" :size="16" /> 成本与工作量</h4>
@@ -1426,6 +1490,13 @@ onMounted(() => {
 .model-tag { font-size: 12px; color: var(--el-color-info); background: var(--el-fill-color-light); padding: 2px 6px; border-radius: 4px; }
 
 .tab-label { display: inline-flex; align-items: center; gap: 6px; }
+.local-run-section :deep(.el-descriptions__label) { white-space: nowrap; }
+.local-run-note {
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+.local-run-note.is-error { color: var(--el-color-danger); }
 .view-title, .page-title, h2, .header-title { min-width: 0; }
 .view-title { display: inline-flex; align-items: center; gap: 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 </style>

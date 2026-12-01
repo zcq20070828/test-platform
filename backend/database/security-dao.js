@@ -133,7 +133,7 @@ export async function getSecurityReports({ createdBy, limit = 50, offset = 0, st
   if (status) { sql += ` AND status = ?`; params.push(status); }
   sql += ` ORDER BY created_at DESC LIMIT ? OFFSET ?`;
   params.push(limit, offset);
-  const [rows] = await pool.execute(sql, params);
+  const [rows] = await pool.query(sql, params);
   return rows.map(r => ({
     ...r,
     severity_dist: typeof r.severity_dist === 'string' ? JSON.parse(r.severity_dist) : r.severity_dist
@@ -272,7 +272,7 @@ export async function getVulnerabilities({ createdBy, severity, vulnType, status
   if (vulnType) params.push(vulnType);
   if (status) params.push(status);
   params.push(limit, offset);
-  const [rows] = await pool.execute(sql, params);
+  const [rows] = await pool.query(sql, params);
   return rows.map(parseVulnExt);
 }
 

@@ -24,6 +24,9 @@ import {
 } from './database/task-timeline-dao.js';
 import * as performanceDAO from './database/performance-dao.js';
 import * as userApiKeyDAO from './database/user-api-key-dao.js'; // 用户级 API Key（2026-11-20）
+import * as localRunnerDAO from './database/local-runner-dao.js'; // 本机 Runner（2026-12-01）
+import { createLocalRunnerRouter } from './local-runner/routes.js';
+import { verdictLabel } from './local-runner/protocol.js';
 import { init as initWebCompat, create as createWebCompatReport, findByUser as getWebCompatByUser, countByUser as countWebCompatByUser, findById as getWebCompatById } from './database/web-compatibility-dao.js';
 import { getToolList, generateInstallScript, getTool as getToolInfo, checkToolsStatus, installToolBackend, upgradeToolBackend, isToolInstalledBackend } from './tool-registry.js';
 import {
@@ -915,18 +918,39 @@ async function cleanupOrphanTasksOnStartup() {
       "SELECT id FROM tasks WHERE status IN ('running','pending','reviewing')"
     );
     if (!rows.length) return;
+
+    // 本机运行是「等人来领」的合法等待态（2026-12-01）
+    //
+    // 实测语义冲突：Runner 从本机主动轮询领任务，中台重启时任务还在排队，
+    // 下一轮续租/领取照样能继续跑。若无条件判失败，用户刚点的那单会被重启吃掉。
+    // 所以先把仍在排队的本机任务挖出来排除。
+    let liveLocalTaskIds = new Set();
+    try {
+      liveLocalTaskIds = await localRunnerDAO.listLiveLocalRunTaskIds();
+    } catch (e) {
+      console.warn(`[StartupCleanup] 读取本机运行状态失败（按无本机任务处理）: ${e.message}`);
+    }
+    const orphans = rows.filter(r => !liveLocalTaskIds.has(r.id));
+    const kept = rows.length - orphans.length;
+    if (kept > 0) {
+      console.log(`[StartupCleanup] 保留 ${kept} 个本机运行任务（等 Runner 领取/续租）`);
+    }
+    if (!orphans.length) return;
+
     // 标记成「可重试」而不是普通失败（2026-11-27）
     //
     // 实测 21 天里 5 个任务因为服务重启被判 failed，用户看到的是普通失败，
     // 不知道该不该重提。加 [可重试] 前缀后，前端与失败诊断能识别这一类，
     // 直接引导重新提交（这类失败与内容质量无关，重提即可）。
     const note = '[可重试] 服务重启，正在执行的任务已中断；这不是内容问题，请直接重新提交任务';
+    const ids = orphans.map(r => r.id);
     await pool.execute(
-      "UPDATE tasks SET status='failed', error=?, completed_at=NOW(), updated_at=NOW() WHERE status IN ('running','pending','reviewing')",
-      [note]
+      `UPDATE tasks SET status='failed', error=?, completed_at=NOW(), updated_at=NOW()
+        WHERE id IN (${ids.map(() => '?').join(',')}) AND status IN ('running','pending','reviewing')`,
+      [note, ...ids]
     );
-    rows.forEach(r => tasks.delete(r.id)); // 同步内存 Map
-    console.log(`[StartupCleanup] 标记 ${rows.length} 个中断任务为 failed(服务重启容灾)`);
+    ids.forEach(id => tasks.delete(id)); // 同步内存 Map
+    console.log(`[StartupCleanup] 标记 ${ids.length} 个中断任务为 failed(服务重启容灾)`);
   } catch (err) {
     console.error(`[StartupCleanup] 清理失败: ${err.message}`);
   }
@@ -1514,6 +1538,7 @@ async function loadUsers() {
     await securityDAO.ensureSecurityTables();
     await performanceDAO.ensurePerformanceTables();
     await initWebCompat();
+    await localRunnerDAO.ensureLocalRunnerTables();
 
     const userList = await userDAO.getAllUsers();
     users.clear();
@@ -4226,6 +4251,31 @@ app.get('/api/tasks/:id', authenticate, async (req, res) => {
       }
     }
   } catch (_) { /* 列不存在（未跑迁移）时不影响详情 */ }
+
+  // 本机运行信息（2026-12-01）：设备、套件版本、运行状态、租约、断言结论。
+  //
+  // 为什么放在详情接口而不是让前端再拉一次 /api/local-test/runs/:id：
+  // 刷新后前端要一次拿全「任务 + 运行」，否则先渲染任务状态、再补运行状态，
+  // 中间会闪一下「等待领取」。运行记录是任务属性的一部分。
+  try {
+    const runs = await localRunnerDAO.getRunsByTaskId(id);
+    if (runs.length) {
+      const latest = runs[0];
+      const runner = await localRunnerDAO.getRunnerById(latest.runnerId).catch(() => null);
+      task.localRun = localRunnerDAO.summarizeRunForTask(latest, runner);
+      // 断言结论与执行状态分开呈现（方案第五节）：前端据此显示
+      // 「已完成 · 用例失败」这类组合结论，而不是把两者混成一个 status。
+      task.runVerdict = latest.verdict || null;
+      task.runVerdictLabel = latest.verdict
+        ? verdictLabel(latest.verdict, latest.summary || {})
+        : null;
+    }
+  } catch (e) {
+    // 表未建（未跑迁移）或查询失败都不影响任务详情
+    if (!/doesn't exist|Unknown table/i.test(e.message)) {
+      console.warn(`[Tasks] 读取本机运行信息失败（任务 ${id.slice(0, 8)}）: ${e.message}`);
+    }
+  }
 
   // 老任务兼容 + 双向一致性：
   //   verdict 为空 → 按 review_passed 推断，避免前端一片「未知」
@@ -11325,13 +11375,17 @@ async function resolveApiKey(userId) {
   const uid = userId ? String(userId) : '';
   // 平台兜底：默认 DeepSeek，但允许运维用 PLATFORM_API_PROVIDER / _MODEL 覆盖，
   // 免得「平台换了 Key 是别家的」时还要改代码（2026-11-20）
-  const platformProf = providerProfile(
-    process.env.PLATFORM_API_PROVIDER || envConfig.PLATFORM_API_PROVIDER || 'deepseek'
-  );
+  const platformProvider = process.env.PLATFORM_API_PROVIDER || envConfig.PLATFORM_API_PROVIDER;
+  const platformProf = providerProfile(platformProvider || 'deepseek');
+  // 兼容旧部署的自定义端点，仅用于平台兜底 Key。
+  const legacyBaseUrl = platformProvider ? '' : (process.env.DEEPSEEK_BASE_URL || envConfig.DEEPSEEK_BASE_URL || '')
+    .trim().replace(/\/+$/, '').replace(/\/chat\/completions$/, '');
+  const legacyModel = platformProvider ? '' : (process.env.DEEPSEEK_MODEL || envConfig.DEEPSEEK_MODEL);
   const platform = {
     apiKey: PLATFORM_API_KEY,
     ...platformProf,
-    model: process.env.PLATFORM_API_MODEL || envConfig.PLATFORM_API_MODEL || platformProf.model,
+    baseUrl: legacyBaseUrl || platformProf.baseUrl,
+    model: process.env.PLATFORM_API_MODEL || envConfig.PLATFORM_API_MODEL || legacyModel || platformProf.model,
     source: PLATFORM_API_KEY ? 'platform' : 'none',
     keyId: null,
   };
@@ -11894,6 +11948,10 @@ const DEEPSEEK_BALANCE = new Map(); // cacheKey -> { at, available, balance, cur
 async function checkDeepSeekBalance(userId) {
   const resolved = await resolveApiKey(userId);
   if (!resolved.apiKey) return { available: null, balance: 0, currency: '', error: '未配置 API Key' };
+  const base = String(resolved.baseUrl || '').replace(/\/+$/, '');
+  if (base !== 'https://api.deepseek.com') {
+    return { available: null, balance: 0, currency: '', skipped: 'custom endpoint' };
+  }
   const cacheKey = resolved.keyId || `platform:${resolved.apiKey.slice(-8)}`;
   const cached = DEEPSEEK_BALANCE.get(cacheKey);
   if (cached && Date.now() - cached.at < 60000 && cached.available !== null) {
@@ -11904,7 +11962,6 @@ async function checkDeepSeekBalance(userId) {
   const entry = cached || { at: 0, available: null, balance: 0, currency: '' };
   entry.checking = (async () => {
     try {
-      const base = String(resolved.baseUrl || 'https://api.deepseek.com').replace(/\/+$/, '');
       const res = await fetch(`${base}/user/balance`, {
         headers: { Authorization: `Bearer ${resolved.apiKey}` },
         signal: AbortSignal.timeout(5000),
@@ -20943,7 +21000,7 @@ async function loadTaskFromDB(taskId) {
 
 async function loadAgentTasksFromDB(agentId, limit = 10) {
   try {
-    const [rows] = await pool.execute(
+    const [rows] = await pool.query(
       "SELECT id, agent_id, type, input, result, created_at FROM tasks WHERE agent_id = ? AND status = 'completed' ORDER BY created_at DESC LIMIT ?",
       [agentId, limit]
     );
@@ -21142,7 +21199,7 @@ app.get('/api/evaluation/deliverables', authenticate, async (req, res) => {
     const sqlParams = userRole === 'admin' ? [parseInt(limit)] : [userId, parseInt(limit)];
     const userFilter = userRole === 'admin' ? '' : 'AND t.user_id = ?';
     
-    const [taskRows] = await pool.execute(`
+    const [taskRows] = await pool.query(`
       SELECT t.id as task_id, t.agent_id, t.status as task_status, t.created_at as task_created_at,
              t.input_tokens, t.output_tokens, t.token_cost, t.actual_cost,
              t.manual_hours, t.labor_cost, t.estimated_cost, t.saved_cost,
@@ -24621,6 +24678,58 @@ async function renderPerformanceReportMd(report, findings) {
 if (String(envConfig.WARMUP_ENABLED || process.env.WARMUP_ENABLED || '') === 'true') {
   warmupAgents();
 }
+
+// ==================== 本机自动化执行（Runner）====================
+//
+// 待测网页只监听测试电脑的回环地址，服务器上的 Playwright 访问不到它。
+// 这里挂上设备配对、本机建单、领取/续租/回传与证据下载（详见
+// backend/local-runner/routes.js 与 database/17-local-runner.sql）。
+//
+// 位置在 SPA fallback 之前、所有中间件之后：
+//   - 必须在 express.json 之后，用户侧的 JSON 建单才拿得到 body；
+//   - 证据上传是 multipart，multer 在路由内部处理，不会被 json 中间件吃掉
+//     （express.json 只处理 Content-Type: application/json）。
+//
+// 依赖靠注入而不是反向 import server.js——后者已两万四千行，
+// 反向依赖会成环，也让这套路由无法被单元测试单独加载。
+app.use('/api/local-test', createLocalRunnerRouter({
+  authenticate,
+  broadcast,
+  buildArtifact,
+  createTaskOutputFile: taskDAO.createTaskOutputFile,
+  getTaskById: taskDAO.getTaskById,
+  updateTask: taskDAO.updateTask,
+  canAccessTask,
+  platformRoot: PLATFORM_ROOT,
+}));
+
+// 租约巡检（方案第五节：Runner 掉线时租约到期要把任务标记为执行中断）
+//
+// 每 20 秒扫一次：Runner 默认 15 秒续租、租约 90 秒，
+// 20 秒粒度足以在「明显掉线」后几十秒内给出结论，又不会给 DB 增压。
+setInterval(() => {
+  localRunnerDAO.sweepExpiredLeases()
+    .then((interrupted) => {
+      for (const item of interrupted) {
+        console.warn(`[LocalRunner] 租约过期，标记执行中断 run=${item.id} task=${item.taskId}`);
+        broadcast({
+          type: 'local_run_status',
+          taskId: item.taskId,
+          targetUserId: item.userId,
+          runId: item.id,
+          status: 'interrupted',
+          message: '执行中断：本机超过租约时间未续租，可重新发起',
+        });
+        broadcast({
+          type: 'task_error',
+          taskId: item.taskId,
+          targetUserId: item.userId,
+          error: '执行中断：本机超过租约时间未续租',
+        });
+      }
+    })
+    .catch((e) => console.warn(`[LocalRunner] 租约巡检失败: ${e.message}`));
+}, 20 * 1000).unref();
 
 // SPA fallback: 所有非API/非静态资源的GET请求返回index.html,由前端路由处理
 app.get('*', (req, res) => {

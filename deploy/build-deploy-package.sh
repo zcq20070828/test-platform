@@ -133,7 +133,12 @@ echo "  ✅ server.dist.mjs 已内联全部本地模块（$(du -h "$PKG/backend/
 echo ""
 echo "=== [3/6] 拷贝后端运行时文件 ==="
 # bundle 后不再需要 lib/，但 database/（DAO 走相对 import）与 scripts/ 等仍需要
-for d in database scripts security services migrations vector; do
+#
+# local-runner/ 是「本机自动化执行」的服务端路由与协议（2026-12-01）。
+# 它会被 bundle 内联，但内联一旦漏掉，缺这个目录就会启动即崩
+# （server.dist.mjs 里写着 ./local-runner/routes.js 的引用）。
+# 与 security/ services/ 同口径：宁可多拷，不要让生产缺文件。
+for d in database scripts security services migrations vector local-runner; do
   if [ -d "backend/$d" ]; then
     rsync -a --exclude '__pycache__' --exclude 'node_modules' "backend/$d" "$PKG/backend/"
     echo "  + backend/$d/"
@@ -179,6 +184,17 @@ for f in install.sh README.md verify-deploy.sh; do
   [ -f "deploy/$f" ] && cp "deploy/$f" "$PKG/deploy/"
 done
 echo "  ✅ database/：$(ls "$PKG/database"/*.sql 2>/dev/null | wc -l | tr -d ' ') 个 sql"
+
+# Runner 安装包源码（分发给测试电脑，不由中台运行）
+#
+# Runner 是「每台测试电脑上的客户端」（方案第二节），与中台部署是两条分发链路，
+# 但它必须同版本入库——套件协议改了却发出旧 Runner，现场会整包执行异常。
+# 放进包里的 runner/ 由项目组另行打包成安装包（见 runner/README.md 第 7 节）。
+if [ -d runner ]; then
+  rsync -a --exclude 'node_modules' --exclude '.runner-state.json' --exclude 'runner.config.json' \
+    runner/ "$PKG/runner/"
+  echo "  ✅ runner/（分发源码，不含本机凭据与套件配置）"
+fi
 
 # ---------- 产物清单 ----------
 echo ""
