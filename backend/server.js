@@ -17018,6 +17018,9 @@ async function callOpenClawAPI(agentId, taskInput, streamCallback, messagesOverr
   // ========== 指数退避重试循环 ==========
   const { maxRetries, baseDelayMs, maxDelayMs, retryOn } = API_RETRY_CONFIG;
   let lastError = null;
+  // 空闲掐断的重试计数（2026-12-01）：与「服务抖动」分开计数，
+  // 只给 1 次，避免重活叠出 80 分钟等待。
+  let idleRetryCount = 0;
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     const controller = new AbortController();
@@ -17027,6 +17030,9 @@ async function callOpenClawAPI(agentId, taskInput, streamCallback, messagesOverr
     // clearInterval 从来不会执行 → 请求 abort 后心跳继续每 30 秒空转，
     // 实测同一个 reviewer-2 的 idle 从 14:06 一路涨到 24 分钟。
     let streamHeartbeatInterval = null;
+    // 空闲看门狗掐断的标记（2026-12-01）：AbortError 本身分不清「总超时」和
+    // 「空闲掐断」，靠这个变量把意图传到 catch。
+    let idleAbortReason = null;
     // 修复:使用固定超时时间120秒,避免后续尝试超时时间过长
     // 原代码:180000 + attempt * 60000(第1次180s,第2次240s,第3次300s)
     // 修复:增加到300秒,允许复杂Agent(test-case-generator等)完成
@@ -17223,13 +17229,30 @@ async function callOpenClawAPI(agentId, taskInput, streamCallback, messagesOverr
         // 如果 streamCallback 为 null(如预热调用),使用空回调,仅收集内容不广播
         const cb = streamCallback || (() => {});
 
-        // 流式读取超时保护:防止无限等待(每 5 分钟无数据则超时)
+        // 流式读取超时保护:防止无限等待
+        //
+        // 空闲阈值按智能体分档（2026-12-01）：思考模式模型在长任务里会长时间
+        // 不吐 chunk。实测 e78c9f6f 静默 628 秒（10.5 分钟）——原来 5 分钟的阈值
+        // 把活着的连接当死连接掐了，任务整条失败。重活给 20 分钟静默预算，
+        // 轻活仍是 5 分钟（真有死连接也不用等太久）。AGENT_STREAM_IDLE_TIMEOUT_MS
+        // 可全局覆盖。
         let lastChunkTime = Date.now();
-        const streamIdleTimeoutMs = 300000; // 5 分钟无新数据则超时
+        const STREAM_IDLE_HEAVY_AGENTS = new Set([
+          'test-case-generator', 'test-requirement-analyzer', 'ai-app-tester',
+        ]);
+        const streamIdleTimeoutMs = Number(process.env.AGENT_STREAM_IDLE_TIMEOUT_MS) > 0
+          ? Number(process.env.AGENT_STREAM_IDLE_TIMEOUT_MS)
+          : (STREAM_IDLE_HEAVY_AGENTS.has(agentId) ? 1200000 : 300000);
         streamHeartbeatInterval = setInterval(() => {
           const idle = Date.now() - lastChunkTime;
           if (idle > streamIdleTimeoutMs) {
-            console.warn(`[GatewayAPI] Stream idle timeout for ${agentId} (${idle}ms)`);
+            console.warn(`[GatewayAPI] Stream idle timeout for ${agentId} (${idle}ms, 阈值 ${streamIdleTimeoutMs}ms)`);
+            // 标记成「空闲掐断」而不是总超时：上层据此决定要不要重试
+            // （见 catch 里的 AbortError 分支，2026-12-01）
+            const abortErr = new Error(`stream idle timeout after ${idle}ms`);
+            abortErr.idleAbort = true;
+            abortErr.name = 'IdleAbort';
+            idleAbortReason = abortErr;
             controller.abort();
           }
         }, 30000); // 每 30 秒检查一次
@@ -17385,8 +17408,34 @@ async function callOpenClawAPI(agentId, taskInput, streamCallback, messagesOverr
       if (err.status) console.error(`[GatewayAPI]   HTTP status: ${err.status}`);
       if (err.code) console.error(`[GatewayAPI]   Error code: ${err.code}`);
 
-      // 修复:超时错误(AbortError)不应该重试,应该快速失败走CLI回退
+      // 流式空闲掐断（不是总超时）→ 可以重试一次（2026-12-01）
+      //
+      // 实测 e78c9f6f：日志 `Stream idle timeout (628578ms)` —— deepseek-flash 的
+      // 思考模式在「300+ 条用例」这种长任务里连着 10 分钟不吐任何 chunk，
+      // 5 分钟的空闲看门狗把它当成死连接掐了。掐断后 AbortError 原先**不重试**，
+      // 直接「will fallback to CLI」，而 CLI 回退实际没有发生 → 任务整条失败，
+      // result 只剩 141 字。这就是「测试需求生成用例得分低」最直接的成因：
+      // 不是生成得不好，是压根没生成完。
+      //
+      // 区分两种 AbortError：
+      //   · idleAbort = true  —— 空闲看门狗掐的，连接其实活着，重试有意义
+      //   · idleAbort = false —— 总超时（perAttemptTimeout）掐的，重试只会再来一轮
       if (err.name === 'AbortError') {
+        // abort 的意图靠 idleAbortReason 传递（AbortError 自身不带信息）
+        //
+        // 空闲重试只给 1 次：重活单次静默预算已经 20 分钟，再叠加 4 次重试
+        // 就是 80 分钟起步，用户等不起。一次重试足够覆盖「偶发静默」，
+        // 连续两次静默说明这个任务确实超出模型单次输出能力，应该尽快把
+        // 已有进度报给用户而不是继续耗。
+        if (idleAbortReason && idleRetryCount < 1 && attempt < maxRetries) {
+          idleRetryCount += 1;
+          console.warn(
+            `[GatewayAPI] Stream idle abort for ${agentId} (attempt ${attempt + 1}/${maxRetries + 1})，` +
+            `属于「长时间无数据但连接存活」，重试 ${idleRetryCount}/1（${idleAbortReason.message}）`
+          );
+          idleAbortReason = null;
+          continue;
+        }
         console.warn(`[GatewayAPI] Timeout for ${agentId} (${perAttemptTimeout / 1000}s), will fallback to CLI`);
         // 不再重试,直接抛出错误,外层会走CLI回退
         throw new Error(`Gateway API timeout (${perAttemptTimeout / 1000}s)`);

@@ -153,5 +153,37 @@ t('环境变量仍能统一覆盖分档值', () => {
     '分档后没有保留环境变量覆盖');
 });
 
+// ---- 流式空闲看门狗 ----
+
+t('重活的流式空闲阈值不能只有 5 分钟（思考模式会静默十几分钟）', () => {
+  // 实测 e78c9f6f：日志 `Stream idle timeout (628578ms)` —— deepseek-flash 的
+  // 思考模式在 300+ 条用例这种长任务里连着 10.5 分钟不吐 chunk，
+  // 5 分钟的看门狗把它当死连接掐了，任务整条失败、result 只剩 141 字。
+  const idx = SERVER.indexOf('const STREAM_IDLE_HEAVY_AGENTS = new Set([');
+  assert.ok(idx > 0, '没有按智能体分档的流式空闲阈值');
+  const block = SERVER.slice(idx, idx + 700);
+  assert.ok(/'test-case-generator'/.test(block), '用例生成不在重活名单里');
+  const m = SERVER.match(/streamIdleTimeoutMs[\s\S]{0,200}?STREAM_IDLE_HEAVY_AGENTS\.has\(agentId\) \? (\d+) : (\d+)/);
+  assert.ok(m, '找不到空闲阈值分档赋值');
+  const heavy = Number(m[1]);
+  const normal = Number(m[2]);
+  assert.ok(heavy >= 15 * 60 * 1000,
+    `重活空闲阈值只有 ${heavy / 60000} 分钟，挡不住实测 10.5 分钟静默`);
+  assert.ok(normal === 300000, `轻活空闲阈值应保持 300000，实际 ${normal}`);
+  assert.ok(/process\.env\.AGENT_STREAM_IDLE_TIMEOUT_MS/.test(block),
+    'AGENT_STREAM_IDLE_TIMEOUT_MS 覆盖入口丢了');
+});
+
+t('空闲掐断要能被识别，并且允许一次重试', () => {
+  // AbortError 自身分不清「总超时」和「空闲掐断」，需要显式标记传递意图。
+  assert.ok(/idleAbortReason/.test(SERVER), '没有记录 abort 意图的变量');
+  assert.ok(/abortErr\.idleAbort = true/.test(SERVER), '空闲掐断没有打标记');
+  // 只给 1 次：重活单次预算已 20 分钟，4 次重试就是 80 分钟起步
+  assert.ok(/idleRetryCount/.test(SERVER), '没有空闲重试计数');
+  const m = SERVER.match(/idleAbortReason && idleRetryCount < (\d+)/);
+  assert.ok(m, '找不到空闲重试上限判断');
+  assert.strictEqual(Number(m[1]), 1, '空闲重试应只给 1 次，避免叠出超长等待');
+});
+
 console.log(`\n结果：${pass} 通过 / ${fail} 失败`);
 process.exit(fail ? 1 : 0);
