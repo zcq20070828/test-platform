@@ -17035,12 +17035,23 @@ async function callOpenClawAPI(agentId, taskInput, streamCallback, messagesOverr
     // 实测长需求（3.4 万字符）+ 思考模式时，模型可能连续思考 10 分钟以上，
     // 600s 硬超时会把正常进度掐断（日志 fullContent=0 但 reasoning 已 5000 字）。
     // 重试又要从头再来，一轮 4 次 × 600s，用户等到 40 分钟才看到失败。
-    // 默认 15 分钟：实测 350+ 条用例的生成调用会超过 10 分钟（规划器→执行器→
-    // 正文三段，最后一段最重）。600s 会在正常进度上掐断，随后重试又从零开始，
-    // 一轮 4 次 × 600s，用户等 40 分钟才看到失败。可用 AGENT_CALL_TIMEOUT_MS 覆盖。
+    //
+    // 按智能体分档（2026-12-01）：
+    //   用例生成要「规划器 → 执行器 → 正文」三段，实测 20~40 分钟（350+ 条用例时
+    //   最后一段正文最重）。统一 900s 会把一半正常进度掐断 —— 实测 996a4371 /
+    //   1f2d3a24 都是 Gateway timeout(900s) 后整条失败，result 只剩 141 字。
+    //   而超时错误是**不重试**的（见 17377 行 AbortError 分支），一次掐断就没了。
+    //   所以重活给 30 分钟，轻活仍是 15 分钟，不让短任务占了长预算的空气。
+    // 可用 AGENT_CALL_TIMEOUT_MS 覆盖（全局统一值）。
+    const HEAVY_AGENTS = new Set([
+      'test-case-generator',   // 九维 × 黑盒9法，300+ 条用例
+      'test-requirement-analyzer', // 长需求文档逐条抽取
+      'ai-app-tester',
+    ]);
+    const defaultTimeoutMs = HEAVY_AGENTS.has(agentId) ? 1800000 : 900000;
     const perAttemptTimeout = Number(process.env.AGENT_CALL_TIMEOUT_MS) > 0
       ? Number(process.env.AGENT_CALL_TIMEOUT_MS)
-      : 900000;
+      : defaultTimeoutMs;
     const timeout = setTimeout(() => controller.abort(), perAttemptTimeout);
 
     try {
