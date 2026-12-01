@@ -1808,15 +1808,16 @@ export const useMainStore = defineStore('main', () => {
             agentName: data.reviewerName || data.reviewerId,
             content: `${data.reviewerName || data.reviewerId} 审核完成（${completedRoundTag}${data.score}分 ${vetoMark}）${outputPreview}`,
             timestamp: now,
-            // 审核结果同时作为可下载的输出物
-            artifacts: rawOutput && String(rawOutput).trim() ? [{
-              id: `artifact-${Date.now()}-review`,
-              name: '审核结果.json',
-              type: 'code',
-              contentType: 'application/json',
-              content: typeof rawOutput === 'string' ? rawOutput : JSON.stringify(rawOutput, null, 2),
-              createdAt: now
-            }] : undefined
+            // 审核员的原始 JSON **不是**用户交付物（2026-12-01 修）
+            //
+            // 这里原来无条件挂一个 { name:'审核结果.json', type:'code' } 的卡片。
+            // 每轮 3 个审核员各挂一个，两轮就是 6 张卡片，面板里全是「审核结果.json」，
+            // 真正的交付物（需求分析报告 md/docx/xlsx）被挤到视野之外，
+            // 用户看到的就是「输出完重试的结果就没动静了」（实测 f6dedead）。
+            //
+            // 审核意见已经由上面 summarizeReviewOutput 转成中文正文了，
+            // 完整 JSON 属于内部评分数据，任务详情页的审核报告里能看，不需要进对话流。
+            artifacts: undefined
           })
         }
         break
