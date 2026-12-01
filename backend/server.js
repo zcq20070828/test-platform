@@ -33,6 +33,8 @@ import {
   estimateTokens as estimateInputTokens,
   parseDocumentBuffer,
   fitToBudget,
+  compactToBudget,
+  chunkByStructure,
 } from './lib/document-reader.js';
 import {
   parseReviewResult,
@@ -903,9 +905,27 @@ function truncateForHistory(content) {
 /**
  * 审核用截断：保留头部的同时保留尾部（需求文档的关键约束常在末尾的验收标准里）
  */
+/**
+ * 把内容压到指定长度——**优先保留硬约束，不是截头尾**（2026-12-01）
+ *
+ * 原来是无脑「前 70% + 后 30%」，中间整段丢弃且不做区分。
+ * 对需求文档来说这最糟：被丢的正好是返回码表、字段清单这些硬约束，
+ * 而保留下来的是开头的背景介绍。
+ *
+ * 现在先尝试结构化压缩（表格/标题/列表全量保留，只压缩说明段落）；
+ * 压缩后仍超限才退回前后截断，并明确标注。
+ */
 function truncateForReview(content, limit = 12000) {
   const text = String(content || '');
   if (text.length <= limit) return text;
+  try {
+    // 字符数 → token 估算（中文按 1.5 计，保守）
+    const budgetTokens = Math.max(500, Math.floor(limit / 1.5));
+    const compacted = compactToBudget(text, { maxTokens: budgetTokens });
+    if (compacted.text.length <= limit * 1.1) {
+      return compacted.text;
+    }
+  } catch (_) { /* 压缩失败退回截断 */ }
   const head = Math.floor(limit * 0.7);
   const tail = limit - head;
   return `${text.slice(0, head)}\n\n…[中间省略 ${text.length - limit} 字]…\n\n${text.slice(-tail)}`;
@@ -1390,12 +1410,45 @@ async function injectFilesToInput(input, files) {
           continue;
         }
 
-        const fitted = fitToBudget(markdown, { maxTokens: INPUT_DOC_MAX_TOKENS_PER_FILE });
+        /**
+         * 超长附件：切片分批送入，绝不砍内容（2026-12-01，用户明确要求）
+         *
+         * 原来超预算就 fitToBudget 就地丢弃后半段，模型看不到返回码表/字段定义，
+         * 只能凭印象编 —— 这是「编造码值/接口」的一大来源。
+         * 用户要求「实在超出长度可以用切片技术，但不能因超长影响生成质量」。
+         *
+         * 新策略（按优先级）：
+         *   ① 装得下 → 原样给全文
+         *   ② 略超 → compactToBudget：表格/标题/列表全量保留，只压缩说明性段落
+         *   ③ 远超（>2 倍预算）→ 结构性切片，按片顺序完整给出，
+         *      每片带标题路径，并明确告知模型「这是第 i/n 片，需要读完所有片再动手」
+         */
+        const perFileBudget = INPUT_DOC_MAX_TOKENS_PER_FILE;
+        const fullTokens = estimateInputTokens(markdown);
+        let attachmentText = markdown;
+        const notes = [];
+
+        if (fullTokens <= perFileBudget) {
+          attachmentText = markdown;
+        } else if (fullTokens <= perFileBudget * 2) {
+          const compacted = compactToBudget(markdown, { maxTokens: perFileBudget });
+          attachmentText = compacted.text;
+          if (compacted.omittedNote) notes.push(compacted.omittedNote);
+        } else {
+          const chunks = chunkByStructure(markdown, { maxTokens: Math.floor(perFileBudget * 0.85) });
+          const parts = chunks.chunks.map((ch, i) => (
+            `--- 第 ${i + 1}/${chunks.chunks.length} 片${ch.breadcrumb ? `（${ch.breadcrumb}）` : ''} ---\n${ch.text}`
+          ));
+          attachmentText = parts.join('\n\n');
+          notes.push(
+            `文档较长（约 ${fullTokens} token），已按结构切成 ${chunks.chunks.length} 片完整给出。`
+            + '请通读全部分片后再作答，不要只看第一片。',
+          );
+        }
+
+        const fitted = { text: attachmentText };
         const tokens = estimateInputTokens(fitted.text);
         totalTokens += tokens;
-
-        const notes = [];
-        if (fitted.omittedNote) notes.push(fitted.omittedNote);
         if (format === 'image') notes.push('图片未解析内容');
         const noteLine = notes.length ? `\n[解析说明] ${notes.join('；')}` : '';
         const pathLine = `\n[原文件] ${savedPath}`;
@@ -1422,11 +1475,18 @@ async function injectFilesToInput(input, files) {
 
   if (sections.length === 0) return input;
 
-  // 总量超预算时，按比例二次收紧（保留结构优先级）
+  /**
+   * 附件总量超预算（2026-12-01）
+   *
+   * 改用 compactToBudget：表格/标题/列表全量保留，只压缩说明性段落。
+   * 原来用 fitToBudget 会整块丢弃 —— 多附件场景下，
+   * 后面那份文档的表格可能整张被砍掉，模型就失去了它的字段与码值依据。
+   */
   let body = sections.join('\n\n');
   if (estimateInputTokens(body) > INPUT_DOC_MAX_TOKENS_TOTAL) {
-    body = fitToBudget(body, { maxTokens: INPUT_DOC_MAX_TOKENS_TOTAL }).text;
-    parseWarnings.push(`附件总量超出预算 ${INPUT_DOC_MAX_TOKENS_TOTAL} token，已按结构优先级裁剪`);
+    const compacted = compactToBudget(body, { maxTokens: INPUT_DOC_MAX_TOKENS_TOTAL });
+    body = compacted.text;
+    parseWarnings.push(`附件总量超出预算 ${INPUT_DOC_MAX_TOKENS_TOTAL} token：${compacted.omittedNote}`);
   }
   if (parseWarnings.length) {
     console.warn(`[injectFilesToInput] 解析告警: ${parseWarnings.join(' | ')}`);
@@ -6253,8 +6313,20 @@ setInterval(() => {
 function buildAskHistoryBlock(history) {
   if (!history || !history.length) return '';
   const lines = ['【此前对话】'];
+  /**
+   * 历史单条上限（2026-12-01）
+   *
+   * 原来 1500 字。用户的长指令（粘贴了一整段需求或审核意见）会被腰斩，
+   * 模型据此回答就跑偏了。提到 4000 字，仍超时保留头尾并显式标注，
+   * 让模型知道这条被截过、不要当作完整内容。
+   */
+  const perMsgLimit = Number(process.env.ASK_HISTORY_MSG_CHARS) || 4000;
   for (const h of history.slice(-ASK_HISTORY_LIMIT)) {
-    lines.push(`${h.role === 'user' ? '用户' : '你'}：${String(h.content || '').slice(0, 1500)}`);
+    const raw = String(h.content || '');
+    const shown = raw.length > perMsgLimit
+      ? `${raw.slice(0, Math.floor(perMsgLimit * 0.7))}\n…[该条共 ${raw.length} 字，中间省略]…\n${raw.slice(-Math.floor(perMsgLimit * 0.3))}`
+      : raw;
+    lines.push(`${h.role === 'user' ? '用户' : '你'}：${shown}`);
   }
   return lines.join('\n');
 }
@@ -10705,7 +10777,12 @@ app.get('/api/git/files', authenticate, async (req, res) => {
 
 // 读取文件内容
 app.get('/api/fs/read', authenticate, async (req, res) => {
-  const { path: requestedPath, encoding = 'utf-8', maxSize = '1048576' } = req.query; // 默认1MB
+  const {
+    path: requestedPath, encoding = 'utf-8', maxSize = '1048576',
+    offset: offsetRaw = '0',
+  } = req.query; // 默认1MB
+  const PREVIEW_CHAR_LIMIT = 50000;
+  const offset = Math.max(0, Number(offsetRaw) || 0);
 
   if (!requestedPath) {
     return res.status(400).json({ error: '缺少文件路径' });
@@ -10763,7 +10840,22 @@ app.get('/api/fs/read', authenticate, async (req, res) => {
           modified: stat.mtime.toISOString(),
           isBinary: false,
           encoding: 'utf-8',
-          content: content.slice(0, 50000) // 限制返回内容长度
+          /**
+           * 预览接口的读取上限（2026-12-01）
+           *
+           * 这是「文件浏览器」的预览，不是生成链路。但硬截 50000 而不告知，
+           * 用户会以为文件就这么长 —— 必须把真实总长与是否截断一起返回，
+           * 并支持 offset 分页把剩余内容读完。
+           */
+          content: content.length > PREVIEW_CHAR_LIMIT
+            ? content.slice(offset, offset + PREVIEW_CHAR_LIMIT)
+            : content,
+          totalChars: content.length,
+          truncated: content.length > PREVIEW_CHAR_LIMIT,
+          offset,
+          nextOffset: content.length > offset + PREVIEW_CHAR_LIMIT
+            ? offset + PREVIEW_CHAR_LIMIT
+            : null,
         });
       } catch (parseErr) {
         res.status(400).json({ error: `文档解析失败: ${parseErr.message}` });
@@ -12976,7 +13068,19 @@ async function validateEvidenceBinding(agentId, taskInput, userId) {
     const found = await loadReferencedTaskEvidence(id, userId);
     if (!found) continue;
     if (evidencePayloadHas(found.payload, predicate)) {
-      const evidenceText = JSON.stringify(found.payload, null, 2).slice(0, 60000);
+      /**
+       * 引用任务证据注入 prompt 时的上限（2026-12-01）
+       *
+       * 原来直接 slice(0, 60000) 且不告知，模型会把不完整的证据当作全部；
+       * 而 JSON 被从中间切断后往往语法都不完整，模型更难理解。
+       * 现在：超限时给出「已按 JSON 结构裁剪」的明确说明 + 原始体量，
+       * 让模型知道这是部分证据。
+       */
+      const rawEvidence = JSON.stringify(found.payload, null, 2);
+      const EVIDENCE_PROMPT_LIMIT = Number(process.env.EVIDENCE_PROMPT_CHARS) || 60000;
+      const evidenceText = rawEvidence.length > EVIDENCE_PROMPT_LIMIT
+        ? `${rawEvidence.slice(0, EVIDENCE_PROMPT_LIMIT)}\n\n/* ⚠ 证据 JSON 共 ${rawEvidence.length} 字符，此处只给前 ${EVIDENCE_PROMPT_LIMIT} 字符（按原文截断，可能不完整）。请勿据此断言「不存在某项结果」。*/"`
+        : rawEvidence;
       return {
         valid: true,
         source: 'task-evidence',
@@ -13321,11 +13425,23 @@ async function enrichInputWithRecentContext(agentId, taskInput, userId, currentT
 
   if (isRefine) {
     // 优化模式：交付物给尽量完整的内容（它是被修改的对象），需求只作判据
+    /**
+     * 改稿模式下注入的上一版交付物（2026-12-01）
+     *
+     * 原来超 40000 就硬切，而且切掉的是**后面那些用例** ——
+     * 用户说「把第 180 条改一下」时模型根本看不到它。
+     * 现在改用结构化压缩：表格行（用例）全量保留，只压缩说明性段落；
+     * 压缩后仍超才标注截断。
+     */
     const prevFull = String(prev.result || '');
     const budget = 40000;
-    const prevDeliverable = prevFull.length > budget
-      ? `${prevFull.slice(0, budget)}\n\n…（交付物共 ${prevFull.length} 字符，以下省略；请只修改你能看到的部分，其余保持原样）`
-      : prevFull;
+    let prevDeliverable = prevFull;
+    if (prevFull.length > budget) {
+      const compacted = compactToBudget(prevFull, { maxTokens: Math.floor(budget / 1.5) });
+      prevDeliverable = compacted.text.length <= budget * 1.2
+        ? `${compacted.text}\n\n…（上一版共 ${prevFull.length} 字符：${compacted.omittedNote}）`
+        : `${prevFull.slice(0, budget)}\n\n…（交付物共 ${prevFull.length} 字符，以下省略；请只修改你能看到的部分，其余保持原样）`;
+    }
     // 审核意见是最直接的「改哪里」依据。
     // 注意字段名：formatTask 把 review_notes 映射成驼峰 reviewNotes，
     // 直接读 row.review_notes 永远是 undefined。
@@ -13361,7 +13477,10 @@ async function enrichInputWithRecentContext(agentId, taskInput, userId, currentT
       reviewBrief ? `## 上一轮的审核意见（优先针对这些点修改）\n${reviewBrief}` : '',
       '',
       `## 上一份任务的需求原文（仅用于判断改得对不对，不需要重新分析）`,
-      prevRequirement.slice(0, 8000) || '(未保存)',
+      // 上一份需求要给全（改稿要能核对字段/码值），2026-12-01 从 8000 提到 20000 并结构化压缩
+      (prevRequirement.length > 20000
+        ? compactToBudget(prevRequirement, { maxTokens: 13000 }).text
+        : prevRequirement) || '(未保存)',
       '',
       '---',
       `【用户本轮指令】${input}`,
@@ -13369,7 +13488,16 @@ async function enrichInputWithRecentContext(agentId, taskInput, userId, currentT
   }
 
   // 重新生成模式：给需求原文，模型按需求重新产出
-  const prevResultBrief = String(prev.result || '').slice(0, 6000);
+  /**
+   * 「重新生成」模式下给模型的上一版参考（2026-12-01）
+   *
+   * 6000 字只够看到交付物开头，模型无法参考上一版的用例编号与结构，
+   * 容易重新编一套编号体系。提到 15000 并结构化压缩。
+   */
+  const prevResultRaw = String(prev.result || '');
+  const prevResultBrief = prevResultRaw.length > 15000
+    ? compactToBudget(prevResultRaw, { maxTokens: 10000 }).text
+    : prevResultRaw;
 
   console.log(`[RecentContext] ${agentId} 输入含续做指令，注入上一份任务 ${prev.id} 的需求原文（${prevRequirement.length} 字）`);
 
@@ -14785,7 +14913,8 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
             if (plannerExec) {
               const pMod = await import(pathToFileURL(plannerExec.modulePath).href);
               const pSkill = pMod.default || pMod;
-              const pOut = await pSkill[plannerExec.main]({ requirement: String(taskInput || '').slice(0, 8000) });
+              // 规划器要看完整需求才能定维度与依赖顺序（2026-12-01 从 8000 提到 30000）
+              const pOut = await pSkill[plannerExec.main]({ requirement: String(taskInput || '').slice(0, 30000) });
               if (pOut && pOut.success !== false) {
                 skillExecutions.push({
                   skillId: '9dem-planner',
@@ -15229,7 +15358,14 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
             }
             console.log(`[CaseGate] 定向修复分 ${batches.length} 批（每批 ≤${REPAIR_BATCH_SIZE} 条，并发 ${REPAIR_CONCURRENCY}，单批超时 ${REPAIR_TIMEOUT_MS / 1000}s）`);
 
-            const requestContext = truncateForReview(taskInput, 4000);
+            /**
+             * 定向修复时给模型的原始需求上下文（2026-12-01）
+             *
+             * 原来只给 4000 字。需求常 1.3 万字，改到后面的返回码表/字段定义时
+             * 模型看不到依据，容易改错 —— 这是「修复一轮反而更差」的原因之一。
+             * 现在给 12000 字（覆盖常见需求全文），仍超时保留头尾并明确标注。
+             */
+            const requestContext = truncateForReview(taskInput, 12000);
             // 每批完成就广播一次进度。实测 10 批要跑 7~8 分钟，
             // 原来只在全部结束时发一条事件，中间完全静默，用户会以为卡死。
             let batchesDone = 0;
@@ -16219,7 +16355,11 @@ function getAgentToolSchemas(agentId) {
 // 仅在完全解析不出模型时使用。取最保守的 32K 窗口（24000 字符）——
 // 宁可多裁一点历史，也不要发出一个必然被服务商拒掉的超长请求。
 const DEFAULT_MAX_CONTEXT_CHARS = 24000;
-const TOOL_RESULT_CAP = 4000;          // 单个工具结果超过此长度则截断(保留头部)
+// 单个工具结果硬截断阈值（2026-12-01 从 4000 提到 20000）
+// 4000 是历史遗留（当时误以为工具结果是 468KB~7.8MB）；
+// 现在 slimToolResultPayload 已做精确瘦身，压缩后实测稳定在 6~8.7 万字符，
+// 硬截断几乎不触发；但一旦触发就是砍掉业务内容，阈值不宜过低。
+const TOOL_RESULT_CAP = 20000;
 const CTX_TRUNCATE_MARK = '\n\n…[上下文已截断:为适配模型上下文窗口,超出部分已被裁剪,原长度 ';
 
 function msgContentChars(m) {
@@ -21030,12 +21170,44 @@ async function loadTaskArtifacts(taskId) {
     }
     if (!Array.isArray(arts)) return [];
 
-    // 返回元信息（前5个，content 截断避免过大）
-    return arts.slice(0, 5).map(a => ({
-      name: a.name || a.fileName || 'unknown',
-      content: typeof a.content === 'string' ? a.content.slice(0, 3000) : '',
-      size: a.size || 0,
-    })).filter(a => a.name !== 'unknown');
+    /**
+     * 交给 LLM 评测的交付物内容（2026-12-01）
+     *
+     * 原来固定截 3000 字。评测要判断「质量好不好」，
+     * 看前 3000 字只能看到开头的项目信息，看不到中后段的实际用例与断言 ——
+     * 评测结论因此失真（用户反馈过「自我进化对综合评分没帮助」）。
+     *
+     * 现在：
+     *   · 交付物文件（md/txt 等）直接从磁盘读全文（评测需要真实内容）
+     *   · 只有读不到文件时才退回 DB 里的 content 字段，且用结构化压缩而非硬截
+     *   · 每份最多 ARTIFACT_CONTENT_CHARS（默认 40000），超出用 compactToBudget 压，
+     *     绝不静默砍尾
+     */
+    const ARTIFACT_CONTENT_CHARS = Number(process.env.EVAL_ARTIFACT_CHARS) || 40000;
+    const picked = arts.slice(0, 5);
+    const out = [];
+    for (const a of picked) {
+      const name = a.name || a.fileName || 'unknown';
+      if (name === 'unknown') continue;
+      let content = '';
+      // 优先读磁盘文件（真实全文）
+      const fp = a.path || a.filePath || '';
+      if (fp && /[\\/]/.test(fp)) {
+        try {
+          const buf = await fs.readFile(fp);
+          content = buf.toString('utf-8');
+        } catch (_) { content = ''; }
+      }
+      if (!content && typeof a.content === 'string') content = a.content;
+      if (content.length > ARTIFACT_CONTENT_CHARS) {
+        const compacted = compactToBudget(content, {
+          maxTokens: Math.max(500, Math.floor(ARTIFACT_CONTENT_CHARS / 1.5)),
+        });
+        content = compacted.text;
+      }
+      out.push({ name, content, size: a.size || content.length });
+    }
+    return out;
   } catch { return []; }
 }
 

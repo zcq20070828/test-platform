@@ -387,6 +387,178 @@ export function chunkByStructure(markdown, options = {}) {
  * @param {number} [options.maxTokens=30000]
  * @returns {{text:string, kept:number, dropped:number, droppedTypes:Object, truncated:boolean, omittedNote:string}}
  */
+/**
+ * 超长文档的「不丢信息」压缩（2026-12-01）
+ *
+ * 用户明确要求：**不因超长影响生成质量**，实在超长就用切片技术，
+ * 而不是把后半段砍掉。
+ *
+ * 与 fitToBudget 的区别：
+ *   fitToBudget —— 一次性贪心装满预算，装不下的块直接丢弃（只留省略标记）。
+ *     对「选读」够用，但对「必须全量理解」的输入（需求文档、字段表）
+ *     丢掉后半段就等于让模型看不到返回码表。
+ *   compactToBudget —— 分两轮：
+ *     ① 结构保留轮：标题 + 表格 + 列表（这些承载字段/接口/码值等硬约束）
+ *     ② 摘要压缩轮：段落按句抽取首句与含关键约束的句子，
+ *        把「说明性文字」压成要点，腾出的位置容纳更多实质内容
+ *   两轮之后仍超才丢弃，且明确标注丢了哪些块。
+ *
+ * @param {string} markdown
+ * @param {Object} [options]
+ * @param {number} [options.maxTokens=30000]
+ * @param {number} [options.paragraphKeepRatio=0.34] 段落压缩时保留的句子比例
+ * @returns {{text:string, mode:string, originalTokens:number, keptTokens:number,
+ *            compressedParagraphs:number, dropped:number, omittedNote:string}}
+ */
+export function compactToBudget(markdown, options = {}) {
+  const maxTokens = Math.max(500, Number(options.maxTokens) || 30000);
+  const keepRatio = Math.min(1, Math.max(0.15, Number(options.paragraphKeepRatio) || 0.34));
+  const src = String(markdown || '');
+  // splitStructuredBlocks 不返回 idx，必须自己补 ——
+  // 否则 parts.set(b.idx) 全是 undefined，只留最后一块（实测泄漏成 verbatim + 空文本）
+  const blocks = splitStructuredBlocks(src).map((b, idx) => ({ ...b, idx }));
+  const originalTokens = blocks.reduce((a, b) => a + estimateTokens(b.text), 0);
+
+  if (originalTokens <= maxTokens) {
+    return {
+      text: src, mode: 'verbatim', originalTokens, keptTokens: originalTokens,
+      compressedParagraphs: 0, dropped: 0, omittedNote: '',
+    };
+  }
+
+  // ① 硬约束块（标题/表格/列表/代码）优先全量保留
+  const hard = blocks.filter((b) => ['heading', 'table', 'list', 'code'].includes(b.type));
+  const soft = blocks.filter((b) => b.type === 'paragraph');
+  let used = hard.reduce((a, b) => a + estimateTokens(b.text), 0);
+
+  // ② 段落压缩：按句切，保留首句 + 含约束关键词的句子
+  const CONSTRAINT_HINT = /必须|须|不得|禁止|限制|上限|下限|不超过|至少|最多|唯一|校验|返回|错误码|状态码|字段|长度|格式|类型|默认|超时|重试|并发|权限/;
+  /**
+   * 段落压缩：保留首句 + 全部约束句 + 均匀抽样的其余句
+   *
+   * 用户要求「不因超长影响质量」，所以压缩不能只保 1/3 就完事 ——
+   * 说明文字里也有信息（流程先后、角色分工）。
+   * 现在按「目标 token」压，而不是按固定比例：
+   * 先算这段该留多少（fair share），再从必须保留的句子出发，
+   * 在剩余句子里**均匀抽样**补齐，保证不丢掉中后段的关键描述。
+   */
+  const compressParagraph = (text, targetTokens) => {
+    const sentences = String(text).split(/(?<=[。；!?])/).map((x) => x.trim()).filter(Boolean);
+    if (sentences.length <= 2) return text;
+    const must = new Set();
+    sentences.forEach((sn, i) => {
+      if (i === 0) must.add(i);
+      else if (CONSTRAINT_HINT.test(sn)) must.add(i);
+    });
+    // 目标句数：按 token 反推，但不低于 must 的规模
+    const perSentence = Math.max(1, estimateTokens(sentences.join('')) / sentences.length);
+    const target = Math.max(must.size, Math.round((Number(targetTokens) || 0) / perSentence) || 0);
+    if (!target || target >= sentences.length) return text;
+
+    const picked = new Set(must);
+    const rest = sentences.map((_, i) => i).filter((i) => !must.has(i));
+    if (rest.length && picked.size < target) {
+      const need = target - picked.size;
+      const step = rest.length / need;
+      for (let k = 0; k < need; k += 1) {
+        const idx = rest[Math.min(rest.length - 1, Math.floor(k * step))];
+        picked.add(idx);
+      }
+    }
+    const out = sentences.filter((_, i) => picked.has(i));
+    if (out.length >= sentences.length) return text;
+    return `${out.join('')}<!-- 该段共 ${sentences.length} 句，已保留 ${out.length} 句（含全部约束性语句） -->`;
+  };
+
+  const parts = new Map(); // idx -> text
+  for (const b of hard) parts.set(b.idx, b.text);
+  let compressed = 0;
+
+  /**
+   * 段落分两轮装（2026-12-01）
+   *
+   * 第一版是「装不下就跳过」，结果 60 段说明文字全被丢，
+   * 而用户要求的是「不因超长影响质量」——说明文字里也有信息，
+   * 应该先压缩（保留首句 + 全部含约束的句子）再装。
+   * 现在：第一轮装原始，第二轮对未装入的压缩后再装，
+   * 只有压缩完仍装不下的才丢弃，并在末尾如实标注段数。
+   */
+  /**
+   * 段落按「公平配额」分配，而不是顺序装满（2026-12-01 第三版）
+   *
+   * 顺序装满会让开头几段吃掉全部剩余预算，后面几十段连压缩后的名额都没有
+   * —— 实测 30 段说明文字丢了 18 段，而它们压缩后其实装得下。
+   * 现在按「每段初始配额」均分剩余预算，装不下的段落压缩后再排队补装。
+   */
+  const remaining = Math.max(0, maxTokens - used);
+  const softTokens = soft.reduce((a, b) => a + estimateTokens(b.text), 0);
+  const needCompress = softTokens > remaining;
+  const quota = soft.length ? Math.floor(remaining / soft.length) : 0;
+
+  const retry = [];
+  for (const b of soft) {
+    const t = estimateTokens(b.text);
+    // 不需要压缩时全额装；需要压缩时先按配额装，超配额的压成摘要后补
+    if (!needCompress || used + t <= maxTokens) {
+      if (used + t <= maxTokens) {
+        parts.set(b.idx, b.text);
+        used += t;
+        continue;
+      }
+    }
+    if (quota > 0 && t <= quota && used + t <= maxTokens) {
+      parts.set(b.idx, b.text);
+      used += t;
+      continue;
+    }
+    retry.push(b);
+  }
+  for (const b of retry) {
+    // 目标 = 该段能分到的公平份额（剩余预算 / 待压段落数）
+    const fairShare = retry.length ? Math.floor(Math.max(0, maxTokens - used) / retry.length) : 0;
+    const c = compressParagraph(b.text, Math.max(fairShare, Math.floor(remaining / Math.max(soft.length, 1))));
+    const ct = estimateTokens(c);
+    if (used + ct <= maxTokens && c !== b.text) {
+      parts.set(b.idx, c);
+      used += ct;
+      compressed += 1;
+    } else if (used + estimateTokens(b.text) <= maxTokens) {
+      parts.set(b.idx, b.text);
+      used += estimateTokens(b.text);
+    }
+  }
+
+  const kept = blocks.filter((b) => parts.has(b.idx));
+  const dropped = blocks.length - kept.length;
+
+  const outParts = [];
+  let lastIdx = -1;
+  for (const b of kept) {
+    if (lastIdx >= 0 && b.idx > lastIdx + 1) {
+      const skipped = blocks.filter((x) => x.idx > lastIdx && x.idx < b.idx).length;
+      outParts.push(`<!-- 此处省略 ${skipped} 段纯说明性文字（表格/约束已全部保留） -->`);
+    }
+    outParts.push(parts.get(b.idx));
+    lastIdx = b.idx;
+  }
+  if (lastIdx >= 0 && blocks.some((x) => x.idx > lastIdx)) {
+    const tail = blocks.filter((x) => x.idx > lastIdx).length;
+    outParts.push(`<!-- 文末省略 ${tail} 段纯说明性文字（表格/约束已全部保留） -->`);
+  }
+
+  return {
+    text: outParts.join('\n\n').trim(),
+    mode: dropped > 0 || compressed > 0 ? 'compacted' : 'verbatim',
+    originalTokens,
+    keptTokens: used,
+    compressedParagraphs: compressed,
+    dropped,
+    omittedNote: `原文约 ${originalTokens} token，压缩后 ${used} token`
+      + `（表格/标题/列表全量保留${compressed ? `，${compressed} 段说明文字按句压缩` : ''}`
+      + `${dropped ? `，${dropped} 段纯说明性文字未纳入` : ''}）`,
+  };
+}
+
 export function fitToBudget(markdown, options = {}) {
   const maxTokens = Math.max(500, Number(options.maxTokens) || 30000);
   const blocks = splitStructuredBlocks(markdown);
@@ -561,6 +733,7 @@ export default {
   splitStructuredBlocks,
   chunkByStructure,
   fitToBudget,
+  compactToBudget,
   parseDocumentBuffer,
   decodeText,
   TEXT_EXTS,
