@@ -182,6 +182,17 @@ function extractEndpoints(text) {
     if (eps.some((e) => e.path === p)) continue;
     // 过滤掉明显不是接口路径的（如 / 分隔的普通文本）
     if (!/^\/[a-z][\w\-]*\//i.test(p)) continue;
+    /**
+     * 排除本机文件路径（2026-12-01）
+     *
+     * 实测事故：附件注入时会在正文里写一行 `[原文件] /Users/xxx/runtime/uploads/batch-xxx/`，
+     * 它被当成「无方法的接口路径」收进来，于是接口码值检查去匹配
+     * /Users/.../batch-xxx/ 这个假接口，永远匹配不上。
+     * 判据：常见系统根目录前缀一律排除。
+     */
+    if (/^\/(?:Users|home|var|tmp|opt|mnt|private|Volumes|root|etc|usr|data|srv)\//i.test(p)) continue;
+    // 带文件扩展名的也不是接口
+    if (/\.(?:md|txt|json|ya?ml|docx?|xlsx?|pdf|png|jpe?g|html?|csv|log|zip)$/i.test(p)) continue;
     seen.add(p);
     eps.push({ method: '', path: p });
   }

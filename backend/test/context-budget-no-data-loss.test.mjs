@@ -215,5 +215,27 @@ t('真实交付物的编造率回落到 10% 以内（回归基线）', () => {
   assert.ok(ok);
 });
 
+
+console.log('\n-- 接口提取不得收文件路径 --');
+
+// 附件注入会在正文里写 `[原文件] /Users/xxx/runtime/uploads/batch-xxx/`，
+// 实测它被当成「无方法的接口路径」，导致接口码值检查去匹配假接口。
+t('本机文件路径不算接口', () => {
+  const ctxLocal = require(path.join(ROOT, 'qclaw-skills', '9dem-executor', 'backend', 'requirement-context.js'));
+  const text = [
+    '=== 附件: 需求.docx ===',
+    '[原文件] /Users/zhaochengqing/WorkBuddy/x/runtime/uploads/batch-1796117613876-5yrjab/',
+    '接口 /custody/preAuth 与 /custody/validate 用于授权。',
+    '还有 /tmp/output/report.md 这种临时文件路径。',
+  ].join('\n');
+  const eps = ctxLocal.extractEndpoints(text).map((e) => e.path);
+  assert.ok(eps.includes('/custody/preAuth'), `真接口被误删：${eps.join(',')}`);
+  assert.ok(eps.includes('/custody/validate'), '真接口被误删');
+  for (const bad of eps) {
+    assert.ok(!/^\/(?:Users|home|var|tmp|opt|mnt|private|Volumes)\//.test(bad), `文件路径被当接口：${bad}`);
+    assert.ok(!/\.(?:md|docx?|xlsx?|pdf|json)$/i.test(bad), `文件路径被当接口：${bad}`);
+  }
+});
+
 console.log(`\n结果：${pass} 通过 / ${fail} 失败`);
 process.exit(fail ? 1 : 0);
