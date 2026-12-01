@@ -909,5 +909,27 @@ t('门禁 pass 已包含接口码值校验，且调用点传入需求上下文',
   assert.ok(hits >= 5, `门禁调用点只有 ${hits} 处传了需求上下文`);
 });
 
+
+// 第一版把任意 4~8 位数字都当码比对，5 份真实交付物报出 40+ 条几乎全是误报：
+//   8080（端口）、3600000（毫秒时间戳）、130082（错误码，异常场景本来就该断言）。
+t('接口码值校验不误伤端口/时间戳/错误码', () => {
+  const gate = require(path.join(BACKEND, 'lib', 'case-quality-gate.js'));
+  const ctx = { endpointCodes: {
+    '/custody/preAuth': ['103001'],
+    '/custody/smsSend': ['103000'],
+    '/custody/getUserInfo': ['103000'],
+    '/custody/unbinding': ['103000'],
+  } };
+  const cases = [
+    { id: 'P1', layer: '正常', steps: '调用 /custody/preAuth', expected: 'resultcode=103000' },      // 通用码
+    { id: 'P2', layer: '正常', steps: '调用 /custody/smsSend', expected: '端口 8080 可达' },          // 端口
+    { id: 'P3', layer: '正常', steps: '调用 /custody/preAuth', expected: 'expireTime=3600000' },      // 时间戳
+    { id: 'P4', layer: '正常', steps: '调用 /custody/preAuth', expected: 'resultcode=130082' },       // 错误码
+    { id: 'P5', layer: '正常', steps: '调用 /custody/smsSend', expected: 'resultcode=103001' },       // 真错配
+  ];
+  const ids = gate.checkEndpointSuccessCodes(cases, ctx).violations.map((v) => v.id);
+  assert.deepStrictEqual(ids, ['P5'], `误报/漏报：${ids.join(',')}`);
+});
+
 console.log(`\n结果：${passed} 通过 / ${failed} 失败`);
 process.exit(failed ? 1 : 0);

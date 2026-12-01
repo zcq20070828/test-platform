@@ -1377,7 +1377,24 @@ export function checkEndpointSuccessCodes(cases, ctx = {}) {
     if (!asserted.length) continue;
 
     checked += 1;
-    const bad = asserted.filter((code) => !allowed.includes(code) && !genericCodes.has(code));
+    /**
+     * 只判「断言了别的接口的专属成功码」
+     *
+     * 第一版把任意 4~8 位数字都当码比对，误报一片：
+     *   · `TC-104 断言 8080` —— 那是端口号
+     *   · `TC-016 断言 3600000` —— 那是毫秒时间戳
+     *   · `preAuth 断言 130082` —— 那是错误码，异常场景本来就该断言它
+     * 实测 5 份交付物里这个检查报出 40+ 条几乎全是误报。
+     *
+     * 收紧为：候选码必须是**其它接口的专属成功码**
+     *   —— 出现在某个接口的成功码集合里、且不是系统级通用码。
+     */
+    const bad = asserted.filter((code) => {
+      if (allowed.includes(code)) return false;                 // 本接口的码
+      if (genericCodes.has(code)) return false;                 // 系统级通用码
+      const isOtherEndpointSuccess = paths.some((p2) => p2 !== calledPath && endpointCodes[p2].includes(code));
+      return isOtherEndpointSuccess;
+    });
     if (bad.length) {
       violations.push({
         id: c.id || '',
