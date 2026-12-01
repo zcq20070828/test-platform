@@ -13230,6 +13230,53 @@ function projectNameCore(raw) {
 }
 
 /**
+ * 输入是「测试需求（需求分析报告）」时的基准说明（2026-12-01）
+ *
+ * 两条入口都要用：用户直接上传报告、以及自己整理了 FR 编号的需求文档。
+ * 说明必须显式给出，因为模型无法只看正文就判断「这份东西是上游加工过的」——
+ * 它会把报告里的 FR-001 当成"没见过的例子"，转头另起一套自己的编号。
+ *
+ * 四条约束对应四个实测失分点（db8bf86b major=33 / 1ab07e4c major=30 / c0bf9eff blocker=4）：
+ *   ① 自建编号 → traceability 判不可回溯
+ *   ② 验收标准没被拿去派生断言 → assertion 判弱断言/二义
+ *   ③ 「推断/待确认」被写成硬断言 → assertion 判自相矛盾
+ *   ④ 上游已声明的接口/字段没用 → coverage 判漏测
+ */
+function requirementReportBaselineNote(input) {
+  return {
+    text: [
+      input,
+      '',
+      '---',
+      '【输入性质说明（系统自动附加）：本轮输入是「测试需求」，不是原始产品需求】',
+      '',
+      '上面这份内容已经过需求分析环节加工，是本次用例生成的**唯一事实基准**。请严格遵循：',
+      '',
+      '1. **需求编号必须原样复用**。报告「功能需求清单」里的 FR-xxx / NFR-xxx 就是本项目的',
+      '   真实编号。用例的「关联需求」列**只能**引用它们，不得另起编号、不得自造 FR 序列。',
+      '   报告里没有编号的内容（如补充说明、风险项），引用时写报告中的章节标题。',
+      '',
+      '2. **验收标准直接派生断言**。报告若给出四段式（前置 / 输入 / 预期 / 判定）或',
+      '   可量化判据，用例的「前置条件 / 输入数据 / 预期结果」应按它逐项对应，',
+      '   不要退化成「功能正常」「返回成功」这类不可判定的表述。',
+      '',
+      '3. **「推断 / 待确认 / QC-xx」的点不得写成硬断言**。报告里标注为推断或待确认的',
+      '   字段、码值、阈值，用例中要么标同样的待确认，要么写成可观察的中性判据；',
+      '   写成确定值会被判「自相矛盾」。',
+      '',
+      '4. **报告声明的接口、字段、状态必须被覆盖**。报告的「接口清单」「返回码表」',
+      '   「字段定义」是覆盖率的底线：每个接口至少一条用例，否则判漏测。',
+      '',
+      '5. 报告未给出、但构造用例又必须确定的取值（长度上限、枚举全集、超时阈值），',
+      '   在交付物开头加**类别级说明**声明其为假设值，不要写成需求事实。',
+    ].join('\n'),
+    taskId: null,
+    project: '',
+    source: 'user-uploaded',
+  };
+}
+
+/**
  * 用例生成时自动挂上「上一环节的需求分析报告」（2026-11-25）
  *
  * 背景（生产实测）：
@@ -13256,14 +13303,34 @@ async function enrichInputWithUpstreamRequirement(agentId, taskInput, userId, cu
   const input = String(taskInput || '');
   if (!input.trim()) return null;
 
-  // 已经是需求分析报告 → 说明用户自己贴了，不要重复注入
-  if (/#\s*需求分析报告/.test(input.slice(0, 3000))
-    || (/功能需求清单/.test(input.slice(0, 3000)) && /FR-\d{3}/.test(input))) {
-    return null;
-  }
+  /**
+   * 输入本身已是「测试需求（需求分析报告）」→ 不注入上游，但**必须给出基准说明**
+   * （2026-12-01 修）
+   *
+   * 原来这里直接 return null，等于「用户自己贴了报告，就什么都不用说」。
+   * 但用例生成拿到的只是报告正文，没有任何指令告诉它：
+   *   · 这是**测试需求**（下游加工过的），不是原始产品需求；
+   *   · 报告里的 FR-001… 就是本项目的真实需求编号，必须复用，不得另起编号；
+   *   · 报告里的「验收标准」是四段式（前置/输入/预期/判定），可直接派生断言；
+   *   · 报告里标了「推断/待确认 QC-xx」的点，用例不得写成硬断言。
+   *
+   * 实测后果：同一份报告，走「自动注入」路径（下面 13367 行那段）有这些说明，
+   * 交付物关联需求列能正确复发 FR 编号；走「用户直接上传」路径没有任何说明，
+   * 模型自建 FR-001~FR-023 一套新编号，门禁判孤儿 + 审核判不可回溯，
+   * 三个 major 类别（traceability / duplicate / format）全是这么来的。
+   * 实测 db8bf86b major=33、1ab07e4c major=30、c0bf9eff blocker=4。
+   *
+   * 所以改成：识别到输入是报告时，**不重复注入报告正文**（避免同一份内容出现两遍），
+   * 只补一段基准说明，把「上游产出」的语义讲清楚。
+   */
+  const looksLikeRequirementReport =
+    /#\s*需求分析报告/.test(input.slice(0, 3000))
+    || (/功能需求清单/.test(input.slice(0, 3000)) && /FR-\d{3}/.test(input));
+  if (looksLikeRequirementReport) return requirementReportBaselineNote(input);
+
   // 输入自己就带编号体系 → 用户已经整理过需求，不需要上游报告
   const ownIds = new Set((input.match(/\b(?:FR|NFR|API)-\d{1,4}\b/gi) || []).map((x) => x.toUpperCase()));
-  if (ownIds.size >= 2) return null;
+  if (ownIds.size >= 2) return requirementReportBaselineNote(input);
 
   // ── 优先用会话关系（2026-11-25 · 对话改造第三步）──
   //
@@ -14406,22 +14473,30 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
     try {
       const upstream = await enrichInputWithUpstreamRequirement(agentId, taskInput, evidenceUserId, taskId);
       if (upstream) {
-        console.log(`[UpstreamReq] ${agentId} 已注入上游需求分析报告（任务 ${upstream.taskId}，项目「${upstream.project}」）`);
         taskInput = upstream.text;
-        upstreamInjected = true;
-        try {
-          broadcast({
-            type: 'upstream_artifact_injected',
-            agentId,
-            taskId,
-            userId: evidenceUserId || null,
-            sourceAgentId: 'test-requirement-analyzer',
-            sourceTaskId: upstream.taskId,
-            project: upstream.project,
-            message: `已自动引用该项目的需求分析报告，用例将按其真实需求编号追溯`,
-            timestamp: new Date().toISOString(),
-          });
-        } catch (_) { /* 广播失败不影响主流程 */ }
+        if (upstream.source === 'user-uploaded') {
+          // 用户自己上传的就是测试需求（报告）：不注入任何上游任务，
+          // 只补了一段「输入性质说明」。不能算作「已注入上游」——
+          // 否则下面的「显式引用任务」链路会被错误跳过，
+          // 用户同时上传报告并 @某任务时拿不到那个任务的上下文。
+          console.log(`[UpstreamReq] ${agentId} 输入已是测试需求，已附加基准说明（不注入上游任务）`);
+        } else {
+          upstreamInjected = true;
+          console.log(`[UpstreamReq] ${agentId} 已注入上游需求分析报告（任务 ${upstream.taskId}，项目「${upstream.project}」）`);
+          try {
+            broadcast({
+              type: 'upstream_artifact_injected',
+              agentId,
+              taskId,
+              userId: evidenceUserId || null,
+              sourceAgentId: 'test-requirement-analyzer',
+              sourceTaskId: upstream.taskId,
+              project: upstream.project,
+              message: `已自动引用该项目的需求分析报告，用例将按其真实需求编号追溯`,
+              timestamp: new Date().toISOString(),
+            });
+          } catch (_) { /* 广播失败不影响主流程 */ }
+        }
       }
     } catch (e) {
       console.warn(`[UpstreamReq] 注入失败（不影响主流程）: ${e.message}`);

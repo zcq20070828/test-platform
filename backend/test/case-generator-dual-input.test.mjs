@@ -1,0 +1,126 @@
+/**
+ * 用例生成要同时兼容「产品需求」和「测试需求」两种输入（2026-12-01）
+ *
+ * 用户的诉求：「要同时兼容产品需求、测试需求生成测试用例啊，
+ * 现在测试需求生成测试用例得分太低了」。
+ *
+ * 实测数据（2026-12-01 当天，输入=需求分析报告 docx）：
+ *   1ab07e4c major=30 / db8bf86b major=33 / c0bf9eff blocker=4 major=36
+ *   / 2edd19c4 major=29 / 42c09835 blocker=2 major=30
+ * 而输入=原始产品需求文档的 0abfae03 是 passed_with_notes（major=12）。
+ *
+ * 根因：enrichInputWithUpstreamRequirement 开头有一段「已经是需求分析报告 →
+ * 不要重复注入」的提前返回。它的本意只是「别把同一份报告贴两遍」，
+ * 但 return null 等于**什么都不说** —— 模型拿到的只有报告正文，
+ * 不知道这是测试需求、不知道 FR-001 是本项目的真实编号。
+ * 于是它另起一套编号，门禁判孤儿（traceability）、审核判不可回溯。
+ *
+ * 同一份报告走「自动注入」路径时是有这些说明的（server.js 里那段
+ * 「请以报告里的功能需求清单为准」），所以两条路径效果天差地别。
+ */
+import assert from 'node:assert';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(here, '..', '..');
+const SERVER = fs.readFileSync(path.join(ROOT, 'backend', 'server.js'), 'utf8');
+
+let pass = 0;
+let fail = 0;
+function t(name, fn) {
+  try { fn(); pass += 1; console.log(`  ✅ ${name}`); }
+  catch (e) { fail += 1; console.log(`  ❌ ${name} :: ${e.message}`); }
+}
+
+function baselineFnBody() {
+  const start = SERVER.indexOf('function requirementReportBaselineNote');
+  assert.ok(start > 0, '找不到 requirementReportBaselineNote');
+  const next = SERVER.indexOf('\n}\n', start);
+  assert.ok(next > start, '找不到函数结束');
+  return SERVER.slice(start, next);
+}
+
+function enrichBody() {
+  const start = SERVER.indexOf('async function enrichInputWithUpstreamRequirement');
+  assert.ok(start > 0, '找不到 enrichInputWithUpstreamRequirement');
+  const next = SERVER.indexOf('\nasync function ', start + 10);
+  assert.ok(next > start, '找不到函数结束');
+  return SERVER.slice(start, next);
+}
+
+console.log('=== 用例生成双输入兼容 单元测试 ===');
+
+t('输入已是测试需求时，不能再「什么都不说」地返回 null', () => {
+  const body = enrichBody();
+  assert.ok(/looksLikeRequirementReport/.test(body), '没有识别「输入是需求分析报告」');
+  assert.ok(/return requirementReportBaselineNote\(input\)/.test(body),
+    '识别到报告后仍然直接 return null —— 模型拿不到任何基准说明');
+});
+
+t('自带 FR 编号体系的需求文档同样要加基准说明', () => {
+  const body = enrichBody();
+  const idx = body.indexOf('if (ownIds.size >= 2)');
+  assert.ok(idx > 0, '找不到 ownIds 判断');
+  const after = body.slice(idx, idx + 160);
+  assert.ok(/return requirementReportBaselineNote\(input\)/.test(after),
+    'ownIds>=2 时仍 return null');
+});
+
+t('基准说明必须约束「编号复用」（traceability 失分的直接原因）', () => {
+  const body = baselineFnBody();
+  assert.ok(/关联需求/.test(body), '没提「关联需求」列');
+  assert.ok(/不得另起编号|不得自造/.test(body), '没禁止自造编号');
+});
+
+t('基准说明必须要求「验收标准派生断言」（assertion 失分）', () => {
+  const body = baselineFnBody();
+  assert.ok(/验收标准|可量化判据/.test(body), '没提验收标准');
+  assert.ok(/前置/.test(body) && /预期/.test(body), '没给出四段式对应关系');
+});
+
+t('基准说明必须要求「推断/待确认 不得写成硬断言」（自相矛盾失分）', () => {
+  const body = baselineFnBody();
+  assert.ok(/推断|待确认/.test(body), '没提推断/待确认');
+  assert.ok(/不得写成硬断言|中性判据/.test(body), '没禁止把待确认写成硬断言');
+});
+
+t('基准说明必须要求「报告声明的接口/字段要被覆盖」（coverage 失分）', () => {
+  const body = baselineFnBody();
+  assert.ok(/接口/.test(body) && /覆盖/.test(body),
+    '没要求覆盖报告声明的接口');
+  assert.ok(/漏测/.test(body), '没说明未覆盖会被判漏测');
+});
+
+t('基准说明必须保留「假设值要加类别级说明」（禁止套用行业默认值）', () => {
+  const body = baselineFnBody();
+  assert.ok(/类别级说明/.test(body), '没要求类别级说明');
+  assert.ok(/假设值/.test(body), '没说明要标注为假设值');
+});
+
+t('用户上传报告不能被当成「已注入上游」（会误跳过显式引用任务）', () => {
+  const body = enrichBody();
+  assert.ok(/source:\s*'user-uploaded'/.test(baselineFnBody()),
+    '基准说明没打 user-uploaded 标记');
+  // 调用点要按 source 分流，只有真注入才算 upstreamInjected
+  const idx = SERVER.indexOf("const upstream = await enrichInputWithUpstreamRequirement");
+  assert.ok(idx > 0, '找不到调用点');
+  const callBlock = SERVER.slice(idx, idx + 2000);
+  assert.ok(/upstream\.source === 'user-uploaded'/.test(callBlock),
+    '调用点没有按 source 分流');
+  // upstreamInjected=true 只能出现在 else 分支里
+  const idxUserUploaded = callBlock.indexOf("upstream.source === 'user-uploaded'");
+  const idxInjected = callBlock.indexOf('upstreamInjected = true');
+  assert.ok(idxInjected > idxUserUploaded,
+    'upstreamInjected=true 出现在 user-uploaded 分支之前，会误跳过后续链路');
+});
+
+t('真注入路径的说明还在（不能为了修上传路径把自动注入删了）', () => {
+  const body = enrichBody();
+  assert.ok(/请以报告里的「功能需求清单」为准/.test(body),
+    '自动注入路径的编号约束说明丢了');
+});
+
+console.log(`\n结果：${pass} 通过 / ${fail} 失败`);
+process.exit(fail ? 1 : 0);

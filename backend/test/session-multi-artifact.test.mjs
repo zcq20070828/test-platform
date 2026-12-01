@@ -124,7 +124,10 @@ t('查询会话产物要鉴权', () => {
 t('上游注入优先用会话关系，退回项目名匹配', () => {
   const start = SERVER.indexOf('async function enrichInputWithUpstreamRequirement');
   assert.ok(start > 0, '找不到上游注入函数');
-  const block = SERVER.slice(start, start + 2400);
+  // 取到函数结尾，而不是固定字符数：函数内注释会增长（2026-12-01 加了
+  // 「输入已是测试需求」的基准说明分支），固定窗口会把后半段切掉导致假失败。
+  const end = SERVER.indexOf('\nasync function ', start + 10);
+  const block = SERVER.slice(start, end > start ? end : start + 8000);
   assert.ok(/findUpstreamArtifact/.test(block), '未使用会话内的上游查找');
   assert.ok(/session: 'session'|source: 'session'/.test(block), '缺少「来自会话」的标记');
   // 会话没命中时要继续走老的项目名匹配，不能直接返回 null
