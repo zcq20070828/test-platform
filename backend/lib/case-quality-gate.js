@@ -1482,6 +1482,67 @@ export function checkCaseDataConsistency(cases) {
   };
 }
 
+/**
+ * 用例断言的响应字段必须出自需求的接口契约（2026-12-01）
+ *
+ * 实测审核判：「TC-059/TC-060 断言 /custody/validate 返回 data.authType、
+ * platformType、uuid，而需求该接口响应仅 mobile/uid/skillId/bindStatus/bindTime」
+ * —— 这是编造接口契约，执行时该字段根本不存在，断言必然失败。
+ *
+ * 判据要防误伤：
+ *   ① 只判 `data.xxx` / `响应体.xxx` 这种**明确的响应字段**写法；
+ *   ② 用例必须能定位到接口；
+ *   ③ 该接口在需求里**抽取到了出参清单**（抽不到就不判，属信息不足）；
+ *   ④ 字段名不在该接口清单里，且不属于常见通用字段（code/message/desc 等）。
+ *
+ * @param {Array} cases
+ * @param {Object} ctx { endpointResponseFields }
+ * @returns {{total:number, checked:number, violations:Array, overLimit:boolean, skipped?:string}}
+ */
+export function checkResponseFieldContract(cases, ctx = {}) {
+  const fieldMap = ctx.endpointResponseFields && typeof ctx.endpointResponseFields === 'object'
+    ? ctx.endpointResponseFields
+    : {};
+  const paths = Object.keys(fieldMap).filter((p) => Array.isArray(fieldMap[p]) && fieldMap[p].length);
+  const empty = { total: 0, checked: 0, violations: [], overLimit: false };
+  if (!paths.length) return { ...empty, skipped: 'no-response-fields' };
+  if (!Array.isArray(cases) || !cases.length) return { ...empty, skipped: 'no-cases' };
+
+  // 通用响应字段：任何接口都可能返回，不参与判定
+  const GENERIC = new Set([
+    'code', 'message', 'msg', 'desc', 'resultcode', 'resultdesc', 'data', 'success',
+    'status', 'error', 'errmsg', 'errmsg'.toLowerCase(), 'timestamp', 'requestid', 'traceid',
+  ]);
+
+  const violations = [];
+  let checked = 0;
+  for (const c of cases) {
+    const expected = String(c.expected || '');
+    const asserted = [...expected.matchAll(/\b(?:data|响应体|response|result)\.([A-Za-z_][A-Za-z0-9_]{1,30})/g)]
+      .map((m) => m[1]);
+    if (!asserted.length) continue;
+
+    const steps = String(c.steps || '');
+    const own = c.endpoint && c.endpoint.path ? String(c.endpoint.path) : '';
+    const calledPath = own && fieldMap[own] ? own : paths.find((p) => steps.includes(p));
+    if (!calledPath) continue;
+
+    const allowed = fieldMap[calledPath];
+    checked += 1;
+    const bad = asserted.filter((f) => !allowed.includes(f) && !GENERIC.has(f.toLowerCase()));
+    if (bad.length) {
+      violations.push({
+        id: c.id || '',
+        path: calledPath,
+        asserted: [...new Set(bad)],
+        allowed: allowed.slice(0, 8),
+        detail: `${c.id || ''} 断言 ${calledPath} 返回 ${[...new Set(bad)].join('/')}，需求该接口只定义 ${allowed.slice(0, 6).join('/')}`,
+      });
+    }
+  }
+  return { total: cases.length, checked, violations, overLimit: violations.length > 0 };
+}
+
 export function checkDeliverable(text, options = {}) {
   const minRate = Number(options.minUsabilityRate ?? 0.85);
   const original = String(options.originalInput || '');
@@ -1629,6 +1690,10 @@ export function checkDeliverable(text, options = {}) {
   const dataConsistency = checkCaseDataConsistency(cases);
   const dataConsistencyPass = !dataConsistency.overLimit;
 
+  // ⑦ 响应字段必须在需求契约内（2026-12-01）
+  const responseFields = checkResponseFieldContract(cases, options.reqContext || {});
+  const responseFieldPass = !responseFields.overLimit;
+
   const fabrication = {
     quantityIssues,
     quantityPass,
@@ -1670,11 +1735,15 @@ export function checkDeliverable(text, options = {}) {
     dataConsistencyViolations: dataConsistency.violations,
     dataConsistencySamples: (dataConsistency.violations || []).slice(0, 6).map((v) => v.detail),
     dataConsistencyPass,
+    responseFieldChecked: responseFields.checked,
+    responseFieldViolations: responseFields.violations,
+    responseFieldSamples: (responseFields.violations || []).slice(0, 6).map((v) => v.detail),
+    responseFieldPass,
   };
 
   const pass = usabilityPass && dimensionPass && quantityPass && inventionPass && constraintPass
     && declaredTotalPass && traceabilityPass && assertionPass && dbObjectPass && endpointCodePass
-    && dataConsistencyPass;
+    && dataConsistencyPass && responseFieldPass;
 
   return {
     applicable: true,

@@ -372,6 +372,66 @@ function extractEndpointCodes(text) {
 }
 
 /**
+ * 提取「接口 → 该接口声明的响应字段」（2026-12-01）
+ *
+ * 实测审核判：「TC-059/TC-060 断言 /custody/validate 返回 data.authType、
+ * platformType、uuid，而需求该接口响应仅 mobile/uid/skillId/bindStatus/bindTime」
+ * —— 用例断言了需求从未定义的响应字段，属于编造接口契约。
+ *
+ * 判据：需求里「接口路径 + 返回/响应/data.xxx」同行出现时，
+ * 取该行所有 data.xxx 与「返回 a、b、c」列举的字段名。
+ *
+ * @param {string} text
+ * @returns {Object} { '/custody/validate': ['mobile','uid','skillId','bindStatus','bindTime'] }
+ */
+function extractEndpointResponseFields(text) {
+  const src = String(text || '');
+  const map = {};
+  if (!src) return map;
+  for (const line of src.split(/\r?\n/)) {
+    const paths = [...line.matchAll(/(\/custody\/[\w\-./]+|\/(?:api|v[1-9])\/[\w\-./]+)/g)].map((m) => m[1]);
+    if (!paths.length) continue;
+    // 只处理提到「返回/响应/出参」的行
+    if (!/返回|响应|出参/.test(line)) continue;
+
+    const fields = new Set();
+    // data.xxx / response.xxx
+    for (const m of line.matchAll(/\b(?:data|response|result)\.([A-Za-z_][A-Za-z0-9_]{1,30})/g)) {
+      fields.add(m[1]);
+    }
+    // 「返回 a、b、c」列举（中文顿号/逗号分隔的标识符）
+    for (const m of line.matchAll(/返回\s*([A-Za-z_][A-Za-z0-9_]{1,30}(?:\s*[、,，]\s*[A-Za-z_][A-Za-z0-9_]{1,30}){1,12})/g)) {
+      for (const f of m[1].split(/[、,，]/)) {
+        const name = f.trim();
+        if (/^[A-Za-z_][A-Za-z0-9_]{1,30}$/.test(name)) fields.add(name);
+      }
+    }
+    // 「同时含 a、b、c，字段类型…」这类写法（实测 validate 的 bindTime 在这里）
+    for (const m of line.matchAll(/含\s*([A-Za-z_][A-Za-z0-9_]{1,30}(?:\s*[、,，]\s*[A-Za-z_][A-Za-z0-9_]{1,30}){1,12})/g)) {
+      for (const f of m[1].split(/[、,，]/)) {
+        const name = f.trim();
+        if (/^[A-Za-z_][A-Za-z0-9_]{1,30}$/.test(name)) fields.add(name);
+      }
+    }
+    // 「返回 xxx」「额外返回 xxx」「直接返回 xxx」单个字段的写法（2026-12-01）
+    //
+    // 实测漏抓两条导致误报：
+    //   「不返回授权页而直接返回 access_token」—— 单个字段，不是顿号列举
+    //   「auth 模式下额外返回 maskPhone 掩码」—— 后面跟中文，不是纯标识符
+    // 判据：返回/给出/输出 后面跟着的 snake_case 或 camelCase 标识符。
+    for (const m of line.matchAll(/(?:返回|给出|输出)\s*([a-z][A-Za-z0-9_]{2,30})(?![A-Za-z0-9_])/g)) {
+      fields.add(m[1]);
+    }
+    if (!fields.size) continue;
+    for (const p of paths) {
+      if (!map[p]) map[p] = [];
+      for (const f of fields) if (!map[p].includes(f)) map[p].push(f);
+    }
+  }
+  return map;
+}
+
+/**
  * 一次性提取完整需求上下文
  *
  * @param {string} requirementText - 原始需求文本
@@ -389,6 +449,8 @@ function deriveRequirementContext(requirementText) {
     fieldEndpointMap: extractFieldEndpointMap(text),
     // 接口级返回码：不同接口/分支的成功码可以不同（preAuth 未绑定是 103001）
     endpointCodes: extractEndpointCodes(text),
+    // 接口声明的响应字段：用例断言 data.xxx 时必须出自这里
+    endpointResponseFields: extractEndpointResponseFields(text),
     hasUI: detectHasUI(text),
     stateValues: extractStateValues(text),
     fieldConstraints: extractFieldConstraints(text),
@@ -406,6 +468,7 @@ module.exports = {
   extractEndpoints,
   extractFieldEndpointMap,
   extractEndpointCodes,
+  extractEndpointResponseFields,
   extractStateValues,
   extractFieldConstraints,
 };

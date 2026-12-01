@@ -988,5 +988,47 @@ t('数据一致性已纳入门禁 pass', () => {
   assert.ok(/endpointCodePass\s*\n?\s*&& dataConsistencyPass/.test(gate), 'pass 判定缺一致性项');
 });
 
+
+// 实测任务 db8bf86b 审核判：
+//   「TC-059/TC-060 断言 /custody/validate 返回 data.authType/platformType/uuid，
+//     而需求该接口响应仅 mobile/uid/skillId/bindStatus/bindTime」
+// 这是编造接口契约，执行时该字段根本不存在，断言必然失败。
+t('从需求提取接口声明的响应字段', () => {
+  const ctxLocal = require(path.join(SKILL, 'requirement-context.js'));
+  const map = ctxLocal.extractEndpointResponseFields([
+    '| FR-013 | 凭证校验 | /custody/validate：以 creditToken 校验，返回 mobile、uid、skillId、bindStatus、bindTime |',
+    '| FR-004 | 授权页信息 | /custody/getAuthUrlInfo：返回 authUrlInfo；auth 模式下额外返回 maskPhone 掩码 |',
+  ].join('\n'));
+  assert.deepStrictEqual((map['/custody/validate'] || []).sort(),
+    ['bindStatus', 'bindTime', 'mobile', 'skillId', 'uid'], `validate 出参取错：${JSON.stringify(map['/custody/validate'])}`);
+  assert.ok((map['/custody/getAuthUrlInfo'] || []).includes('maskPhone'), 'maskPhone 未提取（单个字段写法）');
+});
+
+t('断言需求未定义的响应字段能被判出', () => {
+  const gate = require(path.join(BACKEND, 'lib', 'case-quality-gate.js'));
+  const ctx = { endpointResponseFields: { '/custody/validate': ['mobile', 'uid', 'skillId', 'bindStatus', 'bindTime'] } };
+  const cases = [
+    { id: 'R1', steps: '调用 /custody/validate', expected: 'data.mobile 非空且 data.uid 非空' },
+    { id: 'R2', steps: '调用 /custody/validate', expected: 'data.authType=1 且 data.platformType="139"' },
+    { id: 'R3', steps: '调用 /custody/validate', expected: 'resultcode=103000 且 data.desc="成功"' },
+  ];
+  const r = gate.checkResponseFieldContract(cases, ctx);
+  assert.deepStrictEqual(r.violations.map((v) => v.id), ['R2'], `误报/漏报：${r.violations.map((v) => v.id).join(',')}`);
+});
+
+t('无出参清单时不判（信息不足不猜）', () => {
+  const gate = require(path.join(BACKEND, 'lib', 'case-quality-gate.js'));
+  const r = gate.checkResponseFieldContract(
+    [{ id: 'X', steps: '调用 /x', expected: 'data.anything 非空' }], {});
+  assert.strictEqual(r.overLimit, false, '没有出参清单却判违规');
+  assert.ok(r.skipped, '未标记跳过原因');
+});
+
+t('响应字段契约已纳入门禁 pass', () => {
+  const gate = fs.readFileSync(path.join(BACKEND, 'lib', 'case-quality-gate.js'), 'utf8');
+  assert.ok(/responseFieldPass/.test(gate), '未接入 pass');
+  assert.ok(/dataConsistencyPass && responseFieldPass/.test(gate), 'pass 判定缺响应字段项');
+});
+
 console.log(`\n结果：${passed} 通过 / ${failed} 失败`);
 process.exit(failed ? 1 : 0);
