@@ -1069,5 +1069,40 @@ t('格式自洽已纳入门禁 pass', () => {
   assert.ok(/responseFieldPass && formatSelfPass/.test(gate), 'pass 判定缺格式自洽项');
 });
 
+
+// 实测任务 db8bf86b 审核判：
+//   「preAuth 同一成功场景两套预期：TC-001 组期望 103001，TC-088 期望 103000」
+// 单条看都合理，整份看矛盾 —— 同一场景两套期望，必然有一套误报缺陷。
+t('同一接口正常层出现两套成功码能被判出', () => {
+  const gate = require(path.join(BACKEND, 'lib', 'case-quality-gate.js'));
+  const cases = [
+    { id: 'C1', layer: '正常', steps: '调用 /custody/preAuth', expected: 'resultcode=103001' },
+    { id: 'C2', layer: '正常', steps: '调用 /custody/preAuth', expected: 'resultcode=103000' },
+    { id: 'C3', layer: '正常', steps: '调用 /custody/preAuth', expected: 'resultcode 不等于 103000' },  // 否定写法不参与
+    { id: 'C4', layer: '正常', steps: '调用 /custody/smsSend', expected: 'resultcode=103000' },        // 不同接口
+  ];
+  const r = gate.checkCodeConsistencyPerEndpoint(cases);
+  assert.strictEqual(r.violations.length, 1, `违规数不对：${r.violations.length}`);
+  assert.ok(/preAuth/.test(r.violations[0].detail), '未定位到 preAuth');
+  assert.ok(/103001/.test(r.violations[0].detail) && /103000/.test(r.violations[0].detail), '未列出两套码');
+});
+
+t('异常层多码不误判（不同失败原因本就不同码）', () => {
+  const gate = require(path.join(BACKEND, 'lib', 'case-quality-gate.js'));
+  const cases = [
+    { id: 'E1', layer: '异常', steps: '调用 /custody/preAuth', expected: 'resultcode=130030' },
+    { id: 'E2', layer: '异常', steps: '调用 /custody/preAuth', expected: 'resultcode=103101' },
+    { id: 'E3', layer: '异常', steps: '调用 /custody/preAuth', expected: 'resultcode=105121' },
+  ];
+  const r = gate.checkCodeConsistencyPerEndpoint(cases);
+  assert.strictEqual(r.violations.length, 0, `异常层被误判：${r.violations.map((v) => v.detail).join(';')}`);
+});
+
+t('成功码一致性已纳入门禁 pass', () => {
+  const gate = fs.readFileSync(path.join(BACKEND, 'lib', 'case-quality-gate.js'), 'utf8');
+  assert.ok(/codeConsistencyPass/.test(gate), '未接入 pass');
+  assert.ok(/formatSelfPass && codeConsistencyPass/.test(gate), 'pass 判定缺码值一致性项');
+});
+
 console.log(`\n结果：${passed} 通过 / ${failed} 失败`);
 process.exit(failed ? 1 : 0);

@@ -1638,6 +1638,78 @@ export function checkDeclaredFormatSelfConsistency(cases) {
   return { total: list.length, checked, violations, overLimit: violations.length > 0 };
 }
 
+/**
+ * 同一接口的成功码在整份交付物里必须一致（2026-12-01）
+ *
+ * 实测任务 db8bf86b 审核判：
+ *   「preAuth 同一成功场景两套预期：TC-001 组期望 103001，
+ *     TC-088/DC-006 期望 103000，集内自相矛盾」
+ *   「失效 creditToken 拒绝码不一致：TC-031 写 110044，TC-023/091 写 103001」
+ * 单条用例看都合理，整份看就矛盾；执行时同一场景两套期望，
+ * 只有一套能过，另一套必然误报缺陷。
+ *
+ * 判据：按「接口 + 层级（正常/异常）」归组，收集各条**明确断言**的码值，
+ * 同一组内出现 ≥2 个不同码即判不一致。只认 `resultcode=N` 形态，
+ * 且忽略「或 / 不等于 / 非」这类否定或多选写法（它们本来就不唯一）。
+ *
+ * @param {Array} cases
+ * @returns {{total:number, groups:number, violations:Array, overLimit:boolean}}
+ */
+export function checkCodeConsistencyPerEndpoint(cases) {
+  const list = Array.isArray(cases) ? cases : [];
+  const empty = { total: 0, groups: 0, violations: [], overLimit: false };
+  if (!list.length) return { ...empty, skipped: 'no-cases' };
+
+  const groups = new Map(); // key -> Map(code -> [caseIds])
+  for (const c of list) {
+    const expected = String(c.expected || '');
+    // 否定/多选写法不参与一致性判定
+    if (/或|不等于|≠|非成功码|任选/.test(expected)) continue;
+    const codes = [...expected.matchAll(/result_?code\s*[=:：]\s*["“']?(\d{4,8})["”']?/gi)].map((m) => m[1]);
+    if (!codes.length) continue;
+
+    const steps = String(c.steps || '');
+    const own = c.endpoint && c.endpoint.path ? String(c.endpoint.path) : '';
+    const path = own || steps.match(/(\/(?:custody|api|v[1-9])\/[\w\-./]+)/)?.[1] || '';
+    if (!path) continue;
+
+    // 只判「正常」层（2026-12-01）
+    //
+    // 异常层出现多个码是**正常现象**：不同失败原因本来就对应不同错误码
+    // （空值 130030、签名错 103101、限流 105121…）。
+    // 第一版按层归组，异常层被判出「7 套成功码」，全是误报。
+    // 同一个接口在**正常路径**上只能有一个成功码 —— 这才是真矛盾。
+    const layer = String(c.layer || '').trim() || '正常';
+    if (layer !== '正常') continue;
+    const key = `${path}|${layer}`;
+    if (!groups.has(key)) groups.set(key, new Map());
+    const bucket = groups.get(key);
+    for (const code of codes) {
+      if (!bucket.has(code)) bucket.set(code, []);
+      if (bucket.get(code).length < 3) bucket.get(code).push(c.id || '');
+    }
+  }
+
+  const violations = [];
+  for (const [key, bucket] of groups) {
+    if (bucket.size < 2) continue;
+    const [path, layer] = key.split('|');
+    const detail = [...bucket.entries()].map(([code, ids]) => `${code}(${ids.join('/')})`).join(' vs ');
+    violations.push({
+      path,
+      layer,
+      codes: [...bucket.keys()],
+      detail: `${path} 在「${layer}」层出现 ${bucket.size} 套成功码：${detail}`,
+    });
+  }
+  return {
+    total: list.length,
+    groups: groups.size,
+    violations,
+    overLimit: violations.length > 0,
+  };
+}
+
 export function checkDeliverable(text, options = {}) {
   const minRate = Number(options.minUsabilityRate ?? 0.85);
   const original = String(options.originalInput || '');
@@ -1793,6 +1865,10 @@ export function checkDeliverable(text, options = {}) {
   const fmtSelf = checkDeclaredFormatSelfConsistency(cases);
   const formatSelfPass = !fmtSelf.overLimit;
 
+  // ⑨ 同一接口同一层级的成功码必须一致（2026-12-01）
+  const codeConsistency = checkCodeConsistencyPerEndpoint(cases);
+  const codeConsistencyPass = !codeConsistency.overLimit;
+
   const fabrication = {
     quantityIssues,
     quantityPass,
@@ -1841,11 +1917,15 @@ export function checkDeliverable(text, options = {}) {
     formatSelfViolations: fmtSelf.violations,
     formatSelfSamples: (fmtSelf.violations || []).slice(0, 6).map((v) => v.detail),
     formatSelfPass,
+    codeConsistencyGroups: codeConsistency.groups,
+    codeConsistencyViolations: codeConsistency.violations,
+    codeConsistencySamples: (codeConsistency.violations || []).slice(0, 6).map((v) => v.detail),
+    codeConsistencyPass,
   };
 
   const pass = usabilityPass && dimensionPass && quantityPass && inventionPass && constraintPass
     && declaredTotalPass && traceabilityPass && assertionPass && dbObjectPass && endpointCodePass
-    && dataConsistencyPass && responseFieldPass && formatSelfPass;
+    && dataConsistencyPass && responseFieldPass && formatSelfPass && codeConsistencyPass;
 
   return {
     applicable: true,
