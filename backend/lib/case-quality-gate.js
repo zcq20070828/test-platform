@@ -825,6 +825,38 @@ function isTestDataIdentifier(id) {
   // 5. 序号式测试标识：xxx_001 / xxx_0001（末段为纯数字且长度 ≥3）
   if (/_0{0,3}\d{1,4}$/.test(v) && /(?:^|_)cid|test|dev|tmp/i.test(v)) return true;
 
+  /**
+   * 6. 构造出来的测试数据值（2026-12-01）
+   *
+   * 实测任务 35856d24：42 个「标识符」里 17 个被当成编造，全是这类：
+   *   CLAW_A / CLAW_B / CLAW_V1 / CLAW_V2 / CRED_V2
+   *     —— 用例里写作 `clientId∈{A,B}`、`v1/v2 两版本对比`，是**取值标签**
+   *   skill_139_a1b2c3 / ac_9f8e7d6c / ac_11111111
+   *     —— 字段名 + 短随机/重复串，是**造出来的样例值**
+   * 它们既不是接口路径，也不是需求里的字段名，不该进「编造」统计。
+   *
+   * 判据（三条，任中其一）：
+   *   a) 全大写 + 单字母/两字母段：CLAW_A、CLAW_V2、CRED_V2
+   *   b) 小写蛇形且末段是 8 位以上十六进制/纯数字：ac_9f8e7d6c、ac_11111111
+   *   c) 形如 xxx_NNN_ABCDEF 的「名字+编号+样例」三段式：skill_139_a1b2c3
+   */
+  if (/^[A-Z][A-Z0-9_]*_[A-Z]\d?$/.test(v)) return true;          // a
+  if (/^[a-z][a-z0-9]*_[0-9a-f]{8,}$/i.test(v)) return true;        // b
+  if (/^[a-z][a-z0-9_]*_\d{1,4}_[0-9a-z]{6,}$/i.test(v)) return true; // c
+  // d) 字段名 + 短编号（uuid_0001 / skill_001 / cred_0001 / claw_001）
+  //    这类是「按序号造出来的样例值」，不是需求里的字段或接口。
+  //    注意：真字段名不会带这种序号后缀。
+  if (/^[a-z][a-z0-9_]*_0*\d{1,4}$/i.test(v)) return true;
+  // e) 签名/凭据类构造值：SIGN_PRE / SIGN_APP / SIGN_CID / AES_PHONE
+  if (/^(?:SIGN|AES|MD5|SHA|TOKEN|JWT|HASH)_[A-Z0-9]{2,}$/.test(v)) return true;
+  // f) 字段名 + 单个字母（uuid_a / uuid_b / claw_093_a）
+  //    实测 「clientId∈{A,B}」这类双取值对，模型会写成 uuid_a/uuid_b。
+  if (/^[a-z][a-z0-9_]*_[a-z]\d?$/i.test(v) && !/^(?:result|data|error)_?code$/i.test(v)) return true;
+  // g) 明显的构造前缀：T_C001/T_OLD_*/AT_NEW/WRONG_*/RAND_*
+  if (/^(?:T|AT|WRONG|RAND|RANDOM|CT|FAKE|MOCK|DUMMY)_[A-Z0-9_]+$/i.test(v)) return true;
+  // h) SQL 函数/关键字被当成标识符（DATE_SUB/NOW/COUNT 等）
+  if (/^(?:DATE_SUB|DATE_ADD|NOW|COUNT|SUM|AVG|MAX|MIN|SELECT|INSERT|UPDATE|DELETE|WHERE|FROM|JOIN|GROUP|ORDER|LIMIT)$/i.test(v)) return true;
+
   return false;
 }
 

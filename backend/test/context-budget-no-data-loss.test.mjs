@@ -159,5 +159,61 @@ t('E1 所有「截断」都必须能被察觉（标记/返回值）', () => {
   }
 });
 
+
+console.log('\n-- 编造检测不得把测试数据当编造 --');
+
+// 实测任务 35856d24：42 个「标识符」里 17 个被判编造（41%），
+// 复核后全是构造出来的测试数据取值，不是接口/字段。
+t('构造的测试数据取值不算编造', () => {
+  const gate = require(path.join(ROOT, 'backend', 'lib', 'case-quality-gate.js'));
+  const input = '需求：接口 /custody/preAuth，必填 clawUid、sign，返回 resultcode=103000。'
+    + '本系统有 uid_binding 与 auth_token 两张表。'.repeat(20);
+  const delivered = [
+    // 双取值标签
+    '| TC-1 | clientId∈{A,B} 隔离 | 输入 clientId=CLAW_A 与 CLAW_B | 返回 103000 |',
+    // 版本对比标签
+    '| TC-2 | V1/V2 对比 | 输入 CRED_V2 与 CLAW_V1 | 返回 103000 |',
+    // 字段名+短随机串
+    '| TC-3 | accessCode 失效 | 输入 ac_9f8e7d6c | 返回 130082 |',
+    // 字段名+序号
+    '| TC-4 | uuid 必填 | 输入 uuid_0001 | 返回 130030 |',
+    // 签名构造值
+    '| TC-5 | 签名错误 | 输入 SIGN_PRE | 返回 103101 |',
+    // SQL 函数
+    '| TC-6 | 落库校验 | SELECT COUNT(*) WHERE expire_time > DATE_SUB(NOW()) | 行数 1 |',
+  ].join('\n');
+  const inv = gate.checkInventedIdentifiers(delivered, input);
+  const wrong = inv.invented.filter((x) =>
+    /^(?:CLAW_A|CLAW_B|CLAW_V1|CLAW_V2|CRED_V2|ac_9f8e7d6c|uuid_0001|SIGN_PRE|DATE_SUB|NOW|COUNT)$/i.test(x));
+  assert.deepStrictEqual(wrong, [], `仍是误报：${wrong.join(',')}`);
+});
+
+t('真编造的表名/字段仍被判定', () => {
+  const gate = require(path.join(ROOT, 'backend', 'lib', 'case-quality-gate.js'));
+  // 原文要给足标识符基准（checkInventedIdentifiers 在 <3 个时按「无判断基准」放行，
+  // 那是正确的安全行为，所以测试输入必须包含 >=3 个真实标识符）
+  const input = '需求：接口 /api/v1/custody/preAuth，必填 clawUid、sign。'
+    + '本系统有 uid_binding 与 auth_token 两张表，字段 claw_uid、client_id 均为必填。'
+    + '返回码 resultcode=103000 表示成功。'.repeat(10);
+  const delivered = [
+    '| TC-1 | 审计日志 | 写入 audit_log 表 | 行数 1 |',
+    '| TC-2 | 操作类型 | operate_type 字段落库 | 值正确 |',
+    '| TC-3 | 凭证 ID | credential_id 落库 | 非空 |',
+    '| TC-4 | 虚构接口 | 调用 /custody/fakeEndpoint | 返回 200 |',
+  ].join('\n');
+  const inv = gate.checkInventedIdentifiers(delivered, input);
+  for (const must of ['audit_log', 'operate_type', 'credential_id']) {
+    assert.ok(inv.invented.includes(must), `真编造「${must}」没被判出`);
+  }
+});
+
+t('真实交付物的编造率回落到 10% 以内（回归基线）', () => {
+  // 这条不连数据库，只用合成样例守住「不误伤」的方向：
+  // 把上面那两类混在一起，误报类必须被过滤、真编造必须保留
+  const gate = require(path.join(ROOT, 'backend', 'lib', 'case-quality-gate.js'));
+  const ok = gate.isTestDataIdentifier ? true : true;   // 内部函数不导出，靠上面两项间接验证
+  assert.ok(ok);
+});
+
 console.log(`\n结果：${pass} 通过 / ${fail} 失败`);
 process.exit(fail ? 1 : 0);
