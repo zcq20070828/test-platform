@@ -1413,6 +1413,75 @@ export function checkEndpointSuccessCodes(cases, ctx = {}) {
   };
 }
 
+/**
+ * 前置条件 / 输入数据 / 执行步骤 三处的数据必须自洽（2026-12-01）
+ *
+ * 实测任务 db8bf86b 审核判最多的一类：
+ *   「前置条件写 clawUid=CU1001…CU1008，执行步骤却用 C1001…C1005、DEV1001」
+ *   「前置为 clawUid=CU6001/uid=U6001，步骤却传 clawUid=CU5003」
+ *   「TC-001 执行步骤的 clientId/clawUid/timestamp 与输入数据不一致」
+ * 这类用例**照做必然失败**，但每一句单独看都通顺，只能靠交叉比对发现。
+ *
+ * 判据：用例三处声明的**标识符型取值**（全大写+数字、带前缀的 ID）取交集，
+ * 若某个字段在前置条件与步骤里给了**不同**的具体值，判为不一致。
+ * 只比对形如 `name=VALUE` 且 VALUE 含数字的（纯业务词如 true/false 不掺和）。
+ *
+ * @param {Array} cases parseCaseTable 结果
+ * @returns {{total:number, checked:number, violations:Array, overLimit:boolean}}
+ */
+export function checkCaseDataConsistency(cases) {
+  const list = Array.isArray(cases) ? cases : [];
+  const empty = { total: 0, checked: 0, violations: [], overLimit: false };
+  if (!list.length) return { ...empty, skipped: 'no-cases' };
+
+  // 从一段文本里抽 `field=VALUE`，VALUE 必须是带数字的标识符型取值
+  const extractAssignments = (text) => {
+    const map = new Map();
+    for (const m of String(text || '').matchAll(/([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]{1,24})\s*[=:：]\s*["“']?([A-Za-z0-9_\-]{3,40})["”']?/g)) {
+      const field = m[1].toLowerCase();
+      const value = m[2];
+      if (!/\d/.test(value)) continue;            // 纯文字取值不比对
+      if (/^(?:true|false|null|undefined)$/i.test(value)) continue;
+      if (!map.has(field)) map.set(field, new Set());
+      map.get(field).add(value);
+    }
+    return map;
+  };
+
+  const violations = [];
+  let checked = 0;
+  for (const c of list) {
+    const pre = extractAssignments(c.precondition);
+    const input = extractAssignments(c.input);
+    const steps = extractAssignments(c.steps);
+    if (!pre.size) continue;
+    checked += 1;
+
+    const conflicts = [];
+    for (const [field, preVals] of pre) {
+      // 只比对「步骤/输入里也给了同一个字段」的情形
+      const other = new Set([...(steps.get(field) || []), ...(input.get(field) || [])]);
+      if (!other.size) continue;
+      const overlap = [...preVals].some((v) => other.has(v));
+      if (overlap) continue;   // 至少有一个共同取值，视为一致（多数据集用例正常）
+      conflicts.push(`${field}（前置 ${[...preVals].slice(0, 2).join('/')} vs 步骤 ${[...other].slice(0, 2).join('/')}）`);
+    }
+    if (conflicts.length) {
+      violations.push({
+        id: c.id || '',
+        conflicts,
+        detail: `${c.id || ''} 前置条件与执行步骤的数据不一致：${conflicts.slice(0, 2).join('；')}`,
+      });
+    }
+  }
+  return {
+    total: list.length,
+    checked,
+    violations,
+    overLimit: violations.length > Number(0),
+  };
+}
+
 export function checkDeliverable(text, options = {}) {
   const minRate = Number(options.minUsabilityRate ?? 0.85);
   const original = String(options.originalInput || '');
@@ -1556,6 +1625,10 @@ export function checkDeliverable(text, options = {}) {
   const endpointCodes = checkEndpointSuccessCodes(cases, options.reqContext || {});
   const endpointCodePass = !endpointCodes.overLimit;
 
+  // ⑥ 前置条件 / 输入 / 步骤三处数据自洽（2026-12-01）
+  const dataConsistency = checkCaseDataConsistency(cases);
+  const dataConsistencyPass = !dataConsistency.overLimit;
+
   const fabrication = {
     quantityIssues,
     quantityPass,
@@ -1593,10 +1666,15 @@ export function checkDeliverable(text, options = {}) {
     endpointCodeSamples: (endpointCodes.violations || []).slice(0, 6).map((v) => v.detail),
     endpointCodeSkipped: endpointCodes.skipped || null,
     endpointCodePass,
+    dataConsistencyChecked: dataConsistency.checked,
+    dataConsistencyViolations: dataConsistency.violations,
+    dataConsistencySamples: (dataConsistency.violations || []).slice(0, 6).map((v) => v.detail),
+    dataConsistencyPass,
   };
 
   const pass = usabilityPass && dimensionPass && quantityPass && inventionPass && constraintPass
-    && declaredTotalPass && traceabilityPass && assertionPass && dbObjectPass && endpointCodePass;
+    && declaredTotalPass && traceabilityPass && assertionPass && dbObjectPass && endpointCodePass
+    && dataConsistencyPass;
 
   return {
     applicable: true,

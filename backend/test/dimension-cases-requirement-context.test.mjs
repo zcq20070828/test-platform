@@ -953,5 +953,40 @@ t('分不出成功/失败时不猜（返回 null 走中性表述）', () => {
   assert.strictEqual(sc, null, `低置信度时仍给了码：${sc && sc.code}`);
 });
 
+
+// 实测任务 db8bf86b 审核判最多的一类：
+//   「前置条件写 clawUid=CU1001，执行步骤却用 C1001」
+//   「前置为 clawUid=CU6001，步骤却传 CU5003」
+// 每句单独看都通顺，只能交叉比对发现 —— 这类用例照做必然失败。
+t('前置条件与执行步骤的数据不一致能被判出', () => {
+  const gate = require(path.join(BACKEND, 'lib', 'case-quality-gate.js'));
+  const synth = [
+    { id: 'A1', precondition: 'clawUid=CU1001 已绑定', input: 'clawUid=CU1001', steps: '1.调用 /x 传 clawUid=CU1001' },
+    { id: 'A2', precondition: 'clawUid=CU6001 已绑定', input: 'clawUid=CU5003', steps: '1.调用 /x 传 clawUid=CU5003' },
+    { id: 'A3', precondition: '已登录', input: 'a="x"', steps: '1.调用 /x' },
+  ];
+  const r = gate.checkCaseDataConsistency(synth);
+  const ids = r.violations.map((v) => v.id);
+  assert.deepStrictEqual(ids, ['A2'], `误报/漏报：${ids.join(',')}`);
+  assert.ok(/clawuid/.test(r.violations[0].detail), '未指出冲突字段');
+  assert.strictEqual(r.overLimit, true, '不一致却未触发');
+});
+
+t('三处一致时不误判（多数据集用例也要放行）', () => {
+  const gate = require(path.join(BACKEND, 'lib', 'case-quality-gate.js'));
+  const ok = [
+    { id: 'B1', precondition: 'clawUid=CU1001/CU1002 已绑定', input: 'clawUid=CU1001', steps: '传 clawUid=CU1001' },
+    { id: 'B2', precondition: '无需特定数据', input: 'flag=true', steps: '调用 /x' },
+  ];
+  const r = gate.checkCaseDataConsistency(ok);
+  assert.strictEqual(r.violations.length, 0, `误判：${r.violations.map((v) => v.detail).join(';')}`);
+});
+
+t('数据一致性已纳入门禁 pass', () => {
+  const gate = fs.readFileSync(path.join(BACKEND, 'lib', 'case-quality-gate.js'), 'utf8');
+  assert.ok(/dataConsistencyPass/.test(gate), '未接入 pass');
+  assert.ok(/endpointCodePass\s*\n?\s*&& dataConsistencyPass/.test(gate), 'pass 判定缺一致性项');
+});
+
 console.log(`\n结果：${passed} 通过 / ${failed} 失败`);
 process.exit(failed ? 1 : 0);
