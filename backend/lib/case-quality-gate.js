@@ -1514,6 +1514,16 @@ export function checkResponseFieldContract(cases, ctx = {}) {
     'status', 'error', 'errmsg', 'errmsg'.toLowerCase(), 'timestamp', 'requestid', 'traceid',
   ]);
 
+  // 原始需求里明确标注「未定义」的字段 → 豁免（2026-12-01）
+  //
+  // 用户明确要求：「原始需求里本来就缺失的字段与码值那就豁免，
+  // 但得在审核结论里说清楚」。托管系统需求本身写着
+  // 「accessCode TTL 原文未定义」「错误次数锁定阈值文档未定义」，
+  // 交付物在这些点上只能假设或用中性表述，不算编造契约。
+  const missingSet = new Set(
+    (Array.isArray(ctx.missingInSource) ? ctx.missingInSource : []).map((x) => String(x).toLowerCase()),
+  );
+
   const violations = [];
   let checked = 0;
   for (const c of cases) {
@@ -1529,7 +1539,12 @@ export function checkResponseFieldContract(cases, ctx = {}) {
 
     const allowed = fieldMap[calledPath];
     checked += 1;
-    const bad = asserted.filter((f) => !allowed.includes(f) && !GENERIC.has(f.toLowerCase()));
+    const bad = asserted.filter((f) => {
+      if (allowed.includes(f)) return false;
+      if (GENERIC.has(f.toLowerCase())) return false;
+      if (missingSet.has(f.toLowerCase())) return false;   // 原文未定义 → 豁免
+      return true;
+    });
     if (bad.length) {
       violations.push({
         id: c.id || '',
@@ -1858,7 +1873,15 @@ export function checkDeliverable(text, options = {}) {
   const dataConsistencyPass = !dataConsistency.overLimit;
 
   // ⑦ 响应字段必须在需求契约内（2026-12-01）
-  const responseFields = checkResponseFieldContract(cases, options.reqContext || {});
+  //
+  // 传入 missingInSource：原始需求里明确标注「未定义」的字段予以豁免
+  // （用户要求：原文缺失就豁免，但要在审核结论里说清楚）
+  const reqCtxForCheck = {
+    ...(options.reqContext || {}),
+    missingInSource: (options.reqContext && options.reqContext.missingInSource
+      && options.reqContext.missingInSource.fields) || [],
+  };
+  const responseFields = checkResponseFieldContract(cases, reqCtxForCheck);
   const responseFieldPass = !responseFields.overLimit;
 
   // ⑧ 用例自定的格式基线必须被自己的数据遵守（2026-12-01）
@@ -1914,6 +1937,10 @@ export function checkDeliverable(text, options = {}) {
     responseFieldViolations: responseFields.violations,
     responseFieldSamples: (responseFields.violations || []).slice(0, 6).map((v) => v.detail),
     responseFieldPass,
+    // 因原始需求缺失而豁免的字段清单（必须让审核与用户看到）
+    exemptionFields: reqCtxForCheck.missingInSource,
+    exemptionCodesUnspecified: !!(options.reqContext && options.reqContext.missingInSource
+      && options.reqContext.missingInSource.codesUnspecified),
     formatSelfViolations: fmtSelf.violations,
     formatSelfSamples: (fmtSelf.violations || []).slice(0, 6).map((v) => v.detail),
     formatSelfPass,

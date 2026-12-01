@@ -432,6 +432,73 @@ function extractEndpointResponseFields(text) {
 }
 
 /**
+ * 提取「原始需求明确标注缺失」的项（2026-12-01）
+ *
+ * 用户明确要求：「原始需求里本来就缺失的字段与码值那就豁免，
+ * 但得在审核结论里说清楚」。
+ *
+ * 实测托管系统需求本身就写着：
+ *   「返回码文档未定义（Q-10）」「错误次数锁定阈值文档未定义」
+ *   「accessCode TTL 原文未定义」「mark 格式原文未给」
+ * 这些点上交付物只能做假设或不断言 —— 不是编造。
+ *
+ * 判据：句子里有「未定义/未给出/未提供/待确认/待补充/TBD」这类措辞，
+ * 且该句提到具体字段名或码值位置 → 该字段进入豁免清单。
+ *
+ * @param {string} text
+ * @returns {{fields:string[], codes:string[], raw:string[]}}
+ */
+function extractMissingInSource(text) {
+  const src = String(text || '');
+  const fields = new Set();
+  let codesUnspecified = false;
+  const raw = [];
+  const MARK = /未定义|未给出|未提供|待确认|待补充|待澄清|未明确|TBD|文档未给/;
+
+  // 按「句」切（中文句号/分号/换行），不是按行 ——
+  // 表格行动辄上千字，按行取字段会把整行的所有词都算进来。
+  for (const sentence of src.split(/[。；\n]/)) {
+    if (!MARK.test(sentence)) continue;
+    const clipped = sentence.trim().slice(0, 200);
+    if (clipped && raw.length < 40) raw.push(clipped);
+
+    // 只收**紧邻缺失标记**的那个名字（2026-12-01，第二版）
+    //
+    // 第一版收整个句子里的英文标识符，50 个候选里混进了 custody/validate/smsSend
+    // 这类接口名 —— 它们出现在句子里但并不是「被标注缺失的东西」。
+    // 判据改为：MARK 之前 30 字内、离 MARK 最近的英文字段名或「XX 的 YY」形态。
+    const markIdx = sentence.search(MARK);
+    if (markIdx > 0) {
+      const before = sentence.slice(Math.max(0, markIdx - 40), markIdx);
+      // 最近的英文标识符
+      // 用「词尾完整」匹配：要求名字后面紧跟非字母（或正好在 before 结尾），
+      // 这样被截断的 'pireTime'（expireTime 的后半）不会被当成字段名。
+      const ids = [...before.matchAll(/(?:^|[^A-Za-z0-9_])([A-Za-z][A-Za-z0-9_]{2,30})(?=[^A-Za-z0-9_]|$)/g)];
+      if (ids.length) {
+        const last = ids[ids.length - 1][1];
+        const NOISE = /^(?:the|and|for|not|with|null|true|false|data|code|desc|from|this|that|url|http|https|api|post|get)$/i;
+        // 字段名应当含大写（驼峰）或下划线，或全是常见小写词；纯小写短词多半是普通英文
+        const looksField = /[A-Z]/.test(last) || /_/.test(last) || last.length >= 5;
+        if (!NOISE.test(last) && looksField) fields.add(last);
+      }
+      // 「XX 的 长度/格式/阈值」形态（中文名词）
+      // 中文侧只收「XX 的 长度/格式/阈值 未定义」这种紧凑形态，
+      // 且 XX 必须是 2~6 字的名词（'的有效时间窗口数' 这类要剔掉）
+      const zh = before.match(/([\u4e00-\u9fa5]{2,6})(?:的)?(?:具体)?(?:值|格式|长度|阈值|上限|范围|文案|规则)\s*$/);
+      if (zh && !/^(?:原文|文档|需求|该|此|上述|本条)/.test(zh[1])) {
+        fields.add(zh[1]);
+      }
+    }
+    // 「XX 的 具体值/格式/阈值 未定义」
+    for (const m of sentence.matchAll(/([\u4e00-\u9fa5]{2,10})(?:的)?(?:具体)?(?:值|格式|长度|规则|阈值|上限|范围|文案)(?:均|也)?(?:未定义|未给出|待确认)/g)) {
+      fields.add(m[1]);
+    }
+    if (/返回码|码值|result_?code|错误码/i.test(sentence)) codesUnspecified = true;
+  }
+  return { fields: [...fields], codesUnspecified, raw };
+}
+
+/**
  * 一次性提取完整需求上下文
  *
  * @param {string} requirementText - 原始需求文本
@@ -451,6 +518,8 @@ function deriveRequirementContext(requirementText) {
     endpointCodes: extractEndpointCodes(text),
     // 接口声明的响应字段：用例断言 data.xxx 时必须出自这里
     endpointResponseFields: extractEndpointResponseFields(text),
+    // 原始需求里明确标注缺失的项：这些点上的假设/不断言不算编造
+    missingInSource: extractMissingInSource(text),
     hasUI: detectHasUI(text),
     stateValues: extractStateValues(text),
     fieldConstraints: extractFieldConstraints(text),
@@ -469,6 +538,7 @@ module.exports = {
   extractFieldEndpointMap,
   extractEndpointCodes,
   extractEndpointResponseFields,
+  extractMissingInSource,
   extractStateValues,
   extractFieldConstraints,
 };

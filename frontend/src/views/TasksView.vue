@@ -1080,8 +1080,13 @@ onMounted(() => {
                 :class="'note-' + note.severity"
               >
                 <div class="note-head">
-                  <el-tag :type="note.severity === 'blocker' ? 'danger' : note.severity === 'major' ? 'warning' : 'info'" size="small">
-                    {{ note.severity }}
+                  <!-- exempt = 原始需求缺失项豁免（2026-12-01）：不是缺陷，用绿色中性样式，
+                       文案用中文，避免把 severity 内部值直接暴露给用户 -->
+                  <el-tag
+                    :type="note.severity === 'blocker' ? 'danger' : note.severity === 'major' ? 'warning' : note.severity === 'exempt' ? 'success' : 'info'"
+                    size="small"
+                  >
+                    {{ note.severity === 'exempt' ? '已豁免' : note.severity }}
                   </el-tag>
                   <span class="note-category">{{ note.category }}</span>
                   <span v-if="note.caseId" class="note-case">{{ note.caseId }}</span>

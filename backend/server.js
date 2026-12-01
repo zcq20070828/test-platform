@@ -633,13 +633,38 @@ function applyReviewVerdictToTask(task, verdict, attempts) {
   }
 
   const notes = Array.isArray(verdict.issues) ? verdict.issues : [];
-  task.reviewNotes = notes.slice(0, 30).map((i) => ({
+  const mapped = notes.slice(0, 30).map((i) => ({
     severity: i.severity || 'major',
     category: i.category || 'other',
     caseId: i.caseId || '',
     description: String(i.description || '').slice(0, 200),
     suggestion: String(i.suggestion || '').slice(0, 200),
   }));
+
+  /**
+   * 原始需求缺失项的豁免清单必须进审核结论（2026-12-01，用户明确要求）
+   *
+   * 「原始需求里本来就缺失的字段与码值那就豁免，但得在审核结论里说清楚」。
+   * 以一条特殊的 note 落库：severity=exempt，前端按「已豁免」样式展示，
+   * 不计入 major/minor 统计，也不影响密度判定。
+   */
+  const exFields = (verdict.exemption && Array.isArray(verdict.exemption.fields))
+    ? verdict.exemption.fields
+    : [];
+  const exCodes = !!(verdict.exemption && verdict.exemption.codesUnspecified);
+  if (exFields.length || exCodes) {
+    mapped.push({
+      severity: 'exempt',
+      category: 'requirement',
+      caseId: '',
+      description: `因原始需求缺失而豁免：${exFields.slice(0, 12).join('、') || '（字段）'}`
+        + `${exCodes ? '；原始需求的返回码/错误码表本身未定义，相关码值不做出处判定' : ''}`
+        + '。以上各项在交付物中做假设或不断言，不判缺陷；建议需求方补充。',
+      suggestion: '由需求方在原始文档中补充这些字段/码值的定义后，再按确定值回归',
+    });
+  }
+
+  task.reviewNotes = mapped;
 }
 
 async function persistTask(taskId) {
@@ -17473,6 +17498,26 @@ async function executeTaskWithReview(task, userId = null) {
         if (taskVerdict.union) {
           console.log(`[TaskWithReview] 并集去重问题: blocker=${taskVerdict.union.blocker} major=${taskVerdict.union.major} minor=${taskVerdict.union.minor} 总=${taskVerdict.union.total}，major 密度=${(taskVerdict.majorDensity * 100).toFixed(1)}%（分母 ${taskVerdict.totalCases}）`);
         }
+        /**
+         * 把「原始需求缺失项的豁免清单」附到 verdict 上（2026-12-01）
+         *
+         * 用户要求：原文缺失就豁免，但必须在审核结论里说清楚。
+         * 清单来自门禁侧（fabrication.exemptionFields / exemptionCodesUnspecified），
+         * 落库时会转成一条 severity='exempt' 的说明，不计入统计。
+         */
+        try {
+          const gateForExemption = taskCaseQualityReports.get(task.id);
+          const fab = gateForExemption && gateForExemption.fabrication;
+          if (fab && ((Array.isArray(fab.exemptionFields) && fab.exemptionFields.length) || fab.exemptionCodesUnspecified)) {
+            taskVerdict.exemption = {
+              fields: fab.exemptionFields || [],
+              codesUnspecified: !!fab.exemptionCodesUnspecified,
+            };
+            console.log(`[TaskWithReview] 原始需求缺失项豁免 ${(fab.exemptionFields || []).length} 个字段${fab.exemptionCodesUnspecified ? '（含码表未定义）' : ''}`);
+          }
+        } catch (exErr) {
+          console.warn(`[TaskWithReview] 豁免清单附加失败: ${exErr.message}`);
+        }
         lastVerdict = taskVerdict;
         const vetoTriggered = taskVerdict.vetoTriggered;
         allPassed = taskVerdict.passed;
@@ -18947,10 +18992,27 @@ async function callSingleReviewer(reviewerId, taskId, agentName, output, retryCo
 
     // 2026-11-05：审核必须拿到**原始需求**，否则只能做内部一致性检查，
     // 无法判断「这条用例的预期结果对不对」，历史上 42% 弱断言被判 82 分放行就是因此。
+    /**
+     * 原始需求是审核的**唯一事实基准**，不能截到看不懂（2026-12-01）
+     *
+     * 原来截 12000 字。实测托管系统需求文档 3.4 万字，
+     * 审核员只看到前 1/3，后面的返回码表、字段定义、接口清单全部缺失，
+     * 于是「能否回溯到原始需求」这类判断必然判不准——
+     * 审核会声称「103119 在原始需求中无出处」，而它就在被截掉的第 3 页里。
+     *
+     * 现在按 model 上下文预算给到 60000 字（约 3 万 token），
+     * 常见需求文档可完整纳入；超出时保留头尾并**明确告知审核员缺了哪一段**，
+     * 让它知道哪些结论不能下。
+     */
+    const ORIGINAL_FOR_REVIEW = Number(process.env.REVIEW_ORIGINAL_CHARS) > 0
+      ? Number(process.env.REVIEW_ORIGINAL_CHARS)
+      : 60000;
+    const origRaw = String(reviewContext.originalInput || '');
+    const origTruncated = origRaw.length > ORIGINAL_FOR_REVIEW;
     const originalSection = reviewContext.originalInput
       ? `【原始需求（审核基准，必须逐条比对）】
-${truncateForReview(reviewContext.originalInput, 12000)}
-
+${truncateForReview(origRaw, ORIGINAL_FOR_REVIEW)}
+${origTruncated ? `\n⚠ 原始需求共 ${origRaw.length} 字，上面只给了前后两段（中间省略 ${origRaw.length - ORIGINAL_FOR_REVIEW} 字）。凡在你的结论里要写「原始需求中不存在/未定义」的，必须基于上面**确实看到**的内容；被省略区间内的东西不得断言不存在，改用「在所提供的原文片段中未见」表述。\n` : ''}
 `
       : `【原始需求】未提供（本次只能做内部一致性检查，不得声称已核对需求）\n\n`;
 
@@ -18958,9 +19020,34 @@ ${truncateForReview(reviewContext.originalInput, 12000)}
     // （例如需求分析写「5 次锁定」，用例写成「3 次」，此前三方审核都发现不了）。
     const prev = reviewContext.previousOutput;
     const prevStage = reviewContext.previousStage || '上一环节';
+    // 上游产出同样要够看：需求分析报告的返回码表/字段清单常在后半段
+    const PREV_FOR_REVIEW = Number(process.env.REVIEW_PREV_CHARS) > 0
+      ? Number(process.env.REVIEW_PREV_CHARS)
+      : 30000;
     const previousSection = prev
-      ? `【上一环节产出（${prevStage}，用于核对承接关系）】\n${truncateForReview(prev, 10000)}\n\n`
+      ? `【上一环节产出（${prevStage}，用于核对承接关系）】\n${truncateForReview(prev, PREV_FOR_REVIEW)}\n\n`
       : `【上一环节产出】${reviewContext.hasPrevious === false ? '本环节为首个阶段，无上游产出' : '未提供（无法核对跨环节一致性，不得声称已核对）'}\n\n`;
+
+    /**
+     * 原始需求缺失项的处理规则（2026-12-01，用户明确要求）
+     *
+     * 「原始需求里本来就缺失的字段与码值，那就豁免，但得在审核结论里说清楚」。
+     *
+     * 背景：托管系统需求本身多处写着「返回码文档未定义（Q-10）」
+     * 「错误次数锁定阈值文档未定义」、「accessCode TTL 原文未定义」。
+     * 交付物在这些点上也拿不到确定值，只能做假设或不做断言 ——
+     * 这不是编造，后果不应由用例承担。
+     */
+    const exemptionSection = `【原始需求缺失项的处理规则（必须遵守）】
+- 若某个字段/码值/阈值在**原始需求中本就缺失**（原文未定义、未给出、标注待确认），
+  交付物对其做假设、降级为中性表述、或明确不做断言，均**不判缺陷**。
+- 但**必须**在结论里显式列出「因原始需求缺失而豁免」的清单，格式：
+  \`豁免(需求缺失): <字段/码值> — 原文未定义，交付物处理方式：<假设值/不设断言> — 建议：需求方补充\`
+- 反之，若原始需求**明确定义**了某字段/码值，交付物给错或编造，一律判缺陷，不得豁免。
+- 若你无法确认某值是否有原文依据（原文被截断等原因），
+  在问题描述里写「在所提供的原文片段中未见」，而不是「需求中不存在」。
+
+`;
 
     const gateSection = reviewContext.caseQuality && reviewContext.caseQuality.applicable
       ? `【确定性质量检查结果（规则引擎计算，无需你复算，但必须在结论中体现）】
@@ -19104,7 +19191,7 @@ ${lines.join('\n')}
 
     const reviewInput = `请对以下测试产出物进行质量审核评估:
 
-${originalSection}${previousSection}${gateSection}【产出物来源】${agentName}
+${originalSection}${exemptionSection}${previousSection}${gateSection}【产出物来源】${agentName}
 【产出物内容】
 ${output}
 
