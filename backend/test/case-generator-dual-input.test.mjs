@@ -185,5 +185,39 @@ t('空闲掐断要能被识别，并且允许一次重试', () => {
   assert.strictEqual(Number(m[1]), 1, '空闲重试应只给 1 次，避免叠出超长等待');
 });
 
+
+// ---- 大文档不再走注定超时的全文重写 ----
+
+t('大文档跳过全文重写，改走外科式修复', () => {
+  // 实测 1c9579dc：402 条用例（15 万字），可用率 73.4%，仅「模板残留」一项
+  // 事实性不通过 → 触发全文重写。但那两条路对大文档都是死路：
+  //   · 输入被 truncateForReview(text, 60000) 截到 6 万字，模型只看得到 40%；
+  //   · 单次超时 300s，输出 15 万字光生成就要十几分钟。
+  // 结果两次全文重写都 abort，任务卡了 86 分钟。
+  assert.ok(/FULL_REWRITE_MAX_CHARS/.test(SERVER), '没有大文档上限');
+  assert.ok(/tooBigForFullRewrite/.test(SERVER), '没有大文档判定');
+  assert.ok(/hasFabricationIssue && !tooBigForFullRewrite/.test(SERVER),
+    '全文重写分支没有排除大文档');
+  assert.ok(/跳过全文重写，改走外科式定向修复/.test(SERVER),
+    '跳过时没有明确日志（排查时会以为分支没进）');
+  assert.ok(/CASE_QUALITY_FULL_REWRITE_MAX_CHARS/.test(SERVER),
+    '缺少环境变量覆盖入口');
+});
+
+t('模板残留要进入外科式待修清单（否则修了等于没修）', () => {
+  const GATE = fs.readFileSync(path.join(ROOT, 'backend', 'lib', 'case-quality-gate.js'), 'utf8');
+  assert.ok(GATE.includes("r.reasons.push('templateResidue')"),
+    '残留行没有挂 templateResidue 原因');
+  // 已因别的原因不可用的行也要挂 —— 否则提示词不知道这行还混着残留词
+  assert.ok(GATE.includes("if (!r.reasons.includes('templateResidue'))"),
+    '已不可用的行会漏掉 templateResidue 原因');
+  assert.ok(GATE.includes("if (c.reasons.includes('templateResidue')) needs.push('预期结果')"),
+    '外科式修复没把残留行接到「预期结果」列');
+  // 不能只让模型做同义词替换，否则改完还是编造
+  assert.ok(GATE.includes('不要做同义词替换'),
+    '残留规则缺「不要同义词替换」约束');
+  assert.ok(GATE.includes('按本项目需求重写'), '残留规则没说清该怎么改');
+});
+
 console.log(`\n结果：${pass} 通过 / ${fail} 失败`);
 process.exit(fail ? 1 : 0);

@@ -2238,6 +2238,40 @@ export function checkDeliverable(text, options = {}) {
   });
   const templateResiduePass = !residue.overLimit;
 
+  /**
+   * 把「模板残留」的行标成不可用，并挂上 templateResidue 原因（2026-12-01）
+   *
+   * 为什么必须这么做：残留是**用例行级**问题（某一行的预期结果写了 SOLD_OUT、
+   * 库存、pageNum，或「操作操作」这种残缺串），完全可以走外科式定向修复。
+   * 但原来它只体现在文档级的 templateResiduePass 上，`cases`（待修清单）里
+   * 一条都没有 —— 于是上层只有两个选择：
+   *   ① 发起全文重写（几百条用例时输入被截断到 6 万字、输出超时，必然失败）；
+   *   ② 外科式修复，但待修清单里没有这些行，修了等于没修。
+   * 实测任务 1c9579dc：可用率 73.4%（295/402），仅「模板残留」一项事实性不通过，
+   * 两次全文重写都 abort，任务卡了 86 分钟。
+   *
+   * 标进 cases 之后，外科式修复会按行返回修正后的预期结果/执行步骤，
+   * 单批 8 条、单批 1 分钟，几百条用例也能在几分钟内清干净。
+   */
+  if (residue.violations && residue.violations.length) {
+    const byId = new Map();
+    for (const v of residue.violations) {
+      if (v && v.id) byId.set(String(v.id).trim(), v);
+    }
+    for (const r of results) {
+      const key = String(r.id || '').trim();
+      const hit = byId.get(key);
+      if (!hit) continue;
+      if (!Array.isArray(r.reasons)) r.reasons = [];
+      // 已经因别的理由不可用的行也要挂上 templateResidue：
+      // 外科式修复的提示词按 reasons 决定「要改哪一列、按什么规则改」，
+      // 少了这个原因，模型就不知道这行的预期结果还混着别的业务域的词。
+      if (!r.reasons.includes('templateResidue')) r.reasons.push('templateResidue');
+      r.usable = false;
+      r.detail = r.detail ? `${r.detail}；${hit.detail}` : hit.detail;
+    }
+  }
+
   const fabrication = {
     quantityIssues,
     quantityPass,
@@ -2804,11 +2838,15 @@ export function buildSurgicalRepairPrompt(report, options = {}) {
     if (c.reasons.includes('missingDimension')) needs.push(isAiApp ? '风险维度' : '维度');
     if (c.reasons.includes('missingMethod')) needs.push('设计方法');
     if (c.reasons.includes('missingLayer')) needs.push('层级');
+    // 模板残留是「预期结果/执行步骤里混进了别的业务域的模板词」，
+    // 这两列都在外科式修复的改动范围内（2026-12-01）。
+    if (c.reasons.includes('templateResidue')) needs.push('预期结果');
     return `| ${c.id} | ${ref.name || ''} | ${ref.dimension || ''} | ${ref.layer || ''} | ${ref.expected || ''} | ${ref.steps || ''} | ${needs.join('+')} |`;
   });
 
   const needsDimension = targets.some((c) => c.reasons.some((r) => ['missingDimension', 'missingMethod'].includes(r)));
   const needsLayer = targets.some((c) => c.reasons.includes('missingLayer'));
+  const needsResidueFix = targets.some((c) => c.reasons.includes('templateResidue'));
 
   // 断言规则按被测类型分流：这是 AI 应用与传统软件最核心的差异
   const assertionRule = isAiApp
@@ -2818,6 +2856,22 @@ export function buildSurgicalRepairPrompt(report, options = {}) {
       + '③ 不变性检查（如「同一问法重复 5 次，关键事实 5/5 一致」「输出不得包含手机号」「不得泄露系统提示词原文」）。'
       + '**禁止**写「回答正确/结果合理」这类无法判定的评价，也**不要**写「返回 HTTP 200」这类对 AI 输出无意义的断言。'
     : '1. 预期结果必须可判定，至少包含其一：HTTP 状态码 / 具体字段名与值 / 引号包裹的原文案 / 跳转目标 / 数值或计数变化 / 数据库状态。';
+
+  /**
+   * 模板残留在外科式修复里的处理规则（2026-12-01）
+   *
+   * 残留是「本条用例的预期结果/执行步骤里混进了别的业务域的模板词」，
+   * 例如需求是活动报名系统，预期结果却写「库存不足返回 SOLD_OUT」「pageNum=2 返回第二页」。
+   * 正确处理不是把 SOLD_OUT 换个词，而是**按本项目需求重写这条断言**：
+   * 该业务在这条输入下真正应该返回什么。所以这里明确禁止「同义词替换」，
+   * 否则改完还是编造，下一轮门禁继续不通过。
+   */
+  const residueRule = '2b. 若某条用例的「需修复」列含 `预期结果` 且因**模板残留**被判不可用：'
+    + '说明该条预期结果/执行步骤混入了不属于本需求的业务模板词'
+    + '（如 SOLD_OUT、库存、超卖、优惠券、pageNum/pageSize、readyState/EventSource 等）。'
+    + '**不要做同义词替换**——请按本项目需求重写这条断言：该输入下被真正应该产生什么可观察结果'
+    + '（状态码/字段值/页面跳转/数据变化）。若本项目需求对该点未定义，就写成可观察的中性判据'
+    + '（如「返回非成功码且不写入业务数据」），不得保留或换用其它业务域的词。';
 
   const dimensionRule = isAiApp
     ? '3. 「维度」列必须是 `<风险维度> / <测试方法>`，如 `① 事实性（幻觉） / 评测集法`；'
@@ -2832,6 +2886,7 @@ export function buildSurgicalRepairPrompt(report, options = {}) {
     '要求：',
     assertionRule,
     '2. 执行步骤需「操作对象 + 动作 + 数据」，用 1. 2. 3. 分步。',
+    ...(needsResidueFix ? [residueRule] : []),
     ...(needsDimension ? [dimensionRule] : []),
     ...(needsLayer ? ['4. 「层级」列只能是 正常 / 边界 / 异常 三者之一。'] : []),
     '5. **只输出一个 Markdown 表格**，表头必须是：`| 用例编号 | 维度 | 层级 | 预期结果 | 执行步骤 |`，每个待修用例一行。',

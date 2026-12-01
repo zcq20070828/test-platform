@@ -15362,7 +15362,32 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
               || gateReport.fabrication.constraintPass === false
               || gateReport.fabrication.templateResiduePass === false);
 
-          if (hasFabricationIssue && CASE_QUALITY_AUTO_REPAIR && repairRound < CASE_QUALITY_MAX_REPAIR_ROUNDS) {
+          // 全文重写只对大文档**放弃**（2026-12-01 实测）
+          //
+          // 全文重写这条路对「几百条用例」的大交付物是注定失败的：
+          //   · 输入被 truncateForReview(text, 60000) 截到 6 万字，
+          //     而 402 条用例的文档超过 15 万字 —— 模型只看到 40%，
+          //     让它"重写整份"必然把没看到的部分丢掉或编造；
+          //   · 单次调用超时 300s，而输出 15 万字光生成就要十几分钟。
+          // 实测 1c9579dc：可用率 73.4%（295/402），两次全文重写都
+          // 「修复失败: This operation was aborted」，任务卡在修复循环里
+          // 86 分钟仍未结束 —— 用户看到的就是「得分太低、一直转」。
+          //
+          // 外科式修复本来就能处理这 126 条用例级问题（步骤不可执行 65 +
+          // 预期不可判定 61），每批 8 条、单批 1 分钟。所以大文档直接走外科式，
+          // 不再把时间浪费在注定超时的全文重写上。
+          const FULL_REWRITE_MAX_CHARS = Number(process.env.CASE_QUALITY_FULL_REWRITE_MAX_CHARS) || 60000;
+          const tooBigForFullRewrite = String(text || '').length > FULL_REWRITE_MAX_CHARS;
+
+          if (hasFabricationIssue && tooBigForFullRewrite) {
+            console.warn(
+              `[CaseGate] ${agentId} 交付物 ${String(text || '').length} 字超过全文重写上限 ${FULL_REWRITE_MAX_CHARS}，` +
+              `跳过全文重写，改走外科式定向修复（否则输入被截断 + 输出超时，必然失败）`
+            );
+          }
+
+          if (hasFabricationIssue && !tooBigForFullRewrite
+            && CASE_QUALITY_AUTO_REPAIR && repairRound < CASE_QUALITY_MAX_REPAIR_ROUNDS) {
             repairRound += 1;
             textBeforeRepair = text;
             const fabLabels = [

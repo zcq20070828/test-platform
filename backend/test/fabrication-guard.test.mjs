@@ -195,9 +195,12 @@ t('事实性问题走全文重写修复（不是外科式）', () => {
 t('全文重写只在结果更好时才采纳（不修坏）', () => {
   const start = SERVER.indexOf('const hasFabricationIssue');
   assert.ok(start > 0, '找不到分支');
-  // 窗口要给足：这个分支里除了判定还夹着「全文重写」的提示词与调用，
-  // 每加一项检查（数量/编造/约束）都会把回退保护往后推。
-  const block = SERVER.slice(start, start + 6000);
+  // 用语义结束标记而不是固定字符数：这个分支里除判定外还夹着全文重写的
+  // 提示词与调用，每加一项检查（数量/编造/约束/模板残留/大文档跳过）都会把
+  // 回退保护往后推，固定窗口会切掉后半段导致假失败（2026-12-01 踩到）。
+  const end = SERVER.indexOf('// 重写后重新走一遍门禁', start);
+  assert.ok(end > start, '找不到全文重写分支的结束标记');
+  const block = SERVER.slice(start, end);
   assert.ok(/usabilityRate >= gateReport\.usabilityRate - 0\.02/.test(block),
     '未校验重写后可用率，可能把好文档改坏');
   assert.ok(/better/.test(block) && /保留原输出/.test(block), '缺少回退保护');
