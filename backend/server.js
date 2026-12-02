@@ -4786,6 +4786,9 @@ app.get('/api/quality/threshold-auto-calibration', authenticate, async (req, res
     const result = calibrateByReviewVerdict(samples, {
       currentThreshold: CASE_QUALITY_MIN_RATE,
       minSamples: Number(req.query.minSamples) || 8,
+      // 回落开关：allowRollback=false 时退回「只升不降」的老行为，用于临时锁死阈值
+      allowRollback: req.query.allowRollback !== 'false',
+      minRecentPassRate: Number(req.query.minRecentPassRate) || undefined,
     });
     const history = await experienceDAO.listThresholdHistory(10);
     res.json({ success: true, data: { ...result, history } });
@@ -4802,24 +4805,29 @@ app.post('/api/quality/threshold-auto-calibration', authenticate, requireAdmin, 
     const result = calibrateByReviewVerdict(samples, {
       currentThreshold: CASE_QUALITY_MIN_RATE,
       minSamples: Number(req.body?.minSamples) || 8,
+      allowRollback: req.body?.allowRollback !== false,
+      minRecentPassRate: Number(req.body?.minRecentPassRate) || undefined,
     });
     if (result.status !== 'ok' || !result.applied || result.recommended == null) {
       return res.json({ success: true, applied: false, message: result.message, data: result });
     }
     const previous = CASE_QUALITY_MIN_RATE;
+    const isRollback = result.recommended < previous;
     await caseFeedbackDAO.saveGateThreshold(result.recommended, `auto:${req.user?.username || 'system'}`);
     await experienceDAO.saveThresholdChange({
       threshold: result.recommended,
       previous,
       sampleTasks: result.sampleCount,
       agreement: result.best?.agreement ?? null,
-      source: 'auto_review',
-      detail: `误放行率 ${((result.best?.falsePassRate || 0) * 100).toFixed(1)}%，拒绝召回 ${((result.best?.rejectRecall || 0) * 100).toFixed(1)}%`,
+      source: isRollback ? 'auto_rollback' : 'auto_review',
+      detail: isRollback
+        ? `手动触发回落；近期 ${result.rollback?.window ?? 0} 个任务通过率 ${((result.rollback?.recentPassRate ?? 0) * 100).toFixed(0)}%；误放行率 ${((result.best?.falsePassRate || 0) * 100).toFixed(1)}%`
+        : `误放行率 ${((result.best?.falsePassRate || 0) * 100).toFixed(1)}%，拒绝召回 ${((result.best?.rejectRecall || 0) * 100).toFixed(1)}%`,
     });
     CASE_QUALITY_MIN_RATE = result.recommended;
     CASE_QUALITY_MIN_RATE_SOURCE = 'system_config';
-    console.log(`[Threshold] 按审核弱标签自动调整：${previous} → ${result.recommended}`);
-    res.json({ success: true, applied: true, message: result.message, data: result });
+    console.log(`[Threshold] 按审核弱标签自动调整（${isRollback ? '回落' : '收紧'}）：${previous} → ${result.recommended}`);
+    res.json({ success: true, applied: true, rollback: isRollback, message: result.message, data: result });
   } catch (e) {
     console.error('[Threshold] 自动校准采纳失败', e.message);
     res.status(500).json({ success: false, error: '自动校准采纳失败' });
@@ -23543,22 +23551,39 @@ async function start() {
         }
 
         // 阈值自动校准：只在样本足够且建议差异明显时才采纳（calibrateByReviewVerdict 内部已判）
+        //
+        // 回落（2026-12-01，用户要求）：阈值被一路收紧到 0.95 后，近期任务几乎全部卡在门禁。
+        // 门禁卡死所有交付物时它就不再是质量门而是交付阻塞器，所以允许在
+        // 「近期通过率 < 30%」时回落，单次不超过 15pp，且仍受误放行率约束。
+        // 回落来源单独记 source='auto_rollback'，便于事后区分「这是放宽」还是「这是收紧」。
         const samples = await experienceDAO.getThresholdSamples({ days: 90 });
         const cal = calibrateByReviewVerdict(samples, { currentThreshold: CASE_QUALITY_MIN_RATE });
         if (cal.status === 'ok' && cal.applied && cal.recommended != null) {
           const previous = CASE_QUALITY_MIN_RATE;
-          await caseFeedbackDAO.saveGateThreshold(cal.recommended, 'auto:evolve');
+          const isRollback = cal.recommended < previous;
+          await caseFeedbackDAO.saveGateThreshold(cal.recommended, isRollback ? 'auto:rollback' : 'auto:evolve');
           await experienceDAO.saveThresholdChange({
             threshold: cal.recommended,
             previous,
             sampleTasks: cal.sampleCount,
             agreement: cal.best?.agreement ?? null,
-            source: 'auto_review',
-            detail: `定时自动校准；误放行率 ${((cal.best?.falsePassRate || 0) * 100).toFixed(1)}%`,
+            source: isRollback ? 'auto_rollback' : 'auto_review',
+            detail: isRollback
+              ? `长期通过率过低触发回落；近期 ${cal.rollback?.window ?? 0} 个任务通过率 ${((cal.rollback?.recentPassRate ?? 0) * 100).toFixed(0)}%（下限 ${(cal.rollback?.floor ?? 0).toFixed(2)}）；误放行率 ${((cal.best?.falsePassRate || 0) * 100).toFixed(1)}%`
+              : `定时自动校准；误放行率 ${((cal.best?.falsePassRate || 0) * 100).toFixed(1)}%`,
           });
           CASE_QUALITY_MIN_RATE = cal.recommended;
           CASE_QUALITY_MIN_RATE_SOURCE = 'system_config';
-          console.log(`[Threshold] 定时自动校准：${previous} → ${cal.recommended}（一致率 ${((cal.best?.agreement || 0) * 100).toFixed(1)}%）`);
+          console.log(
+            `[Threshold] 定时${isRollback ? '回落' : '自动校准'}：${previous} → ${cal.recommended}` +
+            `（一致率 ${((cal.best?.agreement || 0) * 100).toFixed(1)}%，` +
+            `近期通过率 ${cal.recentPassRate === null ? '—' : (cal.recentPassRate * 100).toFixed(0) + '%'}）`
+          );
+        } else if (cal.status === 'ok' && cal.rollback?.attempted && !cal.rollback?.applied) {
+          // 回落被拒时也要留痕：否则「阈值卡死但没人动」这件事在日志里查不到原因
+          console.log(
+            `[Threshold] 回落未生效（近期通过率 ${((cal.rollback.recentPassRate ?? 0) * 100).toFixed(0)}%）: ${cal.message}`
+          );
         }
       } catch (e) {
         console.warn(`[Experience] 定时进化失败（不影响主流程）: ${e.message}`);

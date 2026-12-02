@@ -225,6 +225,10 @@ export function reviewUsable(verdict) {
  * @param {number} [options.minSamples=8] 少于此数不给结论（避免拿 3 个样本就改阈值）
  * @param {number} [options.maxFalsePassRate=0.25] 容忍「门禁放行但审核判不合格」的比例
  * @param {number} [options.minDelta=0.02] 与当前阈值差小于此值就不建议改（避免抖动）
+ * @param {boolean} [options.allowRollback=true] 允许在长期不达标时回落阈值
+ * @param {number} [options.minRecentPassRate=0.3] 近期通过率低于此值视为「长期过低」，触发回落
+ * @param {number} [options.recentWindow=20] 计算近期通过率时取最近多少个任务
+ * @param {number} [options.maxRollback=0.15] 单次最多回落多少（防止一次跳到底）
  * @returns {Object}
  */
 export function calibrateByReviewVerdict(samples, options = {}) {
@@ -239,6 +243,11 @@ export function calibrateByReviewVerdict(samples, options = {}) {
   const maxFalsePass = Number(options.maxFalsePassRate) || 0.25;
   const minDelta = Number(options.minDelta ?? 0.02);
   const current = options.currentThreshold != null ? Number(options.currentThreshold) : null;
+  // 回落相关（2026-12-01，用户要求「允许在通过率长期很低时阈值自动回落」）
+  const allowRollback = options.allowRollback !== false;
+  const minRecentPassRate = Number(options.minRecentPassRate ?? 0.3);
+  const recentWindow = Number(options.recentWindow ?? 20);
+  const maxRollback = Number(options.maxRollback ?? 0.15);
 
   const base = {
     sampleCount: list.length,
@@ -256,6 +265,18 @@ export function calibrateByReviewVerdict(samples, options = {}) {
       curve: [],
     };
   }
+
+  // 近期通过率：_只看最近 recentWindow 个任务_
+  //
+  // 为什么不能用全量平均：实测 72 个用例任务的 90 天平均可用率是 0.9437、
+  // 78% 能过 0.95 —— 看起来阈值合理。但最近几次实测全部不达标
+  // （73.4% / 直接超时失败），因为生成策略刚改过、样本分布已经变了。
+  // 用历史平均会掩盖「当前阈值已经卡死所有人」这件事。
+  const recent = list.slice(0, Math.min(recentWindow, list.length));
+  const currentPassRate = current == null
+    ? null
+    : recent.filter((s) => s.usability >= current).length / recent.length;
+  const passRateTooLow = currentPassRate !== null && currentPassRate < minRecentPassRate;
 
   // 候选阈值：0.60 ~ 0.95，步长 0.01
   const curve = [];
@@ -290,21 +311,49 @@ export function calibrateByReviewVerdict(samples, options = {}) {
 
   // 选阈值：先剔除「误放行超容忍线」的，再按一致率排序，一致率相同取更高的阈值。
   //
-  // ⚠ 必须加「不得低于当前阈值」的硬约束。
+  // ⚠ 默认不允许下调。
   // 否则算法会为了拉高「一致率」而放松门禁：实测样本里审核判失败的任务门禁分都很高
   // （因为门禁只看可用率，看不出逻辑错误），于是一致率在低阈值处反而更高，
   // 算出「建议把 0.85 降到 0.67」——这是把质量门禁往松里调，方向完全错。
   //
-  // 校准的语义是「让门禁更准」，不是「让通过率更好看」。所以只允许上调或不动。
+  // 校准的语义是「让门禁更准」，不是「让通过率更好看」。
+  //
+  // 但「永远只升不降」也有问题（2026-12-01，用户要求允许回落）：
+  // 阈值被一路收紧到 0.95 后，近期实测任务几乎全部卡死
+  // （400 条只允许 20 条有问题，而实际可用率常在 73~91%）。
+  // 门禁一旦卡死所有人，它就不再是质量门，而是交付阻塞器。
+  //
+  // 所以加一个有条件的回落通道：
+  //   · 只在「近期通过率 < minRecentPassRate（默认 30%）」时开启
+  //     —— 换句话说，门禁已经筛掉了七成以上交付物，这才叫「长期过低」；
+  //   · 回落幅度单次不超过 maxRollback（默认 15pp），避免一次跳到底；
+  //   · 回落同样必须满足 falsePassRate <= maxFalsePass
+  //     —— 宁可不回落，也不放行审核认为不合格的交付物；
+  //   · 回落时取「满足精度约束的最高阈值」，而不是一致率最高的那个。
+  //     回落的目标是「恢复到能放行正常交付物」，不是「最大化某个统计量」。
   const currentPoint = current != null
     ? curve.find((c) => Math.abs(c.threshold - current) < 0.005) || null
     : null;
 
-  const notLowerThanCurrent = (c) => current == null || c.threshold >= current - 0.0001;
-  const viable = curve.filter((c) => c.falsePassRate <= maxFalsePass && notLowerThanCurrent(c));
-  // 连「不低于当前」的候选都没有（说明当前阈值已是最严）→ 保持当前，不乱动
-  const pool2 = viable.length ? viable : [];
-  if (!pool2.length) {
+  const rollbackActive = allowRollback && passRateTooLow;
+  // 回落时下限是 current - maxRollback（且不低于 0.5）；否则就是 current 本身
+  const floor = rollbackActive && current != null
+    ? Math.max(0.5, current - maxRollback)
+    : (current ?? 0);
+  const thresholdOk = (c) => current == null || c.threshold >= floor - 0.0001;
+
+  const viable = curve.filter((c) => c.falsePassRate <= maxFalsePass && thresholdOk(c));
+
+  if (!viable.length) {
+    const rollbackInfo = rollbackActive
+      ? {
+        attempted: true,
+        applied: false,
+        reason: 'no-threshold-meets-precision',
+        recentPassRate: Number(currentPassRate.toFixed(4)),
+        window: recent.length,
+      }
+      : null;
     return {
       ...base,
       status: 'ok',
@@ -313,15 +362,86 @@ export function calibrateByReviewVerdict(samples, options = {}) {
       currentPoint,
       delta: 0,
       applied: false,
-      message: `当前阈值 ${current} 已处于合理区间（再调高会误杀合格交付物，调低会放松质量门禁），保持不动。`,
+      rollback: rollbackInfo,
+      recentPassRate: currentPassRate === null ? null : Number(currentPassRate.toFixed(4)),
+      message: rollbackActive
+        ? `近期通过率仅 ${(currentPassRate * 100).toFixed(0)}%（${recent.length} 个任务），但回落区间 [${floor.toFixed(2)}, ${current}] 内没有任何阈值能把误放行率控制在 ${(maxFalsePass * 100).toFixed(0)}% 以内。说明门禁判定的缺陷类型与审核拒绝原因不一致，应先统一口径，不能靠降阈值解决。`
+        : `当前阈值 ${current} 已处于合理区间（再调高会误杀合格交付物，调低会放松质量门禁），保持不动。`,
       curve,
     };
   }
-  const best = [...pool2].sort((a, b) => (b.agreement - a.agreement) || (b.threshold - a.threshold))[0];
+
+  // 回落时取「能把通过率恢复到 minRecentPassRate 以上的最高阈值」——
+  // 保守回落：刚好够用就停，不为了一个统计量继续往下砍。
+  //
+  // 为什么不能直接取「满足精度约束的最高阈值」：那个通常就是当前阈值本身
+  // （当前阈值当然满足约束，否则早就被调了），排序后选回来就等于没回落。
+  // 实测：20 个任务全 0.75、审核 80% 判通过时，按最高阈值取回 0.95，
+  // 与当前差 0，直接判「不值得改」——回落通道形同虚设。
+  //
+  // 正常路径仍是一致率优先，相同则取更高阈值。
+  const recoverTarget = minRecentPassRate;
+  const passRateAt = (t) => (recent.length
+    ? recent.filter((s) => s.usability >= t).length / recent.length
+    : 0);
+
+  let best;
+  if (rollbackActive) {
+    const canRecover = viable.filter((c) => passRateAt(c.threshold) >= recoverTarget);
+    if (canRecover.length) {
+      best = [...canRecover].sort((a, b) => b.threshold - a.threshold)[0];
+    } else {
+      // 回落区间内没有能恢复到目标通过率的（当前阈值已是最低或样本本身太差）：
+      // 取可行的最高阈值，至少别再往下砍
+      best = [...viable].sort((a, b) => b.threshold - a.threshold)[0];
+    }
+  } else {
+    best = [...viable].sort((a, b) => (b.agreement - a.agreement) || (b.threshold - a.threshold))[0];
+  }
 
   // 差异太小就不改（避免每次跑完都微调，阈值来回抖）
   const delta = current != null && best ? Math.abs(best.threshold - current) : null;
   const shouldApply = best && (current == null || (delta !== null && delta >= minDelta));
+  const isRollback = !!(shouldApply && current != null && best.threshold < current);
+
+  const rollbackInfo = rollbackActive
+    ? {
+      attempted: true,
+      applied: isRollback,
+      recentPassRate: Number(currentPassRate.toFixed(4)),
+      window: recent.length,
+      floor: Number(floor.toFixed(2)),
+    }
+    : null;
+
+  let message;
+  if (shouldApply) {
+    const dir = isRollback ? '回落' : (current != null ? '上调' : '设定');
+    message = `建议把阈值从 ${current ?? '(未设置)'} ${dir}到 ${best.threshold}：` +
+      `该阈值下门禁与审核的一致率 ${(best.agreement * 100).toFixed(1)}%，` +
+      `误放行率 ${(best.falsePassRate * 100).toFixed(1)}%。` +
+      (rollbackActive
+        ? `（近期 ${recent.length} 个任务通过率仅 ${(currentPassRate * 100).toFixed(0)}%，判定为长期过低触发回落，单次上限 ${(maxRollback * 100).toFixed(0)}pp）`
+        : '');
+  } else if (rollbackActive) {
+    // 回落触发了但没能落地，必须说清是哪种拦下来的 —— 这两种情况的后续动作完全不同：
+    //   · 差异不足      → 阈值已接近下限，慢慢降或人工定
+    //   · 精度约束拦住  → 样本里低分任务审核也判不合格，降阈值只会放行烂货，
+    //                     该改的是生成质量或门禁判据口径，不是阈值
+    const chosen = best?.threshold ?? current;
+    const sameAsCurrent = chosen == null || Math.abs(chosen - (current ?? 0)) < 0.005;
+    if (sameAsCurrent) {
+      message = `近期通过率仅 ${(currentPassRate * 100).toFixed(0)}%（${recent.length} 个任务），` +
+        `但回落区间内没有更低的阈值能满足「误放行率 ≤ ${(maxFalsePass * 100).toFixed(0)}%」——` +
+        `说明这些低分交付物审核也判不合格，降阈值只会放行不合格品。` +
+        `该修的是生成质量或门禁判据口径，不能靠降阈值解决。`;
+    } else {
+      message = `近期通过率仅 ${(currentPassRate * 100).toFixed(0)}%（${recent.length} 个任务），` +
+        `回落目标 ${chosen} 与当前 ${current} 差异不足 ${(minDelta * 100).toFixed(0)}pp，保持不动。`;
+    }
+  } else {
+    message = `当前阈值 ${current} 已接近最优（最佳 ${best?.threshold}，差异 ${delta === null ? '—' : (delta * 100).toFixed(1) + 'pp'} 小于 ${(minDelta * 100).toFixed(0)}pp），不建议调整。`;
+  }
 
   return {
     ...base,
@@ -331,9 +451,9 @@ export function calibrateByReviewVerdict(samples, options = {}) {
     currentPoint,
     delta,
     applied: shouldApply,
-    message: shouldApply
-      ? `建议把阈值从 ${current ?? '(未设置)'} 调整为 ${best.threshold}：该阈值下门禁与审核的一致率 ${(best.agreement * 100).toFixed(1)}%，误放行率 ${(best.falsePassRate * 100).toFixed(1)}%。`
-      : `当前阈值 ${current} 已接近最优（最佳 ${best?.threshold}，差异 ${delta === null ? '—' : (delta * 100).toFixed(1) + 'pp'} 小于 ${(minDelta * 100).toFixed(0)}pp），不建议调整。`,
+    rollback: rollbackInfo,
+    recentPassRate: currentPassRate === null ? null : Number(currentPassRate.toFixed(4)),
+    message,
     curve,
   };
 }
