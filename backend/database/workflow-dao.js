@@ -4,6 +4,19 @@
  */
 
 import { query, getConnection } from './db.js';
+import { sanitizeUtf8, fitUtf8Bytes, TYPE_CAPACITY } from './text-safety.js';
+
+/**
+ * 写入 workflows.input 前的护栏。
+ *
+ * 该列在存量库里可能是 TEXT(64KB)：超限截断会切断汉字，抛
+ * ER_TRUNCATED_WRONG_VALUE_FOR_FIELD(1366)，报错不提长度，容易误判为字符集问题。
+ * 按 MEDIUMTEXT 容量截断，配合 18-fix-text-columns-to-mediumtext.sql 扩容。
+ */
+function safeInput(v) {
+  if (v == null) return v;
+  return fitUtf8Bytes(sanitizeUtf8(v), TYPE_CAPACITY.MEDIUMTEXT);
+}
 
 export async function createWorkflow(workflow) {
   await query(
@@ -13,7 +26,7 @@ export async function createWorkflow(workflow) {
     [
       workflow.id,
       workflow.userId || null,
-      workflow.input || '',
+      safeInput(workflow.input) || '',
       workflow.status || 'running',
       JSON.stringify(workflow.steps || []),
       workflow.currentStep || 0,
