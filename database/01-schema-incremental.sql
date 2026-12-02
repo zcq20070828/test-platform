@@ -287,7 +287,9 @@ CREATE TABLE IF NOT EXISTS `waiting_input_sessions` (
 CREATE TABLE IF NOT EXISTS `workflows` (
   `id` varchar(36) NOT NULL,
   `user_id` varchar(36) DEFAULT NULL,
-  `input` text DEFAULT NULL,
+  -- 2026-12-02: 原为 text(64KB)，工作流输入超限导致 ER_TRUNCATED_WRONG_VALUE_FOR_FIELD，
+  -- 与 00-schema-full.sql 保持一致改为 mediumtext。存量库见 18-fix-text-columns-to-mediumtext.sql
+  `input` mediumtext DEFAULT NULL,
   `status` enum('running','completed','failed','rejected','interactive') DEFAULT 'running',
   `steps` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL CHECK (json_valid(`steps`)),
   `current_step` int(11) DEFAULT 0,

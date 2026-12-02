@@ -4,7 +4,7 @@
  */
 
 import { query, getConnection } from './db.js';
-import { sanitizeUtf8, fitUtf8Bytes, SAFE_WRITE_BYTES } from './text-safety.js';
+import { sanitizeUtf8, fitUtf8Bytes, SAFE_WRITE_BYTES, TYPE_CAPACITY } from './text-safety.js';
 
 /**
  * 写库前的统一文本护栏: 先保证合法 UTF-8,再按列容量安全截断。
@@ -12,19 +12,20 @@ import { sanitizeUtf8, fitUtf8Bytes, SAFE_WRITE_BYTES } from './text-safety.js';
  * 背景: 20261004 UI/E2E 任务创建 500 的真实根因是 tasks.input 为 TEXT(64KB),
  * 上传用例文档后内容超限,MySQL 截断时把汉字从中间切断,抛出
  * ER_TRUNCATED_WRONG_VALUE_FOR_FIELD(1366)。该报错不提长度,极易误判为字符集问题。
- * 全库 TEXT 列已统一扩容为 MEDIUMTEXT(见 migrations/20261004_unify_text_columns_to_mediumtext.sql),
- * 此处再加一道按字节安全截断的兜底 —— 即使将来某列忘记扩容,也只会安静截断,
- * 不会让请求 500。
  *
- * 默认上限取 SAFE_WRITE_BYTES(8MB):除列容量外还受 max_allowed_packet(默认16MB)
- * 约束,取一半为 SQL 语句开销留余量,避免触发 ER_NET_PACKET_TOO_LARGE。
+ * 20261202 生产再次踩同一个坑,且暴露了本护栏的缺陷:**默认上限是 8MB 而非列容量**,
+ * 对仍是 TEXT(64KB) 的列等于没拦 —— 124KB 输入照样原样发下去,被 MySQL 拒绝。
+ * 现在调用方必须显式传目标列容量,实际生效值再与 SAFE_WRITE_BYTES 取小:
+ *   - 列容量保证不触发 1366/1406
+ *   - SAFE_WRITE_BYTES 保证不触发 ER_NET_PACKET_TOO_LARGE
  *
  * @param {*} v
- * @param {number} [maxBytes] 默认 SAFE_WRITE_BYTES;写入 LONGTEXT 列可传 TYPE_CAPACITY.LONGTEXT
+ * @param {number} maxBytes  目标列容量,传 TYPE_CAPACITY.*
  */
-function safeText(v, maxBytes = SAFE_WRITE_BYTES) {
+function safeText(v, maxBytes = TYPE_CAPACITY.MEDIUMTEXT) {
   if (v == null) return v;
-  return fitUtf8Bytes(sanitizeUtf8(v), maxBytes);
+  const effective = Math.min(maxBytes || SAFE_WRITE_BYTES, SAFE_WRITE_BYTES);
+  return fitUtf8Bytes(sanitizeUtf8(v), effective);
 }
 
 /**

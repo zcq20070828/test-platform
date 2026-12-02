@@ -4,6 +4,20 @@
  */
 
 import { query } from './db.js';
+import { sanitizeUtf8, fitUtf8Bytes, TYPE_CAPACITY } from './text-safety.js';
+
+/**
+ * 写入 conversation_history.content 前的护栏。
+ *
+ * 该列在存量库里可能是 TEXT(64KB)：超限时 MySQL 截断会切断汉字，
+ * 抛出 ER_TRUNCATED_WRONG_VALUE_FOR_FIELD(1366) —— 报错不提长度，
+ * 极易误判成字符集问题（2026-12-02 生产即因此丢了一整天对话历史）。
+ * 按 MEDIUMTEXT 容量截断，配合 18-fix-text-columns-to-mediumtext.sql 扩容。
+ */
+function safeContent(v) {
+  if (v == null) return v;
+  return fitUtf8Bytes(sanitizeUtf8(v), TYPE_CAPACITY.MEDIUMTEXT);
+}
 
 export async function loadHistory(userId, agentId, limit = 40, taskId = null) {
   // taskId 必传:chatHistory 按 taskId 隔离,避免同 agent 多任务上下文污染
@@ -58,7 +72,7 @@ export async function saveTurn(userId, agentId, role, content, turnIndex, taskId
   await query(
     `INSERT INTO conversation_history (user_id, agent_id, task_id, role, content, turn_index)
      VALUES (?, ?, ?, ?, ?, ?)`,
-    [userId, agentId, taskId, role, content, turnIndex]
+    [userId, agentId, taskId, role, safeContent(content), turnIndex]
   );
 }
 
