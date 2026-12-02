@@ -1482,6 +1482,105 @@ export function checkEndpointSuccessCodes(cases, ctx = {}) {
  * @param {Array} cases parseCaseTable 结果
  * @returns {{total:number, checked:number, violations:Array, overLimit:boolean}}
  */
+/**
+ * 用例输入里的字段名必须在原始需求中出现过（2026-12-01）
+ *
+ * 实测任务 397c42a1：58 条 DC 用例（占全量 29%）建在 `requirement` 这个字段上，
+ * 输入是 `requirement="abc..."`、关联需求是 `有效等价类 1<=len(requirement)<=3683`。
+ * 而原始需求里 **requirement 出现 0 次** —— 它是平台自己的 9dem 执行器
+ * `buildInputSpecFromTask` 造的占位字段名（把整份需求当字符串），
+ * 又因为 design-methods 的 isRealFieldName 漏了这道排除，直接进了确定性基线。
+ *
+ * 后果：三个审核员两轮都给 blocker 一票否决（47/48 分），
+ * 而用例门禁判「可用率 100%，达标」—— 因为门禁只看「每条能否执行」，
+ * 看不出「这个字段压根不存在」。这是两套口径的盲区，必须补在门禁侧。
+ *
+ * 判据刻意收窄，只抓「明显是字段名却不在原文」的：
+ *   · 只取 `name=` / `name:` 左侧的键，且键必须是 [a-zA-Z][a-zA-Z0-9_]{2,} 形式的裸标识符；
+ *   · 排除中文键、带引号的值、纯数字；
+ *   · 原文里以任何常见写法（驼峰拆分/下划线/连字符）出现过即算有依据；
+ *   · 超过 maxRatio（默认 0.5）或绝对数 ≥ 8 才判超限，避免少量命名扩展误杀。
+ *
+ * @param {Array} cases parseCaseTable 结果
+ * @param {string} original 原始需求文本
+ * @param {Object} [opts]
+ * @returns {{fieldNames:string[], invented:string[], ratio:number, hot:Array, overLimit:boolean, skipped?:string}}
+ */
+export function checkInventedFieldNames(cases, original, opts = {}) {
+  const list = Array.isArray(cases) ? cases : [];
+  const empty = { fieldNames: [], invented: [], ratio: 0, hot: [], overLimit: false };
+  if (!list.length) return { ...empty, skipped: 'no-cases' };
+  const src = String(original || '');
+  if (src.length < 200) return { ...empty, skipped: 'no-source' };
+  const maxRatio = Number(opts.maxRatio ?? 0.5);
+  const maxAbsolute = Number(opts.maxAbsolute ?? 8);
+
+  const srcLower = src.toLowerCase();
+  // 原文中的英文单词集合（含驼峰拆分与下划线变体），用于「出现过即算有依据」
+  const srcTokens = new Set();
+  for (const m of srcLower.matchAll(/[a-z][a-z0-9_]{2,}/g)) {
+    srcTokens.add(m[0]);
+    // camelCase / snake_case 拆分后的各段也算（clawUid → claw, uid）
+    for (const part of m[0].split(/[_\d]+/)) {
+      if (part.length >= 3) srcTokens.add(part);
+    }
+  }
+
+  // 统计所有用例里出现的字段名 → 引用该字段的用例编号
+  const usage = new Map();
+  const norm = (k) => String(k || '').toLowerCase();
+  for (const c of list) {
+    const blob = `${c.input || ''} ${c.steps || ''} ${c.precondition || ''}`;
+    for (const m of blob.matchAll(/([a-zA-Z][a-zA-Z0-9_]{2,})\s*[=:]\s*["']/g)) {
+      const name = m[1];
+      if (!usage.has(name)) usage.set(name, new Set());
+      usage.get(name).add(String(c.id || '').trim());
+    }
+  }
+  if (!usage.size) return { ...empty, skipped: 'no-field-assignments' };
+
+  const fieldNames = [...usage.keys()];
+  const invented = [];
+  for (const name of fieldNames) {
+    const low = norm(name);
+    if (srcTokens.has(low)) continue;
+    if (srcLower.includes(low)) continue;
+    // camelCase → 原文可能写成全大写常量或带连字符
+    if (srcLower.includes(low.replace(/([A-Z])/g, '-$1').toLowerCase())) continue;
+    if (isTestDataIdentifier(name)) continue;
+    invented.push(name);
+  }
+
+  // 热点字段：被大量用例引用的编造字段（最该整批删除的那类）
+  const hotThreshold = Number(opts.hotThreshold ?? 8);
+  const hot = invented
+    .map((name) => ({ name, cases: usage.get(name).size, sample: [...(usage.get(name) || [])].slice(0, 4) }))
+    .filter((x) => x.cases >= Math.min(5, hotThreshold))
+    .sort((a, b) => b.cases - a.cases)
+    .slice(0, 5);
+
+  const ratio = fieldNames.length ? invented.length / fieldNames.length : 0;
+  // 判定三档，任一成立即超限（2026-12-01）：
+  //   ① 编造字段数 ≥ maxAbsolute（绝对量够大，无论占比）；
+  //   ② 单个编造字段被 ≥ hotThreshold 条用例引用 —— 这是最危险的一类：
+  //      实测 397c42a1 只有 requirement 一个编造字段，但 58 条用例建在它上面
+  //      （占总量的 29%）。只看「编造字段个数 / 字段总数」会被稀释成 1/6≈17%，
+  //      判不出来。字段是"少数"但用例是"大批"的时候，危害由用例数决定。
+  //   ③ 占比超 maxRatio 且字段基数 ≥6（少量命名扩展不算）。
+  const hotHeavy = hot.some((x) => x.cases >= hotThreshold);
+  const overLimit = invented.length >= maxAbsolute
+    || hotHeavy
+    || (fieldNames.length >= 6 && ratio > maxRatio);
+
+  return {
+    fieldNames: fieldNames.slice(0, 20),
+    invented: invented.slice(0, 20),
+    ratio: Math.round(ratio * 1000) / 1000,
+    hot,
+    overLimit,
+  };
+}
+
 export function checkCaseDataConsistency(cases) {
   const list = Array.isArray(cases) ? cases : [];
   const empty = { total: 0, checked: 0, violations: [], overLimit: false };
@@ -2203,6 +2302,13 @@ export function checkDeliverable(text, options = {}) {
   const dataConsistency = checkCaseDataConsistency(cases);
   const dataConsistencyPass = !dataConsistency.overLimit;
 
+  // ⑬ 用例输入里的字段名必须在原文出现过（2026-12-01）
+  //    门禁原来只看「每条能否执行」，看不出「这个字段压根不存在」。
+  //    实测 397c42a1：58 条用例建在 requirement（原文 0 次）上，
+  //    门禁判 100% 达标、审核判 blocker 一票否决，两套口径直接打架。
+  const fieldNames = checkInventedFieldNames(cases, original);
+  const fieldNamesPass = !fieldNames.overLimit;
+
   // ⑦ 响应字段必须在需求契约内（2026-12-01）
   //
   // 传入 missingInSource：原始需求里明确标注「未定义」的字段予以豁免
@@ -2313,6 +2419,12 @@ export function checkDeliverable(text, options = {}) {
     dataConsistencyViolations: dataConsistency.violations,
     dataConsistencySamples: (dataConsistency.violations || []).slice(0, 6).map((v) => v.detail),
     dataConsistencyPass,
+    // 用例引用了原文没有的字段名（2026-12-01）
+    inventedFieldNames: fieldNames.invented,
+    inventedFieldRatio: fieldNames.ratio,
+    inventedFieldHot: fieldNames.hot,
+    inventedFieldSkipped: fieldNames.skipped || null,
+    fieldNamesPass,
     responseFieldChecked: responseFields.checked,
     responseFieldViolations: responseFields.violations,
     responseFieldSamples: (responseFields.violations || []).slice(0, 6).map((v) => v.detail),
@@ -2343,7 +2455,7 @@ export function checkDeliverable(text, options = {}) {
   const pass = usabilityPass && dimensionPass && quantityPass && inventionPass && constraintPass
     && declaredTotalPass && traceabilityPass && assertionPass && dbObjectPass && endpointCodePass
     && dataConsistencyPass && responseFieldPass && formatSelfPass && codeConsistencyPass
-    && boundaryDistinctPass && preflightPass && templateResiduePass;
+    && boundaryDistinctPass && preflightPass && templateResiduePass && fieldNamesPass;
 
   return {
     applicable: true,
@@ -2418,6 +2530,15 @@ function buildSummary({ total, usable, usabilityRate, byReason, minRate, dimensi
       fabLines.push(
         `${fabrication.unsupportedConstraints}/${fabrication.constraintRows} 条数值约束在需求中无依据`
         + `（占 ${(fabrication.constraintRatio * 100).toFixed(0)}%），且未说明为假设值`,
+      );
+    }
+    if (fabrication.fieldNamesPass === false) {
+      const hot = (fabrication.inventedFieldHot || [])
+        .map((h) => `${h.name}（${h.cases} 条）`).join('、');
+      fabLines.push(
+        `用例输入引用了需求中不存在的字段名 ${fabrication.inventedFieldNames.length} 个`
+        + `（占 ${(fabrication.inventedFieldRatio * 100).toFixed(0)}%）`
+        + (hot ? `，影响最大的：${hot}；这些字段在原始需求里一次都没出现，相关用例应整批删除或改到真实字段上` : ''),
       );
     }
   }
