@@ -96,6 +96,30 @@ export function inspectAssertion(expected) {
   const text = String(expected || '').trim();
   if (!text) return { verifiable: false, assertionType: null, reason: '预期结果为空' };
 
+  /**
+   * 二义判据不是强证据（2026-12-02 修）
+   *
+   * 「返回 HTTP 200 或业务成功码」里有状态码字样，按下面的 hasStrongEvidence
+   * 会被当成客观判据直接放行。但它是**二选一** —— 执行者不知道按哪个验收，
+   * 与「正常处理」这种弱断言在可判定性上是一回事。
+   *
+   * 实测任务 3aecc61b：109 条 DC 基线用例的预期全是这个句式
+   * （系统自己的 strengthenAssertion 补出来的），门禁判「可用率 100%」，
+   * 而审核判 5 个 assertion major（「无文案/字段值/状态码，不可判定」）。
+   * 两边口径打架，用户看到的就是「门禁说 100% 达标、审核却一直不通过」。
+   *
+   * 所以：先把二义片段从文本里剔掉，再看剩下的还有没有强证据。
+   * 只有二义判据、没有其它客观判据 → 判弱断言。
+   */
+  const ambiguityIssues = inspectAssertionAmbiguity(text).issues;
+  if (ambiguityIssues.length) {
+    return {
+      verifiable: false,
+      assertionType: null,
+      reason: `断言口径不唯一：${ambiguityIssues[0]}`,
+    };
+  }
+
   // 命中弱模式时，只有当句中有「强证据」才豁免。
   //
   // 强证据 = 状态码 / 引号原文 / 数值判据。
@@ -139,6 +163,24 @@ const PLACEHOLDER_PATTERNS = [
   { re: /\d+\s*位(?:字符|数字|号码)|（\d+位）|\(\d+位\)/, tag: 'lengthWords' },
   { re: /^(?:xxx+|XXX+|abc123|test123|test123456|123456789)$/i, tag: 'dummyToken' },
   { re: /\.{4,}|…{2,}/, tag: 'ellipsis' },
+];
+
+/**
+ * 占位前置条件 / 占位步骤（2026-12-02）
+ *
+ * 9dem 基线用例把「系统已部署且可访问对应功能」写死成前置条件，
+ * 步骤统一为「准备前置条件 → 按输入数据构造条件 → 执行该操作 → 核对结果」。
+ * 这类文本对执行者等于什么都没说：不知道要准备什么数据、调哪个接口、
+ * 用什么账号。审核每次都会判 placeholder major。
+ *
+ * 实测任务 3aecc61b：109 条 DC 基线用例里 76 条含这类占位，
+ * 而门禁判「可用率 100.0%（230/230）」—— 前置条件列从来没被检查过。
+ */
+const PLACEHOLDER_PRECONDITION = [
+  { re: /系统已部署且(?:可访问|功能可访问)(?:对应功能)?/, tag: 'deployedOnly' },
+  { re: /^(?:无|无特殊要求|按需求准备|略|同上|同前)$/i, tag: 'emptyish' },
+  { re: /按输入数据构造条件/, tag: 'circularSteps' },
+  { re: /执行该操作并记录(?:接口)?响应体与时序/, tag: 'genericSteps' },
 ];
 
 /** 常见字段语义 → 真实示例值（用于自动修复） */
@@ -542,6 +584,32 @@ export function inspectCase(c, ctx = {}) {
     } else if (!hasVerb) {
       reasons.push('badSteps');
       details.push('步骤中没有可执行动作');
+    }
+    // 5b) 占位步骤：形式上有序号、有动作词，但对执行者等于没说
+    //
+    // 「1. 准备前置条件：系统已部署 2. 按输入数据构造条件 3. 执行该操作…」
+    // 序号和动词都齐（prepare/execute），hasOrder+hasVerb 全过，
+    // 却完全没告诉执行者要准备什么数据、调哪个接口。审核判 placeholder major。
+    const stepPlaceholder = PLACEHOLDER_PRECONDITION.find(
+      (p) => (p.tag === 'circularSteps' || p.tag === 'genericSteps') && p.re.test(steps),
+    );
+    if (stepPlaceholder) {
+      reasons.push('placeholderSteps');
+      details.push(`步骤是模板占位（「${stepPlaceholder.re.source.slice(0, 24)}…」），未说明具体操作对象与数据`);
+    }
+  }
+
+  // 5c) 占位前置条件
+  //
+  // 实测任务 3aecc61b：109 条 DC 基线用例里 76 条前置条件全是
+  // 「系统已部署且可访问对应功能」—— 这一列从来没被任何检查看过。
+  const pre = String(c.precondition || '');
+  if (pre) {
+    const prePlaceholder = PLACEHOLDER_PRECONDITION.find((p) => p.tag !== 'circularSteps'
+      && p.tag !== 'genericSteps' && p.re.test(pre));
+    if (prePlaceholder) {
+      reasons.push('placeholderPrecondition');
+      details.push(`前置条件是套话（「${pre.trim().slice(0, 20)}」），未说明需要哪些数据/账号/环境`);
     }
   }
 
@@ -1293,10 +1361,44 @@ export function inspectAssertionAmbiguity(expected, ctx = {}) {
   }
 
   // ② 多选式 / 集合式：无法唯一判定
-  // 注意不再匹配「或业务失败码」——自动补强的文案已改成可判定写法，
-  // 留着这条会把合法表述误判（见 strengthenAssertion 的 failHint 注释）。
+  //
+  // 「A 或 B」的判定口径不唯一 —— 执行者不知道按哪个验收。
+  // 实测任务 3aecc61b：109 条 DC 基线用例的预期统一是
+  //   「正常接受并处理（可判定：返回 HTTP 200 或业务成功码；…）」
+  //   「拒绝并提示格式要求（可判定：返回 HTTP 4xx 或返回业务失败码，…）」
+  // 两条都是二选一，审核判 assertion major（「无文案/字段值/状态码，不可判定」）。
+  // 原正则只认「4xx 或 5xx」「返回 123 或 456」这类数字相邻写法，
+  // 抓不到「HTTP 200 或业务成功码」——而它正是系统自己补强出来的句式。
   if (/\b4\d{2}\s*或\s*\d|返回\s*\d{3}\s*或\s*\d{3}|成功或错误状态/.test(e)) {
     issues.push('多选式断言（A 或 B），无法唯一判定');
+  }
+  // HTTP 状态码与业务码用「或」并列 → 两者都不唯一
+  // 注意 [1-5]\d{2} 抓不到「4xx」，而系统补强文案里正好用了 4xx 这种区间写法
+  const HTTP_OR_CODE = /\b(?:HTTP\s*)?(?:[1-5]\d{2}|[1-5]xx)\b[\s\S]{0,16}?或[\s\S]{0,16}?(?:业务)?(?:成功码|失败码|错误码|返回码|状态码)/;
+  const CODE_OR_HTTP = /(?:成功码|失败码|错误码|返回码|状态码)[\s\S]{0,16}?或[\s\S]{0,16}?\b(?:HTTP\s*)?(?:[1-5]\d{2}|[1-5]xx)\b/;
+  if (HTTP_OR_CODE.test(e) || CODE_OR_HTTP.test(e)) {
+    issues.push('HTTP 状态码与业务码以「或」并列（如「返回 HTTP 200 或业务成功码」），执行者无法确定按哪个验收');
+  }
+  // 「4xx」这类状态码区间：只有在**本身构不成唯一判据**时才算多选。
+  //
+  // 判定口径（2026-12-02 二次修正）：
+  //   · 需求没给业务码体系时，HTTP 语义（2xx/4xx）是**唯一可用**的判据，
+  //     必须放行 —— 否则「无码体系」的需求永远无法产出合格断言；
+  //   · 同一句里出现**两个不同区间**（如「4xx 或 5xx」）→ 真的二选一，判弱；
+  //   · 区间与业务码并列（已在上面 HTTP_OR_CODE 覆盖）→ 判弱；
+  //   · 被否定的区间（「不返回 5xx」）是排除条件，不算期望值。
+  const NEG = /(?:不|不得|不应|不能|禁止|避免|无)\s*(?:返回|出现|产生)?\s*(?:HTTP\s*)?$/i;
+  const regions = new Set();
+  for (const m of e.matchAll(/\b(?:HTTP\s*)?([1-5]xx)\b/gi)) {
+    const before = e.slice(Math.max(0, m.index - 10), m.index);
+    if (NEG.test(before)) continue;
+    regions.add(m[1].toLowerCase());
+  }
+  if (regions.size >= 2) {
+    issues.push(`状态码区间多选（${[...regions].join(' / ')}），未落到唯一码值`);
+  }
+  if (/\b(?:HTTP\s*)?4\d{2}\s*[~～-]\s*5?\d{2}\b/.test(e)) {
+    issues.push('状态码以数值区间给出，未落到唯一码值');
   }
   if (/码值全集|∈\s*\{|属于码值/.test(e)) {
     issues.push('集合式断言（∈ 码值全集），无法唯一判定');
@@ -2962,6 +3064,11 @@ export function buildSurgicalRepairPrompt(report, options = {}) {
     // 模板残留是「预期结果/执行步骤里混进了别的业务域的模板词」，
     // 这两列都在外科式修复的改动范围内（2026-12-01）。
     if (c.reasons.includes('templateResidue')) needs.push('预期结果');
+    // 占位前置/步骤（2026-12-02）：外科式修复只返回「预期结果」「执行步骤」两列，
+    // 前置条件不在补丁表里 —— 所以占位步骤能修（让模型写出具体操作对象与数据），
+    // 占位前置只能靠「换掉这句套话」间接改善，提示词里会明确要求。
+    if (c.reasons.includes('placeholderSteps')) needs.push('执行步骤');
+    if (c.reasons.includes('placeholderPrecondition')) needs.push('执行步骤+前置条件');
     return `| ${c.id} | ${ref.name || ''} | ${ref.dimension || ''} | ${ref.layer || ''} | ${ref.expected || ''} | ${ref.steps || ''} | ${needs.join('+')} |`;
   });
 

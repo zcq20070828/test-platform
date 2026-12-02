@@ -248,8 +248,10 @@ t('design.cases 由系统确定性落地（模型抄不完）', () => {
 
 t('基线用例落地时做确定性补强（否则可用率暴跌）', () => {
   assert.ok(/function strengthenAssertion/.test(SERVER), '缺少断言补强函数');
-  const fn = SERVER.slice(SERVER.indexOf('function buildDesignCasesMarkdown'));
-  const body = fn.slice(0, 4000);
+  const start = SERVER.indexOf('function buildDesignCasesMarkdown');
+  // 用语义结束标记而不是固定字符数（2026-12-02 新增前置条件派生，把后半段推出窗口）
+  const end = SERVER.indexOf('\nfunction buildDimensionCasesMarkdown', start);
+  const body = SERVER.slice(start, end > start ? end : start + 9000);
   assert.ok(/repairPlaceholderInput\(input, rowCtx\)/.test(body), '落地时未修复占位输入');
   assert.ok(/strengthenAssertion\(expected/.test(body), '落地时未补强预期结果');
   assert.ok(/if \(!steps\)/.test(body), '落地时未补执行步骤');

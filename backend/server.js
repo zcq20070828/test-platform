@@ -14085,15 +14085,30 @@ function strengthenAssertion(expected, c, rowCtx, reqCtx = null) {
   const isBoundary = layer === '边界' || /边界|min|max|超长|过短/.test(ctx);
 
   // 拒绝类：断言「明确失败 + 不产生副作用」
+  //
+  // ⚠ 判据必须唯一可判（2026-12-02 修）
+  //
+  // 原来三处补强都写成「返回 HTTP 4xx 或 resultcode≠103000」这种**二选一**：
+  // 执行者不知道到底该按 HTTP 状态码验收，还是按业务码验收。
+  // 实测任务 3aecc61b：109 条 DC 基线用例的预期全是这个句式，
+  // 审核判 5 个 assertion major（「无文案/字段值/状态码，不可判定」），
+  // 而门禁因为句中有状态码字样把它们全放行（可用率报 100%）。
+  //
+  // 现在按「有没有业务码可用」二选一，但**只用一种判据**：
+  //   · 需求给了码体系 → 只断言业务码（HTTP 状态码不再并列）
+  //   · 需求没给码体系 → 只断言 HTTP 语义（4xx/5xx），不硬凑业务码
   if (isReject) {
-    return `${e}（可判定：返回 HTTP 4xx 或${failHint}；响应含明确的错误提示且与需求文案一致；不写入脏数据、不返回 5xx）`;
+    const rejectHint = success && success.code
+      ? `${failHint}`
+      : '返回 4xx 状态码，响应体含错误描述';
+    return `${e}（可判定：${rejectHint}；响应含明确的错误提示；不写入脏数据、不返回 5xx）`;
   }
-  // 边界类：断言「边界值被正确处理」
+  // 边界类 / 正常类：同样只用一种判据
+  const okHint = success && success.code ? successHint : '返回 2xx 状态码';
   if (isBoundary) {
-    return `${e}（可判定：返回 HTTP 200 或${successHint}；响应中相关字段值与输入边界一致；无 5xx 与超时）`;
+    return `${e}（可判定：${okHint}；响应中该字段取值与输入边界一致、无 5xx）`;
   }
-  // 正常类：断言「成功 + 关键字段可见」
-  return `${e}（可判定：返回 HTTP 200 或${successHint}；响应包含该操作对应的业务字段且值符合预期；页面/接口无异常报错）`;
+  return `${e}（可判定：${okHint}；响应包含该操作对应的业务字段且值符合预期、无异常报错）`;
 }
 
 /**
@@ -14262,15 +14277,53 @@ function buildDesignCasesMarkdown(text, designCases, stats, reqCtx = null) {
     let steps = String(c.steps || '').trim();
     // 用例自身的文本（名字 + 输入 + 关联需求）用于定位它测的是哪个接口
     const caseText = `${c.name || ''} ${input || ''} ${c.trace || ''}`;
+    /**
+     * 前置条件必须是「具体要准备什么」，不能是「系统已部署」这种套话（2026-12-02）
+     *
+     * 基线生成器原来把 `系统已部署且功能可访问` 写死成前置条件并拼进步骤，
+     * 结果 109 条 DC 用例里 76 条是同一句套话。执行者不知道要准备什么账号、
+     * 什么数据、什么环境状态。审核每轮都判 placeholder major，
+     * 而门禁当时压根不检查前置条件列（可用率仍报 100%）。
+     *
+     * 现在按「这条用例在测什么」派生前置条件：
+     *   · 字段类（等价类/边界值）→ 说明该字段所在接口已就绪 + 该字段当前的合法基线值
+     *   · 状态类（状态迁移）→ 说明当前处于哪个状态
+     *   · 场景类 → 说明起始条件
+     * 拿不到具体信息时给「可执行的最小前置」（已登录的有效会话/已配置的测试数据），
+     * 而不是「系统已部署」这种任何用例都能套的空话。
+     */
+    const derivePrecondition = () => {
+      const raw = String(c.precondition || '').trim();
+      const isBoilerplate = !raw || /系统已部署且(?:可访问|功能可访问)|^无$/.test(raw);
+      if (!isBoilerplate) return raw;
+      // 字段类：点名被测字段，并给出该字段的合法基线值
+      const fieldMatch = String(c.name || '').match(/^(?:等价类|边界值)-([\w\u4e00-\u9fa5]+)-/);
+      if (fieldMatch) {
+        const f = fieldMatch[1];
+        return `被测接口已部署且可访问；已准备 ${f} 的合法基线数据（本例在其基础上改动 ${f}）`;
+      }
+      // 状态迁移类：点名迁出状态
+      const fromMatch = String(c.input || c.name || '').match(/从\s*[「"']?([\w\u4e00-\u9fa5]{1,12})[」"']?\s*(?:迁移|到)/);
+      if (fromMatch) return `系统处于「${fromMatch[1]}」状态，且该状态可触发本例事件`;
+      const ep = (c.endpoint && (c.endpoint.path || c.endpoint.name)) || '';
+      if (ep) return `接口 ${ep} 已部署且可访问；已准备该接口要求的合法入参与鉴权材料`;
+      return '存在已登录的有效会话；已准备本例所需的测试数据与可访问的被测页面/接口';
+    };
+    const precondition = derivePrecondition();
     if (!steps) {
-      steps = `1. 准备前置条件：${String(c.precondition || '系统已部署且功能可访问').replace(/\n/g, ' ')}\n2. 按输入数据构造条件：${input || '按用例名称描述的场景构造'}\n3. ${callHint(caseText, c.endpoint)}\n4. 核对实际结果是否满足下方预期结果`;
-    } else if (/触发对应操作/.test(steps)) {
-      steps = steps.replace(/触发对应操作并观察接口响应与页面反馈/g, callHint(caseText, c.endpoint));
+      steps = `1. 按前置条件准备测试数据与登录态\n2. 构造输入：${input || '按用例名称描述的场景'}\n3. ${callHint(caseText, c.endpoint)}\n4. 核对实际结果是否满足下方预期结果`;
+    } else {
+      if (/触发对应操作/.test(steps)) {
+        steps = steps.replace(/触发对应操作并观察接口响应与页面反馈/g, callHint(caseText, c.endpoint));
+      }
+      // 已有步骤里夹着套话前置时一并替换（生成器写死在步骤第 1 步的情形）
+      steps = steps.replace(/准备前置条件：系统已部署且[^<\n]*/g, '按前置条件准备测试数据与登录态')
+        .replace(/按输入数据构造条件：按用例名称描述的场景构造/g, '构造输入：按用例名称描述的场景');
     }
     let expected = String(c.expected || '').trim();
     expected = strengthenAssertion(expected, c, rowCtx, reqCtx);
 
-    rows.push({ ...c, _id: id, input, steps, expected });
+    rows.push({ ...c, _id: id, input, steps, expected, precondition });
   }
   if (!rows.length) return { text, added: 0, duplicate };
 
