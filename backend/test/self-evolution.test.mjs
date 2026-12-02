@@ -328,7 +328,12 @@ t('定时进化已注册（闭环能自己转起来）', () => {
   assert.ok(/evolveTick/.test(SERVER), '没有定时进化');
   const idx = SERVER.indexOf('const evolveTick = async ()');
   assert.ok(idx > 0, '找不到 evolveTick 定义');
-  const block = SERVER.slice(idx, idx + 3000);
+  // 用语义结束标记而不是固定字符数：这个函数里夹着经验进化 + 阈值校准
+  // 两条链路，每加一项逻辑（如 2026-12-01 的阈值回落与逃生通道）都会把
+  // setInterval 推出固定窗口，导致假失败。
+  const end = SERVER.indexOf('setInterval(evolveTick', idx);
+  assert.ok(end > idx, '没有注册定时器');
+  const block = SERVER.slice(idx, end + 120);
   assert.ok(/setInterval\(evolveTick/.test(block), '没有注册定时器');
   assert.ok(/30 \* 60 \* 1000/.test(block), '不是 30 分钟一次');
 });

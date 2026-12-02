@@ -85,13 +85,33 @@ t('通过率长期过低（<30%）时触发回落', () => {
   assert.ok(recentPass >= 0.3, `回落到 ${r.recommended} 后通过率仅 ${(recentPass * 100).toFixed(0)}%，没解决问题`);
 });
 
-t('单次回落不超过 15pp（避免一次跳到底）', () => {
-  // 极端：全部 0.60，若允许，算法会想降到 0.60
-  const rates = Array.from({ length: 20 }, () => 0.60);
+t('常规回落单次不超过 15pp（避免一次跳到底）', () => {
+  // 常规回落（审核多数通过、有阈值能满足精度）：降幅受 15pp 上限约束
+  const rates = [0.92, 0.91, 0.90, 0.89, 0.88, 0.87, 0.86, 0.85, 0.84, 0.83,
+    0.82, 0.81, 0.80, 0.78, 0.76, 0.75, 0.73, 0.70, 0.68, 0.65];
   const r = calibrateByReviewVerdict(mk(rates), { currentThreshold: 0.95 });
+  assert.ok(!r.emergency, '这个场景不该触发逃生通道');
   assert.ok(r.recommended >= 0.80,
-    `单次回落应 ≥0.80（0.95-0.15），实际 ${r.recommended}`);
-  if (r.rollback) assert.ok(r.rollback.floor >= 0.80, `下限应为 0.80，实际 ${r.rollback.floor}`);
+    `常规回落应 ≥0.80（0.95-0.15），实际 ${r.recommended}`);
+  assert.ok(r.rollback.floor >= 0.80, `下限应为 0.80，实际 ${r.rollback.floor}`);
+});
+
+t('门禁完全堵死时走逃生通道（否则阈值永久卡死）', () => {
+  // 关键回归：门禁 0% 通过时，当前阈值自身的误放行率恒为 0
+  // （分母为空），所以「零通过」的阈值在精度上永远合格 ——
+  // 如果候选里不排除 passCount=0 的阈值，逃生通道永不触发，阈值永久卡死。
+  const rates = Array.from({ length: 20 }, (_, i) => 0.65 + (i % 10) * 0.03);
+  const samples = rates.map((u, i) => ({ usability: Number(u.toFixed(2)), reviewVerdict: i < 17 ? 'passed' : 'failed' }));
+  const r = calibrateByReviewVerdict(samples, { currentThreshold: 0.95 });
+  assert.ok(r.recentPassRate === 0, `近期通过率应为 0，实际 ${r.recentPassRate}`);
+  assert.ok(r.emergency, '门禁完全堵死时应触发逃生通道');
+  assert.ok(r.emergency.relaxedMaxFalsePassRate > 0.25, '逃生通道应放宽精度容忍线');
+  assert.ok(r.applied && r.recommended < 0.95, `应实际回落，实际 ${r.recommended}`);
+  // 逃生通道的选择口径是「优先质量」：不能为了放行而选一个误放行 50% 的阈值
+  assert.ok(r.best.falsePassRate <= r.emergency.relaxedMaxFalsePassRate,
+    `误放行率 ${(r.best.falsePassRate * 100).toFixed(0)}% 超了放宽后的容忍线`);
+  // 必须留痕：事后要能复查这批放行
+  assert.ok(/复查/.test(r.message), '逃生通道没有提示复查');
 });
 
 t('审核也判不合格时不得回落（降阈值也放不出好东西）', () => {

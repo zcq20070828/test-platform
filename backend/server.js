@@ -23561,21 +23561,26 @@ async function start() {
         if (cal.status === 'ok' && cal.applied && cal.recommended != null) {
           const previous = CASE_QUALITY_MIN_RATE;
           const isRollback = cal.recommended < previous;
+          // 逃生通道（门禁 100% 堵死时临时放宽精度容忍线）单独记 source，便于事后复查
+          const isEmergency = !!(isRollback && cal.emergency);
+          const source = isEmergency ? 'emergency_unblock' : (isRollback ? 'auto_rollback' : 'auto_review');
           await caseFeedbackDAO.saveGateThreshold(cal.recommended, isRollback ? 'auto:rollback' : 'auto:evolve');
           await experienceDAO.saveThresholdChange({
             threshold: cal.recommended,
             previous,
             sampleTasks: cal.sampleCount,
             agreement: cal.best?.agreement ?? null,
-            source: isRollback ? 'auto_rollback' : 'auto_review',
-            detail: isRollback
-              ? `长期通过率过低触发回落；近期 ${cal.rollback?.window ?? 0} 个任务通过率 ${((cal.rollback?.recentPassRate ?? 0) * 100).toFixed(0)}%（下限 ${(cal.rollback?.floor ?? 0).toFixed(2)}）；误放行率 ${((cal.best?.falsePassRate || 0) * 100).toFixed(1)}%`
-              : `定时自动校准；误放行率 ${((cal.best?.falsePassRate || 0) * 100).toFixed(1)}%`,
+            source,
+            detail: isEmergency
+              ? `${cal.emergency.note}；误放行率 ${((cal.best?.falsePassRate || 0) * 100).toFixed(1)}%（容忍线放宽到 ${((cal.emergency.relaxedMaxFalsePassRate || 0) * 100).toFixed(0)}%）`
+              : isRollback
+                ? `长期通过率过低触发回落；近期 ${cal.rollback?.window ?? 0} 个任务通过率 ${((cal.rollback?.recentPassRate ?? 0) * 100).toFixed(0)}%（下限 ${(cal.rollback?.floor ?? 0).toFixed(2)}）；误放行率 ${((cal.best?.falsePassRate || 0) * 100).toFixed(1)}%`
+                : `定时自动校准；误放行率 ${((cal.best?.falsePassRate || 0) * 100).toFixed(1)}%`,
           });
           CASE_QUALITY_MIN_RATE = cal.recommended;
           CASE_QUALITY_MIN_RATE_SOURCE = 'system_config';
           console.log(
-            `[Threshold] 定时${isRollback ? '回落' : '自动校准'}：${previous} → ${cal.recommended}` +
+            `[Threshold] 定时${isEmergency ? '逃生解堵' : (isRollback ? '回落' : '自动校准')}：${previous} → ${cal.recommended}` +
             `（一致率 ${((cal.best?.agreement || 0) * 100).toFixed(1)}%，` +
             `近期通过率 ${cal.recentPassRate === null ? '—' : (cal.recentPassRate * 100).toFixed(0) + '%'}）`
           );

@@ -342,7 +342,61 @@ export function calibrateByReviewVerdict(samples, options = {}) {
     : (current ?? 0);
   const thresholdOk = (c) => current == null || c.threshold >= floor - 0.0001;
 
-  const viable = curve.filter((c) => c.falsePassRate <= maxFalsePass && thresholdOk(c));
+  /**
+   * 候选阈值必须「真的能放行至少一个任务」（passCount > 0）
+   *
+   * 这不是优化，是正确性要求：**没有任务通过时误放行率恒为 0**
+   * （分母为空），所以「零通过」的阈值在精度上永远合格。
+   * 实测踩到的后果：门禁彻底堵死（近期通过率 0%）时，当前阈值本身就满足
+   * 「误放行率 ≤ 25%」，viable 非空 → 逃生通道永不触发 → 阈值永久卡死。
+   * 一个放不出任何东西的阈值，不能算「合格的阈值」。
+   */
+  let viable = curve.filter((c) => c.passCount > 0 && c.falsePassRate <= maxFalsePass && thresholdOk(c));
+
+  /**
+   * 「完全堵死」的逃生通道（2026-12-01）
+   *
+   * 场景：重新生成的交付物整体水平下了一个台阶（换了模型/改了生成策略/需求更难），
+   * 每个任务都过不了当前阈值。此时如果还强守「误放行率 ≤ 25%」，
+   * 会因为「所有样本都低分、审核也只给一部分通过」而没有候选阈值 —— 门禁 100% 堵死，
+   * 平台对外表现为「所有用例任务都失败」，比放行几条不完美交付物严重得多。
+   *
+   * 判定条件刻意收得很窄，只有三个同时成立才走这条：
+   *   ㈠ 回落通道已开（allowRollback + 近期通过率 < minRecentPassRate）
+   *   ㈡ 当前阈值下**一个都没通过**（recent 通过率为 0，不是「偏低」而是「全灭」）
+   *   ㈢ 强守精度时找不到任何候选（viable 为空）
+   * 触发后放宽精度容忍线（最多放到 50%），但仍然：
+   *   · 受 maxRollback 约束（单次仍不超 15pp）
+   *   · 取能放行**最多**的门槛里最高的那个（少放一点是一点）
+   * 并在返回值里标记 emergency=true，让调用方记不同 source，事后可复查。
+   */
+  let emergency = null;
+  if (!viable.length && rollbackActive && currentPassRate === 0) {
+    // 逃生通道同时放宽两件事：
+    //   · 精度容忍线（最多 50%）—— 否则「低分任务审核也判不合格」会否决一切；
+    //   · 回落幅度（最多 30pp）—— 若整体水平掉了一个档（如 0.95→0.65 区间），
+    //     15pp 只够降到 0.80，仍然一个都放不出去，通道等于没开。
+    // 但仍有硬底线：不低于 0.6（低于这个数「可用率」已失去意义），
+    // 且取「能放行最多的门槛里最高的那个」。
+    const relaxedMax = Math.min(0.5, maxFalsePass * 2);
+    const emergencyFloor = Math.max(0.6, (current ?? 0) - Math.max(maxRollback, 0.3));
+    const relaxed = curve.filter(
+      (c) => c.falsePassRate <= relaxedMax && c.threshold >= emergencyFloor - 0.0001 && c.passCount > 0,
+    );
+    if (relaxed.length) {
+      viable = relaxed;
+      emergency = {
+        reason: 'gate-total-blockage',
+        relaxedMaxFalsePassRate: Number(relaxedMax.toFixed(2)),
+        emergencyFloor: Number(emergencyFloor.toFixed(2)),
+        note: `当前阈值下近期 ${recent.length} 个任务全部未通过门禁，强守误放行率 ${(maxFalsePass * 100).toFixed(0)}% 会导致门禁 100% 堵死。已放宽到 ${(relaxedMax * 100).toFixed(0)}%、最大降幅放到 ${(Math.max(maxRollback, 0.3) * 100).toFixed(0)}pp 以恢复交付，请在阈值历史里复查这批放行的实际质量。`,
+      };
+      console.warn(
+        `[Threshold] ⚠ 门禁完全堵死（近期 ${recent.length} 个任务通过率 0%），启用逃生通道：` +
+        `误放行容忍线放宽到 ${(relaxedMax * 100).toFixed(0)}%、降幅上限 ${(Math.max(maxRollback, 0.3) * 100).toFixed(0)}pp`
+      );
+    }
+  }
 
   if (!viable.length) {
     const rollbackInfo = rollbackActive
@@ -386,7 +440,16 @@ export function calibrateByReviewVerdict(samples, options = {}) {
     : 0);
 
   let best;
-  if (rollbackActive) {
+  if (emergency) {
+    // 逃生通道的选择口径不同于回落：此时精度已经被主动放宽，
+    // 必须「优先保住质量、其次恢复交付」，否则会出现
+    // 「降到 0.86、误放行率 50%」这种为了放行一半烂货而降阈值的荒唐结果。
+    // 排序：误放行率最低 → 通过率最高 → 阈值最高（同等条件下少降一点）
+    best = [...viable].sort((a, b) =>
+      (a.falsePassRate - b.falsePassRate)
+      || (passRateAt(b.threshold) - passRateAt(a.threshold))
+      || (b.threshold - a.threshold))[0];
+  } else if (rollbackActive) {
     const canRecover = viable.filter((c) => passRateAt(c.threshold) >= recoverTarget);
     if (canRecover.length) {
       best = [...canRecover].sort((a, b) => b.threshold - a.threshold)[0];
@@ -423,6 +486,11 @@ export function calibrateByReviewVerdict(samples, options = {}) {
       (rollbackActive
         ? `（近期 ${recent.length} 个任务通过率仅 ${(currentPassRate * 100).toFixed(0)}%，判定为长期过低触发回落，单次上限 ${(maxRollback * 100).toFixed(0)}pp）`
         : '');
+    if (emergency) message += `\n⚠ ${emergency.note}`;
+    if (emergency) {
+      const drop = current != null ? ((current - best.threshold) * 100).toFixed(0) : null;
+      if (drop) message += `\n（降幅 ${drop}pp，超过常规单次上限 ${(maxRollback * 100).toFixed(0)}pp：这是逃生通道的放宽，请在一周内复查本批放行交付物的实际可用率，若仍不达标应改生成质量而不是继续降阈值）`;
+    }
   } else if (rollbackActive) {
     // 回落触发了但没能落地，必须说清是哪种拦下来的 —— 这两种情况的后续动作完全不同：
     //   · 差异不足      → 阈值已接近下限，慢慢降或人工定
@@ -452,6 +520,8 @@ export function calibrateByReviewVerdict(samples, options = {}) {
     delta,
     applied: shouldApply,
     rollback: rollbackInfo,
+    // 逃生通道标记：非空说明本次判定放宽了精度容忍线，调用方应记不同 source 并复查
+    emergency,
     recentPassRate: currentPassRate === null ? null : Number(currentPassRate.toFixed(4)),
     message,
     curve,
