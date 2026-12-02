@@ -13812,6 +13812,67 @@ function buildApiTestCaseRows(apis, existingText = '', reqCtx = null) {
  * 实测任务 2edd19c4 出现「正文统计 240 / 接口章合计 285 / 系统检查 294」三处冲突，
  * 审核判 fact major「覆盖分母失真」。
  *
+/**
+ * 删掉「建立在需求中不存在的字段上」的用例行（2026-12-01）
+ *
+ * 为什么必须确定性删而不是交给模型改：
+ *   外科式修复只能改「维度/层级/预期结果/执行步骤」四列，
+ *   而这类缺陷的根在「输入数据 = requirement="abc"」「关联需求 = len(requirement)<=3683」——
+ *   不删行就永远修不掉。全文重写对大文档又走不通（输入截断 + 输出超时）。
+ * 实测 397c42a1 因此连续两轮被审核 blocker 否决，而门禁判 100% 达标。
+ *
+ * 判据用字段名**精确匹配输入/步骤/关联需求列**，不做模糊替换：
+ *   只删「本条用例的输入数据里确实出现 <field>="..." 或 len(<field>)」的行，
+ *   避免因为字段名碰巧出现在别处就误删业务用例。
+ *
+ * @param {string} text 交付物 Markdown
+ * @param {Array<{name:string}>} hotInvented 编造字段热点（来自 checkInventedFieldNames）
+ * @returns {{text:string, removed:number, removedIds:string[]}}
+ */
+function dropInventedFieldCases(text, hotInvented) {
+  const src = String(text || '');
+  const fields = (Array.isArray(hotInvented) ? hotInvented : [])
+    .map((h) => String(h && h.name || '').trim())
+    .filter(Boolean);
+  if (!src || !fields.length) return { text: src, removed: 0, removedIds: [] };
+
+  // 每个字段的「被引用」判据：`name="..."` / `name: ...` / `len(name)`
+  const patterns = fields.map((f) => {
+    const esc = f.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`(?:\\b${esc}\\s*[=:]\\s*["'])|(?:len\\(\\s*${esc}\\s*\\))`, 'i');
+  });
+
+  const lines = src.split('\n');
+  const kept = [];
+  const removedIds = [];
+  for (const line of lines) {
+    // 只处理用例表格数据行（以 | 开头并含至少 4 个 | 分隔）
+    const isRow = /^\s*\|/.test(line) && (line.match(/\|/g) || []).length >= 5;
+    if (!isRow) { kept.push(line); continue; }
+    const hit = patterns.some((re) => re.test(line));
+    if (!hit) { kept.push(line); continue; }
+    const cells = line.trim().replace(/^\||\|$/g, '').split('|');
+    removedIds.push(String(cells[0] || '').trim());
+  }
+  if (!removedIds.length) return { text: src, removed: 0, removedIds: [] };
+  return { text: kept.join('\n'), removed: removedIds.length, removedIds };
+}
+
+/**
+ * 统计交付物里的用例行数（用于删行后校正自报总数）
+ * @param {string} text
+ * @returns {number}
+ */
+function countCaseRows(text) {
+  try {
+    const { cases } = parseCaseTableForCount(String(text || ''));
+    return Array.isArray(cases) ? cases.length : 0;
+  } catch (_) {
+    return 0;
+  }
+}
+
+/**
  * 既然最终条数只有系统知道，就在所有回填完成后把声明数字改写掉。
  * 只改「总计/合计 + N + 条(用例)」这类明确口径，不动业务计数（如「14 个返回码」）。
  *
@@ -15371,7 +15432,12 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
             && (gateReport.fabrication.quantityPass === false
               || gateReport.fabrication.inventionPass === false
               || gateReport.fabrication.constraintPass === false
-              || gateReport.fabrication.templateResiduePass === false);
+              || gateReport.fabrication.templateResiduePass === false
+              // 用例引用了原文没有的字段名（2026-12-01）：
+              // 实测 397c42a1，58 条用例建在 requirement（原文 0 次）上。
+              // 这类缺陷**删行才能修**，而外科式修复只改 4 列、改不了删行，
+              // 所以必须放进「需要整段处理」的集合里（大文档会走剔除而非重写）。
+              || gateReport.fabrication.fieldNamesPass === false);
 
           // 全文重写只对大文档**放弃**（2026-12-01 实测）
           //
@@ -15395,6 +15461,48 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
               `[CaseGate] ${agentId} 交付物 ${String(text || '').length} 字超过全文重写上限 ${FULL_REWRITE_MAX_CHARS}，` +
               `跳过全文重写，改走外科式定向修复（否则输入被截断 + 输出超时，必然失败）`
             );
+          }
+
+          /**
+           * 编造字段行的确定性剔除（2026-12-01）
+           *
+           * 外科式修复只能改「维度/层级/预期结果/执行步骤」四列，
+           * 而「用例建在需求里不存在的字段上」这种缺陷**只有删行才能修** ——
+           * 改预期结果、改步骤都动不到「输入数据 = requirement="abc"」这件事本身。
+           *
+           * 实测 397c42a1：58 条 DC 用例建在 requirement（原文出现 0 次）上，
+           * 两轮审核都被 blocker 一票否决（47/48 分），而门禁判 100% 达标；
+           * 修复循环也拿它没办法（外科式改不了、全文重写被大文档跳过），
+           * 于是第三轮还是同样的问题，用户看到就是「老是审核不通过」。
+           *
+           * 这里直接按「热点编造字段」把相关用例行整行删掉，并同步修正
+           * 自报总数，然后进入下一轮门禁复检。删的是确定性判定为编造的行，
+           * 不是模型凭感觉删，所以不会误删真实用例（判据见 checkInventedFieldNames）。
+           */
+          const hotInvented = (gateReport.fabrication?.inventedFieldHot || []);
+          if (hotInvented.length) {
+            const dropIds = new Set();
+            for (const h of hotInvented) for (const cid of (h.sample || [])) dropIds.add(String(cid).trim());
+            const drop = dropInventedFieldCases(text, hotInvented);
+            if (drop.removed > 0) {
+              console.log(
+                `[CaseGate] ${agentId} 确定性剔除 ${drop.removed} 条引用编造字段的用例` +
+                `（字段：${hotInvented.map((h) => `${h.name}×${h.cases}`).join('、')}）`
+              );
+              broadcast({
+                type: 'case_quality_repair',
+                agentId,
+                userId: userId || null,
+                taskId,
+                round: repairRound + 1,
+                issues: drop.removed,
+                message: `🧹 剔除 ${drop.removed} 条引用「需求中不存在的字段」的用例（${hotInvented.map((h) => h.name).join('、')}）`,
+                timestamp: new Date().toISOString(),
+              });
+              const fixedTotal = reconcileDeclaredTotal(drop.text, countCaseRows(drop.text));
+              text = fixedTotal.text || drop.text;
+              continue;   // 剔除后重新走一遍门禁
+            }
           }
 
           if (hasFabricationIssue && !tooBigForFullRewrite

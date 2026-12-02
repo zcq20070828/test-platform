@@ -174,6 +174,13 @@ function dedupeCases(cases) {
 function isRealFieldName(key) {
   const k = String(key || '').trim();
   if (!k) return false;
+  // `requirement` 是 buildInputSpecFromTask 的占位字段名（把整份需求当字符串）。
+  // 它不是业务字段，按长度展开会造出「等价类-requirement-长度合法」
+  // `len(requirement)<=3683` 这种用例 —— 而需求里根本没有 requirement 这个字段。
+  // 实测任务 397c42a1：58 条 DC 用例全建在这个假字段上，审核判 blocker 一票否决
+  // （「DC-001~058 测需求中不存在的 requirement 字段」）。
+  // 另两个入口（9dem-invoker / dimension-cases）早有这道排除，这里漏了。
+  if (k.toLowerCase() === 'requirement') return false;
   if (/^\//.test(k) || /^[a-z]+:\/\//i.test(k)) return false;          // 接口路径
   if (/^(?:common)?headers?$|^请求头$|^公共请求头$|^requestHeaders$/i.test(k)) return false;
   if (/headers?$/i.test(k) && !/^[a-z]*(?:id|code|token|key)$/i.test(k)) return false;
