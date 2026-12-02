@@ -246,7 +246,10 @@ t('buildDesignCasesMarkdown 接收并透传需求上下文', () => {
 t('落地时的空步骤不再写「触发对应操作」', () => {
   const server = fs.readFileSync(path.join(BACKEND, 'server.js'), 'utf8');
   const start = server.indexOf('function buildDesignCasesMarkdown(');
-  const body = server.slice(start, start + 4600);
+  // 用语义结束标记而不是固定字符数：函数里新增逻辑（2026-12-02 加前置条件派生）
+  // 会把后半段推出固定窗口，造成假失败。
+  const end = server.indexOf('\nfunction buildDimensionCasesMarkdown', start);
+  const body = server.slice(start, end > start ? end : start + 9000);
   assert.ok(/callHint\(caseText, c\.endpoint\)/.test(body), `未按用例文本+接口归属生成步骤`);
   assert.ok(!/\n3\. 触发对应操作并观察接口响应与页面反馈/.test(body),
     '空步骤兜底仍是「触发对应操作」');
