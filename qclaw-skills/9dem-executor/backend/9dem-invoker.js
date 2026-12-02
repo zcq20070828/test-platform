@@ -38,6 +38,22 @@ function buildInputSpecFromTask(task) {
   };
 
   // 尝试解析 "字段:类型" 格式的行
+  //
+  // ⚠ 这里**只记录类型，不造默认取值域**（2026-12-02）
+  //
+  // 原来 number 给 `min:0,max:100`、enum 给 `values:['value1','value2']`、
+  // string 给 `maxLength:255` —— 三处都是「行业默认值当需求事实」。
+  // 实测任务 c0bf9eff：需求明确写 `authType=0 显性授权、1 单点、2 业务延期`，
+  // 而需求文本里另有 `authType: number` 这类表述被这里的正则命中，
+  // 于是 spec 里 authType 带上了 min:0/max:100，下游 fieldBounds 认为「有界」
+  // （因为 min/max 都在），生成了 `authType=50`、`authType=99`、`authType=100`
+  // 的等价类与边界用例 —— 审核判 blocker「编造取值范围 0~100，需求仅 0/1/2」。
+  //
+  // 现在只标类型。取值域必须来自：
+  //   · 模型显式传入的 inputSpec（它看过需求）；
+  //   · 或 requirement-context 从原文提取的枚举/范围；
+  // 两者都没有时，下游 hasNumericBounds=false，不生成依赖范围的用例
+  // （这是「查不到真值就降级」的既定策略，见 dimension-cases-need-requirement-context）。
   const lines = (task || '').split('\n');
   for (const line of lines) {
     const m = line.match(/^[\s*-]*\s*([^\s:：]+)\s*[:：]\s*(\w+)/);
@@ -47,11 +63,7 @@ function buildInputSpecFromTask(task) {
       const type = typeStr === 'number' || typeStr === '数值' ? 'number'
                  : typeStr === 'enum' || typeStr === '枚举' ? 'enum'
                  : 'string';
-      spec[name] = type === 'number'
-        ? { type: 'number', min: 0, max: 100 }
-        : type === 'enum'
-          ? { type: 'enum', values: ['value1', 'value2'] }
-          : { type: 'string', minLength: 1, maxLength: 255 };
+      spec[name] = { type };
     }
   }
 

@@ -15204,10 +15204,41 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
       if (agentId === 'test-case-generator') {
         const apis = extractApiRequirements(taskInput);
         if (apis.length > 0) {
-          const extra = buildApiTestCasesMarkdown(apis, text, toolRequirementContext);
+          /**
+           * 需求上下文不能只靠「工具调用成功」才有（2026-12-02 修）
+           *
+           * toolRequirementContext 只在 9dem_executor 成功返回后才被赋值。
+           * 但工具经常不跑或跑挂（实测日志：「9dem_executor 参数解析失败：
+           * 参数不是合法 JSON」，模型把几 KB 的参数写残了），
+           * 于是这里拿到 null，45 条接口用例退回旧模板：
+           * `code=0 / 401 或 403 / unauthorized / INVALID_PARAM` ——
+           * 与需求的 resultcode 体系（103000/130xxx）和鉴权方式（clientId+sign）
+           * 完全不符。实测任务 c0bf9eff：三个审核员一致判 blocker 一票否决
+           * （「45 条接口用例套用 code=0/401/409 模板」）。
+           *
+           * 上下文提取本身是纯正则、零成本的，工具没跑就现提一份，
+           * 不能让「工具是否成功」决定交付物的码体系对不对。
+           */
+          let apiReqCtx = toolRequirementContext;
+          if (!apiReqCtx) {
+            try {
+              const ctxMod = await import('./../qclaw-skills/9dem-executor/backend/requirement-context.js');
+              const ctxApi = ctxMod.default || ctxMod;
+              const src = taskInput || '';
+              const ctx = ctxApi.deriveRequirementContext ? ctxApi.deriveRequirementContext(src) : null;
+              if (ctx && ctx.hasAny) {
+                ctx.sourceText = String(src).slice(0, 20000);
+                apiReqCtx = ctx;
+                console.log('[ApiCases] 工具未提供需求上下文，已自行提取（保证接口用例用真实码体系）');
+              }
+            } catch (ctxErr) {
+              console.warn(`[ApiCases] 需求上下文提取失败（降级为中性表述）: ${ctxErr.message}`);
+            }
+          }
+          const extra = buildApiTestCasesMarkdown(apis, text, apiReqCtx);
           if (extra) {
             text = appendToPrimaryDeliverable(text, extra);
-            console.log(`[ApiCases] 已补齐 ${apis.length} 个接口的测试用例`);
+            console.log(`[ApiCases] 已补齐 ${apis.length} 个接口的测试用例（上下文：${apiReqCtx ? '有' : '无'}）`);
           }
         }
       }
