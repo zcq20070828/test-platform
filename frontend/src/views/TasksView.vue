@@ -1145,12 +1145,14 @@ onMounted(() => {
               >
                 <div class="note-head">
                   <!-- exempt = 原始需求缺失项豁免（2026-12-01）：不是缺陷，用绿色中性样式，
-                       文案用中文，避免把 severity 内部值直接暴露给用户 -->
+                       文案用中文，避免把 severity 内部值直接暴露给用户
+                       business = 业务理解差异（2026-12-03）：原文没给唯一答案、双方理解不同，
+                       同样是中性建议，不计入通过判定 -->
                   <el-tag
-                    :type="note.severity === 'blocker' ? 'danger' : note.severity === 'major' ? 'warning' : note.severity === 'exempt' ? 'success' : 'info'"
+                    :type="note.severity === 'blocker' ? 'danger' : note.severity === 'major' ? 'warning' : (note.severity === 'exempt' || note.severity === 'business') ? 'success' : 'info'"
                     size="small"
                   >
-                    {{ note.severity === 'exempt' ? '已豁免' : note.severity }}
+                    {{ note.severity === 'exempt' ? '已豁免' : note.severity === 'business' ? '业务理解差异' : note.severity }}
                   </el-tag>
                   <span class="note-category">{{ note.category }}</span>
                   <span v-if="note.caseId" class="note-case">{{ note.caseId }}</span>

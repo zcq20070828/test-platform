@@ -155,7 +155,9 @@ export function normalizeReviewIssues(raw) {
       // exempt = 「原始需求缺失项豁免」（2026-12-01）：必须原样保留，
       // 不能被归成 major —— 那会把「原文本来就没定义」算成交付物缺陷，
       // 与用户明确要求的「原文缺失就豁免」相反。
-      severity: ['blocker', 'major', 'minor', 'exempt'].includes(x.severity) ? x.severity : 'major',
+      // business = 「业务理解差异」（2026-12-03）：原文没给唯一答案、双方理解不同。
+      // 同样必须保留，否则会被强制降成 major 并计入密度，等于豁免没生效。
+      severity: ['blocker', 'major', 'minor', 'exempt', 'business'].includes(x.severity) ? x.severity : 'major',
       category: String(x.category || 'other').slice(0, 32),
       // dimension 是模型输出的五维归属（requirement/factLogic/security/format/traceability）。
       // 以前整列被丢弃，导致「这条 issue 属于哪一维」在聚合时不可用。
@@ -503,6 +505,10 @@ export function collectUnionIssues(results) {
     blocker: issues.filter((i) => i.severity === 'blocker').length,
     major: issues.filter((i) => i.severity === 'major').length,
     minor: issues.filter((i) => i.severity === 'minor').length,
+    // 业务理解差异与需求缺失豁免：计数但**不进判定**
+    // （用户明确要求：业务理解类问题豁免，只作改进建议）
+    business: issues.filter((i) => i.severity === 'business').length,
+    exempt: issues.filter((i) => i.severity === 'exempt').length,
   };
 }
 
