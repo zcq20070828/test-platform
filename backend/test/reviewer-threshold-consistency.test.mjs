@@ -44,8 +44,12 @@ console.log('=== 审核员阈值一致性 & 标签口径 单元测试 ===');
 
 // ---------------- 阈值必须一致 ----------------
 t('REVIEW_PASS_THRESHOLD 是唯一来源（无重复定义）', () => {
-  const defs = (SERVER.match(/^const REVIEW_PASS_THRESHOLD\s*=/gm) || []).length;
-  assert.strictEqual(defs, 1, `定义了 ${defs} 次`);
+  // 2026-12-03：改为 `let`（按最近 20 次任务得分自适应），不再是 const。
+  // 判据跟着改成「只声明一次」，仍然保证没有第二处硬编码的 80。
+  const decl = (SERVER.match(/^(?:const|let)\s+REVIEW_PASS_THRESHOLD\s*=/gm) || []).length;
+  assert.strictEqual(decl, 1, `声明了 ${decl} 次`);
+  // 不能再有散落的 `threshold: 80` 硬编码
+  assert.ok(!/threshold:\s*80\b/.test(SERVER), '仍有 threshold: 80 硬编码');
 });
 
 t('三份提示词的「通过标准」逐字相同', () => {

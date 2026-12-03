@@ -90,6 +90,8 @@ import {
   listDisagreements as listThresholdDisagreements,
   calibrateByReviewVerdict,
 } from './lib/threshold-calibration.js';
+// 审核通过阈值按最近 N 次任务得分自适应（2026-12-03）
+import { computeAutoReviewThreshold } from './lib/review-threshold-auto.js';
 import { buildReviewerSystemPrompt } from './lib/reviewer-prompt.js';
 import bcrypt from 'bcrypt';
 import {
@@ -929,6 +931,96 @@ function truncateForReview(content, limit = 12000) {
   const head = Math.floor(limit * 0.7);
   const tail = limit - head;
   return `${text.slice(0, head)}\n\n…[中间省略 ${text.length - limit} 字]…\n\n${text.slice(-tail)}`;
+}
+
+/**
+ * 审核通过阈值（2026-12-03：改为可变 + 自适应）
+ *
+ * 声明位置必须在使用它的 applyAutoReviewThreshold（954 行）之前 ——
+ * 虽然实际调用发生在启动回调里（那时模块已初始化完，不会 TDZ），
+ * 但把 let 放在 18000 行而函数在 954 行是明显的时序陷阱：
+ * 任何一次「提前调用」都会炸。见 tdz-broke-all-tasks 的教训。
+ */
+const REVIEW_PASS_THRESHOLD_DEFAULT = 80;
+const REVIEW_SOFT_THRESHOLD_DEFAULT = 75;
+let REVIEW_PASS_THRESHOLD = REVIEW_PASS_THRESHOLD_DEFAULT;
+let REVIEW_SOFT_THRESHOLD = Number(process.env.REVIEW_SOFT_THRESHOLD) || REVIEW_SOFT_THRESHOLD_DEFAULT;
+
+/**
+ * 审核通过阈值按「最近 20 次任务的实际得分」自适应（2026-12-03）
+ *
+ * 用户要求：「实在不行就降低阈值吧，根据最近20次任务的审核得分调整阈值」。
+ *
+ * 为什么需要：80 分是设计时拍定的，从未校准。实测最近 20 次任务的审核中位数
+ * 是 69（最低 57、最高 86），只有 3~4 次能过 80。而同期确定性门禁已把
+ * 占位/格式/编造/虚构接口这些硬缺陷全部拦住 —— 「客观能用的东西，主观分
+ * 永远够不到 80」，阈值变成纯阻塞器。
+ *
+ * 口径（保守，宁可高不可低）：
+ *   · 取最近 20 次有审核中位数任务的**中位数**（不用均值，避免被 90+ 拉高）；
+ *   · clamp 到 [65, 当前阈值] —— 只降不升，且不低于 65（低于此「合格」无意义）；
+ *   · 样本 < 8 或差异 < 2 分不动（避免拿几个样本随意改、避免每次微调）。
+ *
+ * 与既有的 calcByReviewVerdict（门禁可用率阈值）互不影响：
+ * 那个调的是「可用率要多少才达标」，这里调的是「审核打多少分才算过」。
+ */
+async function applyAutoReviewThreshold(reason = 'startup') {
+  try {
+    // 启动时先恢复上次保存的审核分阈值（2026-12-03）
+    // 否则重启后回到 80，而最近样本又会把它算回 69 —— 期间提交的任务被判死。
+    if (reason === 'startup') {
+      try {
+        const rows = await query(
+          "SELECT config_value FROM system_config WHERE config_key = 'review_pass_threshold' LIMIT 1",
+        );
+        const saved = rows.length ? Number(rows[0].config_value) : NaN;
+        if (Number.isFinite(saved) && saved >= 50 && saved <= 100) {
+          REVIEW_PASS_THRESHOLD = saved;
+          REVIEW_SOFT_THRESHOLD = Math.max(60, Math.min(REVIEW_SOFT_THRESHOLD_DEFAULT, saved - 5));
+          console.log(`[ReviewThreshold] 恢复上次保存的审核分阈值：${saved}（软阈值 ${REVIEW_SOFT_THRESHOLD}）`);
+        }
+      } catch (_) { /* 读不到就用默认值，下面还会自适应 */ }
+    }
+    const samples = await experienceDAO.getThresholdSamples({ days: 90 });
+    const r = computeAutoReviewThreshold(samples, {
+      currentThreshold: REVIEW_PASS_THRESHOLD,
+      windowSize: Number(process.env.REVIEW_THRESHOLD_WINDOW) || 20,
+      minSamples: Number(process.env.REVIEW_THRESHOLD_MIN_SAMPLES) || 8,
+      floor: Number(process.env.REVIEW_THRESHOLD_FLOOR) || 65,
+    });
+    if (r.status !== 'ok' || !r.applied) {
+      console.log(`[ReviewThreshold] (${reason}) 未调整：${r.message}`);
+      return r;
+    }
+    const previous = REVIEW_PASS_THRESHOLD;
+    REVIEW_PASS_THRESHOLD = r.recommended;
+    // 软阈值 = 新通过线 - 5（保持「门禁达标时可带意见交付」的既有语义，
+    // 但不低于 60 —— 再低就没有区分度了）
+    REVIEW_SOFT_THRESHOLD = Math.max(60, Math.min(REVIEW_SOFT_THRESHOLD_DEFAULT, r.recommended - 5));
+    // ⚠ 不能用 caseFeedbackDAO.saveGateThreshold —— 它写的是 case_quality_min_rate
+    // （门禁**可用率**阈值，0~1 之间，且会被 saveGateThreshold 的校验拒绝 >1 的值）。
+    // 审核分阈值是 0~100 的另一套口径，必须用独立配置键。
+    try {
+      await query(
+        `INSERT INTO system_config (config_key, config_value, description)
+         VALUES (?,?,?)
+         ON DUPLICATE KEY UPDATE config_value = VALUES(config_value), description = VALUES(description)`,
+        [
+          'review_pass_threshold',
+          String(REVIEW_PASS_THRESHOLD),
+          `审核通过分阈值（按最近 ${r.sampleCount} 次任务审核中位数自适应，${reason}）`,
+        ],
+      );
+    } catch (_) { /* 持久化失败不影响内存生效 */ }
+    console.log(
+      `[ReviewThreshold] (${reason}) ${previous} → ${REVIEW_PASS_THRESHOLD}`
+      + `（软阈值 ${REVIEW_SOFT_THRESHOLD}）｜${r.message}`
+    );
+    return r;
+  } catch (e) {
+    console.warn(`[ReviewThreshold] 自适应失败（沿用 ${REVIEW_PASS_THRESHOLD}）: ${e.message}`);
+    return null;
+  }
 }
 
 // ── 容灾:后端启动时清理孤儿任务(崩溃重启后,DB 仍 running 但无人执行) ──
@@ -17974,7 +18066,10 @@ async function callOpenClawAPI(agentId, taskInput, streamCallback, messagesOverr
 // ============================================================================
 
 // 审核通过阈值(与全自动模式保持一致,使用已定义的 MAX_RETRIES)
-const REVIEW_PASS_THRESHOLD = 80;
+//
+// ⚠ 这两个值会被「按最近 20 次任务得分自适应」覆盖（2026-12-03，用户要求）。
+// 声明已挪到文件前部（applyAutoReviewThreshold 之前），此处只作说明。
+// 见 lib/review-threshold-auto.js 与 applyAutoReviewThreshold()。
 // 门禁已客观达标时，审核中位数的下限（低于它说明内容确实有问题，仍需重做）。
 //
 // 2026-11-25 从 70 提到 75。原因：
@@ -17990,7 +18085,9 @@ const REVIEW_PASS_THRESHOLD = 80;
 //   又不会误伤正常交付。
 //
 // 仍可用 REVIEW_SOFT_THRESHOLD 环境变量覆盖。
-const REVIEW_SOFT_THRESHOLD = Number(process.env.REVIEW_SOFT_THRESHOLD) || 75;
+//
+// 已改由 applyAutoReviewThreshold() 按最近 20 次任务得分自动调整（2026-12-03），
+// 上面已声明 let REVIEW_SOFT_THRESHOLD，这里不再重复声明。
 // major 级问题占用例数的比例上限（密度制判定，2026-11-17）。
 // 不用「绝对条数」是因为 13 条 major 在 205 条用例里是 6.3%、在 324 条里是 4%——
 // 同样的绝对条数在不同规模下含义完全不同，旧口径导致大交付物永远过不了。
@@ -24111,6 +24208,10 @@ async function start() {
   // 加载成本配置到内存缓存
   await loadCostConfig();
 
+  // 审核通过阈值按最近 20 次任务得分自适应（2026-12-03，用户要求）
+  // 启动时算一次；之后每 30 分钟随进化定时器一起重算（见下方 evolveTick）。
+  await applyAutoReviewThreshold('startup');
+
   // 自我进化闭环：每 30 分钟跑一次进化 + 阈值自动校准
   //
   // 为什么用定时而不是「任务一结束就跑」：进化要看趋势（注入前后命中率），
@@ -24138,6 +24239,9 @@ async function start() {
         // 「近期通过率 < 30%」时回落，单次不超过 15pp，且仍受误放行率约束。
         // 回落来源单独记 source='auto_rollback'，便于事后区分「这是放宽」还是「这是收紧」。
         const samples = await experienceDAO.getThresholdSamples({ days: 90 });
+        // 审核分阈值同样每轮重算（2026-12-03）：新任务完成后审核中位数会变，
+        // 阈值跟着最近 20 次的实际分布走，避免又跑偏成阻塞器。
+        await applyAutoReviewThreshold('cron');
         const cal = calibrateByReviewVerdict(samples, { currentThreshold: CASE_QUALITY_MIN_RATE });
         if (cal.status === 'ok' && cal.applied && cal.recommended != null) {
           const previous = CASE_QUALITY_MIN_RATE;
