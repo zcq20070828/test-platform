@@ -20115,7 +20115,7 @@ ${reviewContext.caseQuality.summary ? `- 结论：${reviewContext.caseQuality.su
 - 该列填「有效等价类 xxx」这类设计方法标记时，最多按**格式建议**（minor）提一句，不得计入 major；
 - 覆盖完整性请按「功能点/接口/验收标准是否被覆盖」判断，用**功能点名称**指认缺失项，
   不要要求它给出需求编号。
-`
+`))
       : '';
 
 
