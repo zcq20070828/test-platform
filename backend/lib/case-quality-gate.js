@@ -1670,8 +1670,28 @@ export function checkInventedFieldNames(cases, original, opts = {}) {
   //      判不出来。字段是"少数"但用例是"大批"的时候，危害由用例数决定。
   //   ③ 占比超 maxRatio 且字段基数 ≥6（少量命名扩展不算）。
   const hotHeavy = hot.some((x) => x.cases >= hotThreshold);
+  // ④ 编造字段的**总影响面**（2026-12-03）
+  //
+  // 实测任务 93a03475：编造了 remark/loginPriority/activityId/tokenConsumedMonth/
+  // lotteryRemain 五个字段，单个只被 2~7 条用例引用（都低于 hotThreshold=8），
+  // 但合计影响 29 条用例（占 275 条的 10.5%）。按单字段阈值判不出来，
+  // 而审核一眼就看出「37 条基于需求中不存在的字段」。
+  // 判据：受影响用例总数 ≥ maxAbsolute(8) 且占比 ≥ 5% → 超限。
+  const affectedCases = (() => {
+    const ids = new Set();
+    for (const name of invented) {
+      const set = usage.get(name);
+      if (!set) continue;
+      for (const id of set) ids.add(id);
+    }
+    return ids.size;
+  })();
+  const affectedRatio = list.length ? affectedCases / list.length : 0;
+  const broadImpact = affectedCases >= maxAbsolute && affectedRatio >= 0.05;
+
   const overLimit = invented.length >= maxAbsolute
     || hotHeavy
+    || broadImpact
     || (fieldNames.length >= 6 && ratio > maxRatio);
 
   return {
@@ -1679,6 +1699,8 @@ export function checkInventedFieldNames(cases, original, opts = {}) {
     invented: invented.slice(0, 20),
     ratio: Math.round(ratio * 1000) / 1000,
     hot,
+    affectedCases,
+    affectedRatio: Math.round(affectedRatio * 1000) / 1000,
     overLimit,
   };
 }
@@ -2123,6 +2145,88 @@ export function checkBoundaryInputsDistinct(cases) {
 }
 
 /**
+ * 用例调用的接口路径必须在原始需求里出现过（2026-12-03）
+ *
+ * 实测任务 93a03475：98 条 DC 用例（占 36%）统一调用 `/api/activity/enum`，
+ * 而这个路径在需求里出现 **0 次** —— 是模型传给 9dem 的 inputSpec 里编的。
+ * 三个审核员一致指出「虚构的 /api/activity/enum 接口」，
+ * 而门禁的 endpointCodePass 只校验「断言的码值是否属于该接口」，
+ * 从不校验「这个接口本身是否存在」。
+ *
+ * 判据：
+ *   · 从用例的步骤/输入里抽 `调用 GET /xxx`、`POST /xxx` 以及裸 API 路径；
+ *   · 只取形如 `/seg/seg` 的 API 风格路径（至少两段）；
+ *   · 排除静态资源/云文档/本地文件/跳转链接前缀；
+ *   · 原文里以任何形式出现即算有依据（含只比对尾两段，容忍 basePath 差异）。
+ *
+ * @param {Array} cases
+ * @param {string} original 原始需求
+ * @param {Object} [opts]
+ * @returns {{endpoints:string[], invented:string[], usages:Array, affectedCases?:number, overLimit:boolean, skipped?:string}}
+ */
+export function checkInventedEndpoints(cases, original, opts = {}) {
+  const list = Array.isArray(cases) ? cases : [];
+  const empty = { endpoints: [], invented: [], usages: [], overLimit: false };
+  if (!list.length) return { ...empty, skipped: 'no-cases' };
+  const src = String(original || '');
+  if (src.length < 200) return { ...empty, skipped: 'no-source' };
+  const maxAbsolute = Number(opts.maxAbsolute ?? 3);
+
+  // 明显的非接口路径前缀（云文档、本地文件、静态资源、跳转）
+  const NON_API = /^\/(?:docx|sheet|s|goto|cookie|Users|home|var|tmp|opt|mnt|private|Volumes|root|etc|usr|data|srv|assets|static|images?|img|css|js|fonts?)\b/i;
+
+  const usage = new Map();
+  for (const c of list) {
+    const blob = `${c.steps || ''} ${c.input || ''}`;
+    const found = new Set();
+    for (const m of blob.matchAll(/\b(?:GET|POST|PUT|DELETE|PATCH|OPTIONS|HEAD)\s+(\/[A-Za-z0-9_\-./{}:]{4,80})/g)) found.add(m[1]);
+    for (const m of blob.matchAll(/(?:^|[\s"'`（(])(\/[A-Za-z][A-Za-z0-9_\-]*(?:\/[A-Za-z0-9_{}\-:]+){1,6})/g)) found.add(m[1]);
+    for (const p of found) {
+      const clean = p.replace(/[.,;:)]+$/, '');
+      if (!/^\/[A-Za-z]/.test(clean)) continue;
+      if ((clean.match(/\//g) || []).length < 2) continue;   // 至少 /seg/seg
+      if (NON_API.test(clean)) continue;
+      if (!usage.has(clean)) usage.set(clean, new Set());
+      usage.get(clean).add(String(c.id || '').trim());
+    }
+  }
+  if (!usage.size) return { ...empty, skipped: 'no-endpoint-refs' };
+
+  const srcLower = src.toLowerCase();
+  const endpoints = [...usage.keys()];
+  const invented = [];
+  for (const ep of endpoints) {
+    const low = ep.toLowerCase();
+    if (srcLower.includes(low)) continue;
+    // 容忍 basePath 差异：只比对最后两段
+    const segs = low.split('/').filter(Boolean);
+    const tail = segs.slice(-2).join('/');
+    if (tail && srcLower.includes(tail)) continue;
+    invented.push(ep);
+  }
+
+  const usages = invented.map((ep) => ({
+    endpoint: ep,
+    cases: usage.get(ep).size,
+    sample: [...(usage.get(ep) || [])].slice(0, 4),
+  })).sort((a, b) => b.cases - a.cases);
+
+  const affected = new Set();
+  for (const u of usages) for (const id of (usage.get(u.endpoint) || [])) affected.add(id);
+
+  // 超限：任一虚构接口被 ≥maxAbsolute 条用例使用，或虚构接口总数 ≥maxAbsolute
+  const overLimit = usages.some((u) => u.cases >= maxAbsolute) || invented.length >= maxAbsolute;
+
+  return {
+    endpoints: endpoints.slice(0, 20),
+    invented: invented.slice(0, 10),
+    usages: usages.slice(0, 5),
+    affectedCases: affected.size,
+    overLimit,
+  };
+}
+
+/**
  * 用例不得把协议预检方法当作被测接口（2026-12-01）
  *
  * 实测任务 7c520ec3 审核判：
@@ -2411,6 +2515,12 @@ export function checkDeliverable(text, options = {}) {
   const fieldNames = checkInventedFieldNames(cases, original);
   const fieldNamesPass = !fieldNames.overLimit;
 
+  // ⑬b 用例调用的接口必须在原文出现过（2026-12-03）
+  //     实测 93a03475：98 条用例统一调用 /api/activity/enum（原文 0 次），
+  //     审核三人一致指出是虚构接口，而门禁只看断言的码值归属、不看接口是否存在。
+  const inventedEndpoints = checkInventedEndpoints(cases, original);
+  const endpointExistsPass = !inventedEndpoints.overLimit;
+
   // ⑦ 响应字段必须在需求契约内（2026-12-01）
   //
   // 传入 missingInSource：原始需求里明确标注「未定义」的字段予以豁免
@@ -2527,6 +2637,11 @@ export function checkDeliverable(text, options = {}) {
     inventedFieldHot: fieldNames.hot,
     inventedFieldSkipped: fieldNames.skipped || null,
     fieldNamesPass,
+    // 用例调用的接口是否在原文出现过（2026-12-03）
+    inventedEndpoints: inventedEndpoints.invented,
+    inventedEndpointUsages: inventedEndpoints.usages,
+    inventedEndpointSkipped: inventedEndpoints.skipped || null,
+    endpointExistsPass,
     responseFieldChecked: responseFields.checked,
     responseFieldViolations: responseFields.violations,
     responseFieldSamples: (responseFields.violations || []).slice(0, 6).map((v) => v.detail),
@@ -2557,7 +2672,8 @@ export function checkDeliverable(text, options = {}) {
   const pass = usabilityPass && dimensionPass && quantityPass && inventionPass && constraintPass
     && declaredTotalPass && traceabilityPass && assertionPass && dbObjectPass && endpointCodePass
     && dataConsistencyPass && responseFieldPass && formatSelfPass && codeConsistencyPass
-    && boundaryDistinctPass && preflightPass && templateResiduePass && fieldNamesPass;
+    && boundaryDistinctPass && preflightPass && templateResiduePass && fieldNamesPass
+    && endpointExistsPass;
 
   return {
     applicable: true,

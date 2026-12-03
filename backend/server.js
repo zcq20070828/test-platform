@@ -15272,6 +15272,67 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
                     }
                   }
                   // 直接传完整参数,让各 invoker 自行解析(通用化)
+                  /**
+                   * 生成前剔除「需求里不存在的字段与接口」（2026-12-03）
+                   *
+                   * 用户要求「生成的时候就杜绝虚构接口」。
+                   *
+                   * 此前 9dem 只做「这个键像不像字段」的形态判断（filterRealFields），
+                   * 从不校验「这个字段在需求里到底存不存在」。模型常凭印象传
+                   * `inputSpec: {remark:..., loginPriority:...}`，
+                   * 于是确定性基线按这些假字段铺出上百条用例。
+                   * 实测任务 93a03475：`remark/loginPriority/activityId/
+                   * tokenConsumedMonth/lotteryRemain` 五个字段需求里 0 次出现，
+                   * 98 条用例统一调用虚构的 `/api/activity/enum`，
+                   * 审核三人一致判 blocker，而门禁当时只看码值不看接口真伪。
+                   *
+                   * 现在在**调用前**用需求原文做一次真实性过滤：
+                   *   · 字段名在原文出现（或大小写/下划线/驼峰变体）→ 保留；
+                   *   · 否则剔除，并记录到日志（便于排查模型为什么会这么传）。
+                   * 原文本身拿不到（无 taskInput）时不做过滤，避免误删。
+                   */
+                  if (skillId === '9dem-executor' && (a.inputSpec || a.fields)) {
+                    const src = String(taskInput || a.task || '');
+                    if (src.length >= 200) {
+                      const srcLower = src.toLowerCase();
+                      const srcFlat = srcLower.replace(/[_\-\s]/g, '');
+                      const fieldExists = (name) => {
+                        const n = String(name || '').trim();
+                        if (!n || n.length < 2) return true;               // 太短不判，避免误删
+                        const low = n.toLowerCase();
+                        if (srcLower.includes(low)) return true;
+                        // 驼峰/下划线变体：clawUid ↔ claw_uid ↔ clawuid
+                        const flat = low.replace(/[_\-\s]/g, '');
+                        if (srcFlat.includes(flat)) return true;
+                        // 拆词后每一段都在原文出现（loginPriority → login + priority）
+                        const parts = n.replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase().split(/[_\-\s]+/).filter((x) => x.length >= 3);
+                        if (parts.length >= 2 && parts.every((p) => srcLower.includes(p))) return true;
+                        return false;
+                      };
+                      const droppedFields = [];
+                      if (a.inputSpec && typeof a.inputSpec === 'object' && !Array.isArray(a.inputSpec)) {
+                        const kept = {};
+                        for (const [k, v] of Object.entries(a.inputSpec)) {
+                          if (fieldExists(k)) kept[k] = v;
+                          else droppedFields.push(k);
+                        }
+                        // 全被删空时不硬塞回去（宁可不生成这些维度的用例），交给 designInput 路径
+                        a.inputSpec = kept;
+                      }
+                      if (Array.isArray(a.fields)) {
+                        const before = a.fields.length;
+                        a.fields = a.fields.filter((f) => fieldExists(f && (f.name || f.field || '')));
+                        for (const f of (a.fields || [])) { /* 保留 */ }
+                        if (a.fields.length !== before) droppedFields.push(`<fields:${before - a.fields.length}个>`);
+                      }
+                      if (droppedFields.length) {
+                        console.warn(
+                          `[9dem] 剔除 ${droppedFields.length} 个需求中不存在的字段：${droppedFields.slice(0, 8).join(', ')}` +
+                          `（这些字段在原文一次都没出现，按它们铺用例就是编造）`
+                        );
+                      }
+                    }
+                  }
                   const out = await skillMod[exec.main](a);
                   // pairwiseFull 是「全量组合明细」，给服务端用的（体积可达十几 MB），
                   // 绝不能进 LLM 上下文。下发给模型前剔除，模型看 summary.pairwise 的计数即可。
