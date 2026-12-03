@@ -93,7 +93,12 @@ t('豁免清单写进审核结论（severity=exempt，不计入统计）', () =>
 t('前端把 exempt 显示为「已豁免」', () => {
   const view = fs.readFileSync(path.join(ROOT, 'frontend', 'src', 'views', 'TasksView.vue'), 'utf8');
   assert.ok(/note\.severity === 'exempt' \? '已豁免'/.test(view), '未渲染为中文「已豁免」');
-  assert.ok(/note\.severity === 'exempt' \? 'success'/.test(view), '未用中性颜色');
+  // 2026-12-03：business（业务理解差异）与 exempt 共用中性绿色，
+  // 原来的写法是 `severity === 'exempt' ? 'success'`，现在合并成
+  // `(severity === 'exempt' || severity === 'business') ? 'success'`，断言随之放宽。
+  assert.ok(/note\.severity === 'exempt' \? 'success'/.test(view)
+    || /\(note\.severity === 'exempt' \|\| note\.severity === 'business'\) \? 'success'/.test(view),
+    '未用中性颜色');
 });
 
 t('门禁输出带出豁免清单（供上层使用）', () => {

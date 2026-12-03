@@ -166,6 +166,69 @@ const PLACEHOLDER_PATTERNS = [
 ];
 
 /**
+ * 「字段 = 单字母/单字符」的占位写法（2026-12-03）
+ *
+ * 实测任务 ad6705cd / 942e53c4（托管系统，四种输入都出现）：
+ *   authType="A"、eventId="A"、riskLevel="A"、hits.model="A"、
+ *   phone="A"、loginName="A"、verificationCode="A"
+ * 需求里 authType 明确是 0/1/2、phone/loginName 须 AES 密文 —— 给「A」
+ * 既不可执行又违背需求。审核判 placeholder major。
+ *
+ * 原来的 A{4,} 只能抓「AAAA」连续写法，单个 A 完全漏过。
+ *
+ * 判据要求**同时满足**两条，避免误杀合法短值：
+ *   ① 值恰好是单个字母 / 数字 / 全角单字（A/a/1/Ａ 等）；
+ *   ② 字段名属于「语义上不可能是单字符」的类型（标识、码值、密文、URL、手机号…），
+ *      或字段名在需求里有明确定义（枚举/长度）—— 这里用字段名模式近似。
+ * 像 flag="Y"、gender="M" 这类本身就是单字符语义的，不在模式里，不会被误判。
+ */
+const SINGLE_CHAR_VALUE = /["']([A-Za-z0-9Ａ-Ｚａ-ｚ０-９])["']/;
+const MEANINGFUL_FIELD = /\b(?:authType|loginType|clientId|clawUid|skillId|skillName|skillKey|devId|uuid|traceId|timestamp|interfaceVersion|accessToken|creditToken|authToken|accessCode|password|sign|phone|mobile|loginName|smsCode|verifyCode|verificationCode|code|captcha|eventId|riskLevel|expireTime|token|appId|appid|uid|biz_uid|model|url|authPageUrl|refer|origin|status|state|type|channel|platform)\b/i;
+
+/** 是否「语义字段被赋单字符值」（占位写法） */
+function isSingleCharPlaceholder(input) {
+  const text = String(input || '');
+  const m = text.match(SINGLE_CHAR_VALUE);
+  if (!m) return false;
+  // 找到该值所属的字段名（值前面的 `name=` / `name:`）
+  const idx = text.indexOf(m[0]);
+  const before = text.slice(Math.max(0, idx - 40), idx);
+  const fm = before.match(/([A-Za-z_][\w.]*)\s*[=:：]\s*$/);
+  if (!fm) return false;
+  return MEANINGFUL_FIELD.test(fm[1]);
+}
+
+/**
+ * 标称长度与实际值长度不符（2026-12-03）
+ *
+ * 实测任务 ad6705cd：
+ *   DC-042 用例名称写「maxLength+1(129字符)」，输入实际只有 74 字符；
+ *   DC-032/037/052/057 称 65 字符，实际 64 字符。
+ * 审核判 format major「标称长度与实输入不符，执行者按名称构造会对不上」。
+ *
+ * 判据：用例名里出现 `(N字符)` / `N 位` / `len=N`，且该条的输入数据里有
+ * 带引号的字符串值 —— 取最长那个值的长度与 N 比对，差 ≥1 即判不符。
+ * 只比对最长的那个值：多字段用例里其它字段本来就短。
+ *
+ * @param {string} name 用例名称
+ * @param {string} input 输入数据
+ * @returns {{declared:number, actual:number}|null} 不符时返回两端长度，否则 null
+ */
+function detectDeclaredLengthMismatch(name, input) {
+  const n = String(name || '');
+  const decl = n.match(/(?:maxLength\s*[+\-]\s*\d+\s*[（(]?\s*(\d{1,6})\s*字符[）)]?)|(?:[（(]\s*(\d{1,6})\s*字符\s*[）)])|(?:\b(\d{1,6})\s*字符\b)|(?:len\s*[=＝]\s*(\d{1,6}))/i);
+  if (!decl) return null;
+  const declared = Number(decl[1] || decl[2] || decl[3] || decl[4]);
+  if (!Number.isFinite(declared) || declared < 4) return null;
+  const vals = [...String(input || '').matchAll(/"([^"]*)"|'([^']*)'/g)].map((m) => m[1] ?? m[2] ?? '');
+  if (!vals.length) return null;
+  const actual = Math.max(...vals.map((v) => v.length));
+  if (!actual) return null;
+  // 差 1 也算不符：审核就是按「称 65 实 64」判的
+  return Math.abs(actual - declared) >= 1 ? { declared, actual } : null;
+}
+
+/**
  * 占位前置条件 / 占位步骤（2026-12-02）
  *
  * 9dem 基线用例把「系统已部署且可访问对应功能」写死成前置条件，
@@ -557,7 +620,8 @@ export function inspectCase(c, ctx = {}) {
   if (String(c.input || '').trim()) {
     const rep = repairPlaceholderInput(c.input);
     if (rep.repaired) {
-      const stillPlaceholder = PLACEHOLDER_PATTERNS.some((p) => p.re.test(rep.input));
+      const stillPlaceholder = PLACEHOLDER_PATTERNS.some((p) => p.re.test(rep.input))
+        || isSingleCharPlaceholder(rep.input);
       if (stillPlaceholder) {
         reasons.push('placeholderInput');
         details.push('输入含占位值且无法自动修复');
@@ -566,11 +630,27 @@ export function inspectCase(c, ctx = {}) {
         repairs = rep.repairs;
         details.push(`已自动修复输入占位: ${rep.repairs.map((r) => `${r.field}: ${r.from} → ${r.to}`).join('; ')}`);
       }
+    } else if (isSingleCharPlaceholder(c.input)) {
+      // 单字母占位（authType="A"）repairPlaceholderInput 不认识，单独判
+      reasons.push('placeholderInput');
+      details.push('输入用单字符占位（如 authType="A"），语义字段必须给符合需求的真实值');
     }
   } else if (!String(c.precondition || '').trim()) {
     // 输入与前置都空 → 无法执行
     reasons.push('missingField');
-    details.push('输入与前置条件均为空');
+    details.push('输入数据与前置条件均为空');
+  }
+
+  // 4b) 标称长度与实输入是否一致（2026-12-03）
+  //
+  // 实测 ad6705cd：DC-042 称 129 字符实际 74，DC-032/037/052/057 称 65 实际 64。
+  // 执行者按名称构造数据必然对不上，审核判 format major。
+  const lenMismatch = detectDeclaredLengthMismatch(c.name, c.input);
+  if (lenMismatch) {
+    reasons.push('declaredLengthMismatch');
+    details.push(
+      `用例名称称 ${lenMismatch.declared} 字符，输入实际 ${lenMismatch.actual} 字符（差 ${Math.abs(lenMismatch.declared - lenMismatch.actual)}）`,
+    );
   }
 
   // 5) 步骤可执行性
@@ -3168,8 +3248,7 @@ export function buildSurgicalRepairPrompt(report, options = {}) {
   // AI 应用用例要用 AI 断言规则修复：让模型补「HTTP 状态码」会直接破坏 AI 断言
   const isAiApp = report.targetKind === 'ai-app' || options.targetKind === 'ai-app';
 
-  const rows = targets.map((c) => {
-    const ref = c.caseRef || {};
+  const rowNeeds = targets.map((c) => {
     const needs = [];
     if (c.reasons.includes('weakAssertion')) needs.push('预期结果');
     if (c.reasons.includes('badSteps')) needs.push('执行步骤');
@@ -3185,7 +3264,21 @@ export function buildSurgicalRepairPrompt(report, options = {}) {
     // 占位前置只能靠「换掉这句套话」间接改善，提示词里会明确要求。
     if (c.reasons.includes('placeholderSteps')) needs.push('执行步骤');
     if (c.reasons.includes('placeholderPrecondition')) needs.push('执行步骤+前置条件');
-    return `| ${c.id} | ${ref.name || ''} | ${ref.dimension || ''} | ${ref.layer || ''} | ${ref.expected || ''} | ${ref.steps || ''} | ${needs.join('+')} |`;
+    // 单字母占位（authType="A"）与标称长度不符（称 129 实 74）都只能改输入数据列
+    if (c.reasons.includes('placeholderInput')) needs.push('输入数据');
+    if (c.reasons.includes('declaredLengthMismatch')) needs.push('输入数据');
+    return needs;
+  });
+  // 只要有任一待修用例需要改「输入数据」，补丁表就带上该列
+  const anyNeedsInput = targets.some((c) => c.reasons
+    && c.reasons.some((r) => ['placeholderInput', 'declaredLengthMismatch'].includes(r)));
+  const rowLines = targets.map((c, i) => {
+    const ref = c.caseRef || {};
+    const needs = rowNeeds[i];
+    const base = `| ${c.id} | ${ref.name || ''} | ${ref.dimension || ''} | ${ref.layer || ''} |`;
+    return anyNeedsInput
+      ? `${base} ${String(ref.input || '').replace(/\|/g, '\\|')} | ${ref.expected || ''} | ${ref.steps || ''} | ${needs.join('+')} |`
+      : `${base} ${ref.expected || ''} | ${ref.steps || ''} | ${needs.join('+')} |`;
   });
 
   const needsDimension = targets.some((c) => c.reasons.some((r) => ['missingDimension', 'missingMethod'].includes(r)));
@@ -3222,6 +3315,22 @@ export function buildSurgicalRepairPrompt(report, options = {}) {
       + '风险维度取 ① 事实性（幻觉）/② 指令安全（注入/越狱）/③ 一致性（非确定性）/④ 检索增强（RAG）/⑤ 工具调用（Agent）/⑥ 内容安全（有害/PII）/⑦ 成本与延迟。'
     : '3. 「维度」列必须是 `<维度> / <设计方法>`，如 `② 数据 / 边界值分析法`；维度取 ① 用户/② 数据/③ 流程/④ 操作/⑤ 安全/⑥ 性能/⑦ 网络环境/⑧ 终端环境/⑨ 兼容性，方法取 等价类划分法/边界值分析法/因果图法/判定表法/正交试验法/错误推测法/场景法/状态迁移法/功能图法。';
 
+  /**
+   * 输入数据列的修复规则（2026-12-03）
+   *
+   * 实测 ad6705cd/942e53c4：占位输入（authType="A"）与标称长度不符
+   * 是 major 的两大来源，必须让模型能改「输入数据」这一列。
+   */
+  const needsInputFix = targets.some((c) => c.reasons.some((r) => ['placeholderInput', 'declaredLengthMismatch'].includes(r)));
+  const inputRule = needsInputFix
+    ? '2b. 「输入数据」列必须给**符合需求定义的真实值**：'
+      + '① 禁止用单字符占位（如 authType="A"、phone="A"）—— '
+      + '枚举字段按需求给合法码值（如 authType=0/1/2），标识字段给形如真实 ID 的值，'
+      + '密文字段给可解密的密文样例；需求未定义该字段的合法值时，写明「需求未定义，取中性值 X」。'
+      + '② 若用例名称标注了长度（如「maxLength+1(129字符)」），输入必须**真的**是该长度'
+      + '（构造对应长度的字符串），名称与实际长度必须一致。'
+    : '';
+
   return [
     '【只修复下列用例，不要输出整份文档】',
     '',
@@ -3230,15 +3339,22 @@ export function buildSurgicalRepairPrompt(report, options = {}) {
     '要求：',
     assertionRule,
     '2. 执行步骤需「操作对象 + 动作 + 数据」，用 1. 2. 3. 分步。',
+    ...(needsInputFix ? [inputRule] : []),
     ...(needsResidueFix ? [residueRule] : []),
     ...(needsDimension ? [dimensionRule] : []),
     ...(needsLayer ? ['4. 「层级」列只能是 正常 / 边界 / 异常 三者之一。'] : []),
-    '5. **只输出一个 Markdown 表格**，表头必须是：`| 用例编号 | 维度 | 层级 | 预期结果 | 执行步骤 |`，每个待修用例一行。',
+    needsInputFix
+      ? '5. **只输出一个 Markdown 表格**，表头必须是：`| 用例编号 | 维度 | 层级 | 输入数据 | 预期结果 | 执行步骤 |`，每个待修用例一行。'
+      : '5. **只输出一个 Markdown 表格**，表头必须是：`| 用例编号 | 维度 | 层级 | 预期结果 | 执行步骤 |`，每个待修用例一行。',
     '6. 不要输出解释、说明、前言或结语；不要重复未列出的用例。',
     '',
-    '| 用例编号 | 用例名称 | 现有维度 | 现有层级 | 现有预期结果 | 现有执行步骤 | 需修复 |',
-    '| --- | --- | --- | --- | --- | --- | --- |',
-    ...rows,
+    needsInputFix
+      ? '| 用例编号 | 用例名称 | 现有维度 | 现有层级 | 现有输入数据 | 现有预期结果 | 现有执行步骤 | 需修复 |'
+      : '| 用例编号 | 用例名称 | 现有维度 | 现有层级 | 现有预期结果 | 现有执行步骤 | 需修复 |',
+    needsInputFix
+      ? '| --- | --- | --- | --- | --- | --- | --- | --- |'
+      : '| --- | --- | --- | --- | --- | --- | --- |',
+    ...rowLines,
     '',
     `（共 ${targets.length} 条${report.cases.length > maxItems ? `，其余 ${report.cases.length - maxItems} 条同类问题请自行按同规则整改` : ''}）`,
   ].join('\n');
@@ -3280,7 +3396,13 @@ export function spliceRepairedRows(originalText, repairedMarkdown) {
 
     const fix = patch.get(id);
     let changed = false;
-    for (const key of ['dimension', 'layer', 'expected', 'steps']) {
+    // 「输入数据」也要能改（2026-12-03）
+    //
+    // 实测 ad6705cd/942e53c4：占位输入（authType="A"）与标称长度不符（称129实74）
+    // 是 major 的两大来源，而这两类**只能通过改输入数据列修**。
+    // 原来外科式只支持 维度/层级/预期结果/执行步骤 四列，
+    // 待修清单里明明列了这些用例，补丁回来却替换不上 —— 修了等于没修。
+    for (const key of ['dimension', 'layer', 'expected', 'steps', 'input']) {
       if (fix[key] && headerMap[key] !== undefined) {
         cells[headerMap[key]] = fix[key].replace(/\|/g, '\\|');
         changed = true;
@@ -3306,9 +3428,11 @@ function mapPatchHeader(cells) {
     else if (/^(执行步骤|测试步骤|操作步骤)$/.test(c)) m.steps = ci;
     else if (/^维度$/.test(c)) m.dimension = ci;
     else if (/^层级$/.test(c)) m.layer = ci;
+    else if (/^(输入数据|输入|测试数据)$/.test(c)) m.input = ci;
   });
   if (m.id === undefined) return null;
-  if (m.expected === undefined && m.steps === undefined && m.dimension === undefined && m.layer === undefined) return null;
+  if (m.expected === undefined && m.steps === undefined && m.dimension === undefined
+    && m.layer === undefined && m.input === undefined) return null;
   return m;
 }
 
@@ -3333,8 +3457,9 @@ function parseRepairPatch(markdown) {
     const steps = map.steps !== undefined ? cells[map.steps] || '' : '';
     const dimension = map.dimension !== undefined ? cells[map.dimension] || '' : '';
     const layer = map.layer !== undefined ? cells[map.layer] || '' : '';
-    if (!expected && !steps && !dimension && !layer) continue;
-    out.set(id, { expected, steps, dimension, layer });
+    const input = map.input !== undefined ? cells[map.input] || '' : '';
+    if (!expected && !steps && !dimension && !layer && !input) continue;
+    out.set(id, { expected, steps, dimension, layer, input });
   }
   return out;
 }
