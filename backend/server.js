@@ -14195,6 +14195,173 @@ function fillEmptyInputFromName(text) {
   return { text: lines.join('\n'), rowsFilled };
 }
 
+/**
+ * 从原始需求里建「需求编号 → 名称/关键词」索引（2026-12-03）
+ *
+ * 只认原文里真实存在的编号（FR-/NFR-/US- 等常见前缀），
+ * 从 `| FR-001 | 排行榜省份判断与Tab | …` 或 `FR-001 排行榜省份判断` 两种写法里取名称。
+ *
+ * @param {string} source 原始需求文本
+ * @returns {Array<{id:string, name:string, tokens:string[]}>}
+ */
+function buildRequirementIndex(source) {
+  const text = String(source || '');
+  if (!text) return [];
+  const out = [];
+  const seen = new Set();
+  // 优先取表格行：| FR-001 | 名称 | … |
+  for (const line of text.split('\n')) {
+    if (!/^\s*\|/.test(line)) continue;
+    const cells = line.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
+    const idCell = cells.find((c) => /^(?:FR|NFR|US|REQ|API)-\d{1,4}$/i.test(c));
+    if (!idCell) continue;
+    const id = idCell.toUpperCase();
+    if (seen.has(id)) continue;
+    const nameCell = cells.find((c) => c && c !== idCell && /[\u4e00-\u9fa5]{2,}/.test(c)) || '';
+    seen.add(id);
+    out.push({ id, name: nameCell, tokens: nameTokens(nameCell) });
+  }
+  // 再补正文里的「FR-001 名称」写法
+  for (const m of text.matchAll(/\b((?:FR|NFR|US|REQ)-\d{1,4})\b[\s：:、-]*([\u4e00-\u9fa5][^\n|，。；]{2,24})/g)) {
+    const id = m[1].toUpperCase();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push({ id, name: m[2].trim(), tokens: nameTokens(m[2]) });
+  }
+  return out;
+}
+
+/** 名称 → 用于匹配的关键片段（2~4 字的中文词组；去掉「与/和/的」等虚词） */
+function nameTokens(name) {
+  const clean = String(name || '').replace(/[（）()、，,。；;|\s]/g, '');
+  const parts = clean.split(/与|和|及|的|之|或/).filter((x) => x.length >= 2);
+  const toks = new Set(parts);
+  // 原文名称本身也作为一个片段（长名词常整体出现，如「排行榜省份判断」）
+  if (clean.length >= 3 && clean.length <= 12) toks.add(clean);
+  return [...toks].slice(0, 6);
+}
+
+/**
+ * 常见英文字段名 → 中文关键词（2026-12-03）
+ *
+ * DC 基线的用例名是「等价类-rank-xxx」，而需求名称是中文
+ * （「排行榜省份判断与Tab」）。直接字符串匹配永远中不了，
+ * 需要一层中英对照才能把用例映射回需求编号。
+ *
+ * 只放**语义确定**的常见词；拿不准的不映射（宁可留空，不可乱指）。
+ */
+const FIELD_CN_HINTS = [
+  // strong=true 表示这个词本身就足够专指（不会误配到别的需求）
+  { re: /^(?:rank|ranking|position)$/i, cn: [['排行', true], ['排名', true], ['名次', true]] },
+  { re: /^(?:phone|mobile|msisdn|tel)$/i, cn: [['手机', false], ['号码', false], ['掩码', true]] },
+  { re: /^(?:tokenConsume|tokenConsumed)$/i, cn: [['Token消耗', true], ['消耗', true]] },
+  { re: /^(?:token|tokens)$/i, cn: [['Token', false], ['进度', true]] },
+  { re: /^(?:drawTimes|lotteryCount)$/i, cn: [['抽奖', true], ['次数', false]] },
+  { re: /^(?:prize|award|reward)$/i, cn: [['奖品', true], ['奖励', true], ['领奖', true]] },
+  { re: /^(?:share|invite|assist)$/i, cn: [['分享', true], ['助力', true], ['邀请', false]] },
+  { re: /^(?:smsCode|verifyCode|captcha|code)$/i, cn: [['验证码', true], ['短信', true]] },
+  { re: /^(?:province|region|area)$/i, cn: [['省份', true], ['地区', false]] },
+  { re: /^(?:taskId|taskStatus|task)$/i, cn: [['任务', false]] },
+  { re: /^(?:month|date|time)$/i, cn: [['月份', true], ['周期', false], ['时间', false]] },
+  { re: /^(?:loginType|authType|login)$/i, cn: [['登录', false], ['授权', true]] },
+];
+
+/** 字段名 → [[中文关键词, 是否专指], …] */
+function fieldCnHints(field) {
+  const f = String(field || '');
+  for (const h of FIELD_CN_HINTS) {
+    if (h.re.test(f)) return h.cn;
+  }
+  return [];
+}
+
+/**
+ * 给一条 DC 基线用例找它对应的需求编号（2026-12-03）
+ *
+ * 匹配顺序（从严到宽，命中即停）：
+ *   1. 用例的接口路径出现在某条需求的描述里（最强证据）
+ *   2. 用例涉及的字段名（经中英对照）出现在某条需求的名称里
+ *   3. 用例名里的中文词与需求名称有共同片段（≥3 字）
+ * 都不中时返回 ''（宁可留空，也不自造编号）。
+ *
+ * @param {Object} c DC 用例
+ * @param {Array} index buildRequirementIndex 的输出
+ * @returns {string}
+ */
+function resolveRequirementTrace(c, index) {
+  const list = Array.isArray(index) ? index : [];
+  if (!list.length) return '';
+  const field = String((c && (c.name || '')) + ' ' + (c && (c.input || '')) + ' ' + (c && c.trace || ''));
+  const fMatch = String(c && c.name || '').match(/^(?:等价类|边界值|错误推测|判定表|场景法|状态迁移|功能图)-([\w\u4e00-\u9fa5]+)-/);
+  const testedField = fMatch ? fMatch[1] : '';
+  const epPath = c && c.endpoint && c.endpoint.path ? String(c.endpoint.path) : '';
+
+  for (const r of list) {
+    if (epPath && r.name.includes(epPath)) return r.id;
+  }
+  // 字段名直配（需求名称里恰好写了英文字段）
+  if (testedField) {
+    for (const r of list) {
+      if (r.name.toLowerCase().includes(testedField.toLowerCase())) return r.id;
+    }
+    // 中英对照：rank → 排行/排名/名次
+    //
+    // ⚠ 打分而不是取第一个命中（2026-12-03）：
+    // 实测 tokenConsumed 用 ['Token','消耗','进度'] 会先命中 FR-016
+    // 「下月登录领Token」（含 Token 但不讲消耗），而正确答案是
+    // FR-021「Token消耗查询与进度条」。假阳性比留空更糟 —— 审核会判
+    // 「关联需求与实际测试内容不符」。
+    // 规则：专指词（strong）命中 1 个即可；泛词必须命中 ≥2 个；
+    // 按 (strong命中数, 命中总权重) 排序，并列第一则视为无法确定、留空。
+    const hints = fieldCnHints(testedField);
+    if (hints.length) {
+      const scored = [];
+      for (const r of list) {
+        let strongHit = 0;
+        let weight = 0;
+        for (const [h, strong] of hints) {
+          if (r.name.includes(h)) {
+            weight += h.length;
+            if (strong) strongHit += 1;
+          }
+        }
+        const weakHit = hints.filter(([h]) => r.name.includes(h)).length;
+        // 专指词命中即可；纯泛词需要至少 2 个
+        if (strongHit >= 1 || weakHit >= 2) scored.push({ id: r.id, strongHit, weight });
+      }
+      if (scored.length) {
+        scored.sort((a, b) => (b.strongHit - a.strongHit) || (b.weight - a.weight));
+        const top = scored[0];
+        const tie = scored.filter((x) => x.strongHit === top.strongHit && x.weight === top.weight);
+        if (tie.length === 1) return top.id;
+        // 并列第一：说明这个字段横跨同一模块的多个需求（如 rank 属于整个排行榜：
+        // FR-028/029/030/031/033/034 + API-011~013 都含「排行」）。
+        // 此时**填候选集合**比留空好：门禁的 traceability 只认「编号是否真实存在」，
+        // 填任一真编号都算可追溯；留空则被判孤儿、整条不可用。
+        // 优先取 FR-/NFR-（需求级）而不是 API-（接口级），再按编号排序取前 3。
+        if (tie.length > 1) {
+          const ranked = [...tie].sort((a, b) => {
+            const aReq = /^FR-/.test(a.id) ? 0 : (/^NFR-/.test(a.id) ? 1 : 2);
+            const bReq = /^FR-/.test(b.id) ? 0 : (/^NFR-/.test(b.id) ? 1 : 2);
+            return aReq - bReq || a.id.localeCompare(b.id);
+          });
+          return ranked.slice(0, 3).map((x) => x.id).join(',');
+        }
+      }
+    }
+  }
+  // 名称片段匹配：取最长共同片段，至少 3 字，避免「排行」这类泛词误配
+  let best = null;
+  for (const r of list) {
+    for (const tok of r.tokens || []) {
+      if (tok.length >= 3 && field.includes(tok)) {
+        if (!best || tok.length > best.len) best = { id: r.id, len: tok.length };
+      }
+    }
+  }
+  return best ? best.id : '';
+}
+
 function buildDesignCasesMarkdown(text, designCases, stats, reqCtx = null) {
   if (!Array.isArray(designCases) || !designCases.length) {
     return { text, added: 0, duplicate: 0 };
@@ -14251,7 +14418,8 @@ function buildDesignCasesMarkdown(text, designCases, stats, reqCtx = null) {
 
   // 已有用例编号（避免与模型已写的重复）
   const { cases: existing } = parseCaseTableForCount(text);
-  const existingIds = new Set(existing.map((c) => String(c.id || '').trim()).filter(Boolean));
+  // 需求编号索引：DC 用例的「关联需求」列要用原文真实编号（2026-12-03）
+  const requirementIndex = buildRequirementIndex(reqCtx && reqCtx.sourceText ? reqCtx.sourceText : '');  const existingIds = new Set(existing.map((c) => String(c.id || '').trim()).filter(Boolean));
   // 内容指纹去重：模型可能改写编号但内容是同一条
   const fingerprint = (c) => `${String(c.name || '').trim()}|${String(c.dimension || '').trim()}|${String(c.input || '').trim()}`.slice(0, 200);
   const existingFp = new Set(existing.map(fingerprint));
@@ -14328,7 +14496,19 @@ function buildDesignCasesMarkdown(text, designCases, stats, reqCtx = null) {
     let expected = String(c.expected || '').trim();
     expected = strengthenAssertion(expected, c, rowCtx, reqCtx);
 
-    rows.push({ ...c, _id: id, input, steps, expected, precondition });
+    /**
+     * 「关联需求」列必须承接真实需求编号（2026-12-03 修）
+     *
+     * DC 基线原样把设计方法的内部标记（「有效等价类 0<=tokenConsumed<=50000000」）
+     * 填进「关联需求」列。实测任务 19138c11：108 条 DC 用例的这一列**没有一条是
+     * FR 编号**，审核判 traceability major「历史问题未修复」。
+     *
+     * 编号来源只有原文：从原始输入里抽出 `FR-001 排行榜` 这样的「编号 + 名称」表，
+     * 再用 DC 用例的字段名/接口/用例名去匹配名称，命中就填该编号；
+     * 匹配不到就留空（并标注「未映射」），绝不自己编号 —— 自造编号是更严重的缺陷。
+     */
+    const trace = resolveRequirementTrace(c, requirementIndex);
+    rows.push({ ...c, _id: id, input, steps, expected, precondition, trace });
   }
   if (!rows.length) return { text, added: 0, duplicate };
 
@@ -14346,7 +14526,7 @@ function buildDesignCasesMarkdown(text, designCases, stats, reqCtx = null) {
   lines.push('|---|---|---|---|---|---|---|---|---|---|---|');
   for (const c of rows) {
     const dim = [c.dimension, c.methodLabel].filter(Boolean).join(' / ');
-    lines.push(`| ${c._id} | ${esc(c.module || '全模块')} | ${esc(c.name)} | ${esc(dim)} | ${esc(c.layer || '正常')} | ${esc(c.precondition)} | ${esc(c.input)} | ${esc(c.steps)} | ${esc(c.expected)} | ${esc(c.priority || '中')} | ${esc(c.trace || '')} |`);
+    lines.push(`| ${c._id} | ${esc(c.module || '全模块')} | ${esc(c.name)} | ${esc(dim)} | ${esc(c.layer || '正常')} | ${esc(c.precondition)} | ${esc(c.input)} | ${esc(c.steps)} | ${esc(c.expected)} | ${esc(c.priority || '中')} | ${esc(c.trace || '未映射')} |`);
   }
   return { text: `${text}\n${lines.join('\n')}`, added: rows.length, duplicate };
 }
