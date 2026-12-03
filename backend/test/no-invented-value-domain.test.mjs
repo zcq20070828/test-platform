@@ -128,6 +128,30 @@ t('有上下文时接口用例落在需求真码上（端到端）', async () =>
     `成功码提取错误：${JSON.stringify(ctx.successCode)}`);
 });
 
+// ---- 修复循环该走外科式还是全文重写 ----
+
+t('行级问题（步骤/断言/占位）优先走外科式，不拖去全文重写', () => {
+  // 实测任务 070f465b：164 条里 82 条是行级问题（占位步骤 39 + 步骤不可执行 43），
+  // 但模板残留也命中 hasFabricationIssue → 只跑了全文重写，
+  // 两次都因缩水 29%/25% 被拒 → 三轮检查可用率卡在 44.5% 一分没动。
+  assert.ok(/const SURGICAL_REASONS = new Set\(\[/.test(SERVER), '没有行级问题归类');
+  for (const r of ['weakAssertion', 'badSteps', 'placeholderSteps', 'placeholderPrecondition']) {
+    assert.ok(SERVER.includes("'" + r + "'"), 'SURGICAL_REASONS 漏了 ' + r);
+  }
+  assert.ok(/const hasSurgicalTargets = surgicalTargets\.length > 0/.test(SERVER),
+    '没有统计可外科修复的目标数');
+  // 模板残留只有在「没有行级目标」时才单独触发全文重写
+  assert.ok(/templateResiduePass === false && !hasSurgicalTargets/.test(SERVER),
+    '模板残留仍会无条件触发全文重写，把行级问题一起拖走');
+});
+
+t('提示词禁止模板占位步骤（否则模型一直这么写）', () => {
+  assert.ok(/「执行步骤」必须写具体的操作对象与数据/.test(SERVER), '提示词没要求步骤具体化');
+  assert.ok(/按输入数据构造条件/.test(SERVER) && /禁止/.test(SERVER),
+    '提示词没点名禁止「按输入数据构造条件」这类占位');
+  assert.ok(/前置条件.*同样不能写.*系统已部署/s.test(SERVER), '没约束前置条件');
+});
+
 console.log('');
 await runAll();
 console.log(`\n结果：${pass} 通过 / ${fail} 失败`);
