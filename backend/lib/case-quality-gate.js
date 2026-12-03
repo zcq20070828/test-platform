@@ -199,6 +199,26 @@ function isSingleCharPlaceholder(input) {
 }
 
 /**
+ * 泛指占位账号/数据（2026-12-03）
+ *
+ * 实测任务 177453d5（原始需求·算力大作战）：约 40 条用例的输入/步骤写
+ *   「账号 A 登录活动页」「userId=账号A」「账号 B 已领取 3 次」
+ * 这是**泛指占位**，不是具体测试数据：执行者不知道「账号 A」是哪个手机号、
+ * 什么状态、在哪注册的，照做不了。审核判 placeholder major。
+ *
+ * 与「单字母字段值占位」不同：这里是业务描述里的主语用了「账号 A/B/C」这种代号。
+ * 判据要收窄，避免误杀正常表述：
+ *   · 只认「账号/用户/测试账号/测试用户 + 空格? + 单个大写字母」；
+ *   · 排除「账号A类」「账号B端」这种后面还跟着中文的（那是分类不是代号）；
+ */
+const GENERIC_ACCOUNT_PLACEHOLDER = /(?:账号|用户|测试账号|测试用户|测试账户)\s*[A-Z](?![\u4e00-\u9fa5A-Za-z0-9])/;
+
+/** 是否含「账号 A」这类泛指占位 */
+function hasGenericAccountPlaceholder(text) {
+  return GENERIC_ACCOUNT_PLACEHOLDER.test(String(text || ''));
+}
+
+/**
  * 标称长度与实际值长度不符（2026-12-03）
  *
  * 实测任务 ad6705cd：
@@ -639,6 +659,18 @@ export function inspectCase(c, ctx = {}) {
     // 输入与前置都空 → 无法执行
     reasons.push('missingField');
     details.push('输入数据与前置条件均为空');
+  }
+
+  // 4a) 泛指占位账号（「账号 A 登录…」）
+  //
+  // 实测任务 177453d5（原始需求·算力大作战）：约 40 条用例写「账号 A 登录活动页」
+  // 「userId=账号A」「账号 B 已领取 3 次」。这是**泛指代号**，执行者不知道
+  // 「账号 A」是哪个手机号、什么状态，照做不了，审核判 placeholder major。
+  // 放在输入分支之外：输入为空但步骤里用「账号 A」同样不可执行。
+  if (hasGenericAccountPlaceholder(c.input) || hasGenericAccountPlaceholder(c.steps)
+    || hasGenericAccountPlaceholder(c.precondition)) {
+    reasons.push('placeholderAccount');
+    details.push('用「账号 A/B」这类泛指代号，执行者不知道是哪个手机号/什么状态，无法照做');
   }
 
   // 4b) 标称长度与实输入是否一致（2026-12-03）
@@ -3267,6 +3299,8 @@ export function buildSurgicalRepairPrompt(report, options = {}) {
     // 单字母占位（authType="A"）与标称长度不符（称 129 实 74）都只能改输入数据列
     if (c.reasons.includes('placeholderInput')) needs.push('输入数据');
     if (c.reasons.includes('declaredLengthMismatch')) needs.push('输入数据');
+    // 「账号 A/B」泛指代号要改成具体账号标识（手机号/uid + 状态）
+    if (c.reasons.includes('placeholderAccount')) needs.push('执行步骤+输入数据');
     return needs;
   });
   // 只要有任一待修用例需要改「输入数据」，补丁表就带上该列

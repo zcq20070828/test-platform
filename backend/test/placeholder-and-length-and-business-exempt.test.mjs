@@ -126,5 +126,50 @@ t('前端把 business 显示为「业务理解差异」而不是内部值', () =
     '前端直接暴露 business 内部值');
 });
 
+
+// ---- 泛指占位账号（「账号 A」）与总数分项矛盾 ----
+
+t('「账号 A 登录活动页」这类泛指代号判不可用', () => {
+  const cases = [
+    { id: 'TC-006', name: '任务完成', dimension: '③ 流程 / 场景法', layer: '正常',
+      precondition: '活动已上线', input: '任务=开启备份',
+      steps: '1. 已登录账号 A 进入活动页 2. 完成任务并返回',
+      expected: '按钮由【待领取】变【已完成】' },
+    { id: 'TC-009', name: '用户对比', dimension: '① 用户 / 等价类划分法', layer: '正常',
+      precondition: '两类账号各一', input: '移动用户 A、异网用户 B',
+      steps: '1. 分别登录查询 2. 对比结果', expected: '两类结果不同' },
+  ];
+  for (const c of cases) {
+    const r = inspectCase(c, ctx);
+    assert.ok(!r.usable, c.id + ' 未判不可用');
+    assert.ok(r.reasons.includes('placeholderAccount'), c.id + ' 原因不对：' + r.reasons);
+  }
+});
+
+t('「账号A类」「用户B端」这类分类表述不被判为占位账号', () => {
+  const c = { id: 'TC-020', name: '分类', dimension: '① 用户 / 等价类划分法', layer: '正常',
+    precondition: '已登录', input: '账号A类用户',
+    steps: '1. 用账号A类用户登录 2. 查看可见范围',
+    expected: '可见全部任务且入口文案为「全部任务」' };
+  const r = inspectCase(c, ctx);
+  // 只关心是否被「占位账号」误判；断言强弱是另一条检查，与本次改动无关
+  assert.ok(!r.reasons.includes('placeholderAccount'), '账号A类被判占位账号：' + r.reasons);
+});
+
+t('reconcileDeclaredTotal 容忍 **加粗** 插在词与冒号之间', () => {
+  // 实测 177453d5：「本次**总计**:198 个（去重后；由 TC 组 142 + DIM 组 42 + DC 组 14 构成）」
+  // 原正则要求「总计」后直接是冒号，加粗符号 ** 插在中间就匹配不到，
+  // 于是总数三处矛盾（198 / 283 / 196）一直修不掉。
+  const idx = SERVER.indexOf('function reconcileDeclaredTotal');
+  assert.ok(idx > 0, '找不到 reconcileDeclaredTotal');
+  const block = SERVER.slice(idx, idx + 1400);
+  assert.ok(/\[\*\\s\]/.test(block), '没有容忍加粗符号与空白');
+});
+
+t('提示词禁止「账号 A/B」泛指代号', () => {
+  assert.ok(/禁止用「账号 A」「用户 B」这类泛指代号/.test(SERVER), '提示词没禁止泛指代号');
+  assert.ok(/可直接使用的标识/.test(SERVER), '没要求给出可直接使用的标识');
+});
+
 console.log(`\n结果：${pass} 通过 / ${fail} 失败`);
 process.exit(fail ? 1 : 0);
