@@ -122,17 +122,33 @@ function filterRealFields(spec) {
  * @param {Array<{name,type,min,max,minLength,maxLength,values}>} fields
  * @returns {Object} inputSpec
  */
-function buildInputSpecFromFields(fields) {  const spec = {};
+function buildInputSpecFromFields(fields) {
+  const spec = {};
   for (const f of fields || []) {
     const name = f.name || f.field || 'field';
     const type = f.type || 'string';
+    // 只在**调用方显式给了**范围/长度时才带上约束（2026-12-02）
+    //
+    // 原来 number 兜底 `min:0, max:100`、string 兜底 `maxLength:255`。
+    // 模型调 9dem 工具时常只传 `{name:'rank', type:'number'}`，
+    // 于是 rank 被当成 0~100 的数值域，生成 `rank=0/50/100/101` 的等价类与边界用例。
+    // 实测任务 19138c11：需求里 rank 是「排行榜名次，前1000名有明细」，
+    // 根本没有 0~100 这个约束 —— 审核判「编造取值范围」。
+    // 这与 buildInputSpecFromTask / fieldBounds 是同一类错误：把默认值当需求事实。
+    // 三处入口必须一致：拿不到真实范围就不给范围，下游 hasNumericBounds=false，
+    // 不生成依赖边界的用例。
     const s = { type };
     if (type === 'number') {
-      s.min = f.min ?? f.minimum ?? 0;
-      s.max = f.max ?? f.maximum ?? 100;
+      const mn = f.min ?? f.minimum;
+      const mx = f.max ?? f.maximum;
+      if (mn != null) s.min = mn;
+      if (mx != null) s.max = mx;
+      if (Array.isArray(f.range) && f.range.length >= 2) s.range = f.range;
     } else if (type === 'string') {
-      s.minLength = f.minLength ?? f.min_length ?? 0;
-      s.maxLength = f.maxLength ?? f.max_length ?? 255;
+      const mnl = f.minLength ?? f.min_length;
+      const mxl = f.maxLength ?? f.max_length;
+      if (mnl != null) s.minLength = mnl;
+      if (mxl != null) s.maxLength = mxl;
     } else if (type === 'enum') {
       s.values = f.values || [];
     }
