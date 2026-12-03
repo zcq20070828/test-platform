@@ -152,6 +152,28 @@ t('提示词禁止模板占位步骤（否则模型一直这么写）', () => {
   assert.ok(/前置条件.*同样不能写.*系统已部署/s.test(SERVER), '没约束前置条件');
 });
 
+// ---- DC 基线的关联需求列必须承接真实编号 ----
+
+t('DC 用例的「关联需求」列承接原文真实编号，不自造', () => {
+  // 实测 19138c11：108 条 DC 用例的该列全填「有效等价类 xxx」，没有一条 FR 编号，
+  // 审核判 traceability major「历史问题未修复」。
+  assert.ok(/function buildRequirementIndex/.test(SERVER), '没有需求编号索引');
+  assert.ok(/function resolveRequirementTrace/.test(SERVER), '没有编号映射函数');
+  assert.ok(SERVER.includes('buildRequirementIndex(reqCtx && reqCtx.sourceText'),
+    '没从原文建索引');
+  assert.ok(SERVER.includes('const trace = resolveRequirementTrace(c, requirementIndex)'),
+    'DC 行没走编号映射');
+  // 宁可留空也不能自造编号
+  assert.ok(/宁可留空，也不自造编号/.test(SERVER), '没有「不自造编号」的约束说明');
+});
+
+t('字段名到需求编号要有中英对照（rank → 排行/排名/名次）', () => {
+  assert.ok(SERVER.includes('const FIELD_CN_HINTS = ['), '没有中英对照表');
+  assert.ok(SERVER.includes("['排行', true]"), 'rank 没有映射到「排行」');
+  // 专指词 vs 泛词：泛词必须命中两个以上，避免 tokenConsumed 误配到「下月登录领Token」
+  assert.ok(SERVER.includes('strongHit'), '没有专指/泛词区分');
+});
+
 console.log('');
 await runAll();
 console.log(`\n结果：${pass} 通过 / ${fail} 失败`);
