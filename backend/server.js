@@ -20095,16 +20095,22 @@ ${reviewContext.caseQuality.summary ? `- 结论：${reviewContext.caseQuality.su
      *
      * 这是本次修复的核心：同一句话在两种输入下含义相反，
      * 必须显式告诉审核员「这次要不要看关联需求」。
+     *
+     * 用 if/else 而不是嵌套三元 —— 上一版三元少写一个右括号导致
+     * server.js 启动即 SyntaxError（2026-12-03）。这种多分行模板字符串
+     * 放进三元里极易数错括号，改成 if/else 后结构一目了然。
      */
-    const traceAuditSection = reviewContext.agentId === 'test-case-generator'
-      ? (inputHasIdSystem
-        ? `
+    let traceAuditSection = '';
+    if (reviewContext.agentId === 'test-case-generator') {
+      if (inputHasIdSystem) {
+        traceAuditSection = `
 【「关联需求」列的审核口径】
 本次输入**含需求编号体系**（检测到 ${srcReqIds.size} 个 FR/NFR/API 编号）——
 说明上游已产出测试需求/需求分析报告。用例的「关联需求」列**必须**引用这些真实编号。
 若填的是「有效等价类 xxx」「边界」这类设计方法标记，或编号在原文不存在，判 traceability 缺陷。
-`
-        : `
+`;
+      } else {
+        traceAuditSection = `
 【「关联需求」列的审核口径 —— 本次不看这一列】
 本次输入是**原始产品需求**，正文里没有 FR-001 这类需求编号体系
 （检测到 ${srcReqIds.size} 个编号，不足 2 个）。
@@ -20115,8 +20121,9 @@ ${reviewContext.caseQuality.summary ? `- 结论：${reviewContext.caseQuality.su
 - 该列填「有效等价类 xxx」这类设计方法标记时，最多按**格式建议**（minor）提一句，不得计入 major；
 - 覆盖完整性请按「功能点/接口/验收标准是否被覆盖」判断，用**功能点名称**指认缺失项，
   不要要求它给出需求编号。
-`))
-      : '';
+`;
+      }
+    }
 
 
 
