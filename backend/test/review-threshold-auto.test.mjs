@@ -21,6 +21,10 @@ import { fileURLToPath } from 'node:url';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(here, '..', '..');
 const SERVER = fs.readFileSync(path.join(ROOT, 'backend', 'server.js'), 'utf8');
+const __verdictModRaw = await import(
+  path.resolve(ROOT, 'backend', 'lib', 'review-verdict.js')
+);
+globalThis.__verdictMod = __verdictModRaw;
 const { computeAutoReviewThreshold, computeAutoDensityLimit } = await import(
   path.resolve(ROOT, 'backend', 'lib', 'review-threshold-auto.js')
 );
@@ -148,6 +152,37 @@ t('密度线随审核阈值一起自适应，且都从 DB 恢复', () => {
   // 密度阈值声明要可变（let）
   assert.ok(/let CASE_REVIEW_MAJOR_DENSITY_LIMIT =/.test(SERVER), '密度线仍是 const，无法自适应');
 });
+
+// ---- 门禁未达标时要说明「哪几项没过」（2026-12-04）----
+
+t('门禁未达标时 verdict 文案列出未过项，不再只说「门禁未达标」', () => {
+  // 实测 2299dc51：可用率 100%、九维覆盖 100%，但 pass=false
+  // 因为 dataConsistency / assertionKind / codeConsistency / templateResidue 没过。
+  // 只写「门禁未达标」会让用户看到「可用率 100% 却说未达标」而困惑。
+  const { decideReviewVerdictByDensity } = require_verdict();
+  const r = decideReviewVerdictByDensity(
+    [{ score: 64 }, { score: 76 }, { score: 73 }],
+    {
+      threshold: 69, softThreshold: 64, gatePassed: false, totalCases: 215,
+      gateFailedChecks: ['输入数据一致性', '接口/UI 断言匹配', '同接口成功码唯一', '模板残留'],
+    },
+  );
+  assert.strictEqual(r.verdict, 'passed');
+  assert.ok(/未过项/.test(r.reason), '文案没列出未过项');
+  assert.ok(/输入数据一致性/.test(r.reason), '没点出具体检测项');
+  assert.ok(!/^门禁未达标但/.test(r.reason), '仍是含糊的旧文案');
+});
+
+t('服务端把失败检测项名传给判定层', () => {
+  assert.ok(/gateFailedChecks/.test(SERVER), '没有传失败检测项');
+  assert.ok(/输入数据一致性/.test(SERVER), '映射表里没有中文名');
+});
+
+function require_verdict() {
+  // 同步读取（本文件顶部已用 await import，这里复用同一模块）
+  // 通过全局缓存取回：重新 import 是异步的，故用已加载的模块对象
+  return globalThis.__verdictMod;
+}
 
 console.log(`\n结果：${pass} 通过 / ${fail} 失败`);
 process.exit(fail ? 1 : 0);
