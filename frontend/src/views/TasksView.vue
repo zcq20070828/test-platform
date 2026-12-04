@@ -55,7 +55,9 @@ const reviewVerdictMeta = computed(() => {
     case 'passed_with_notes':
       return { type: 'warning' as const, label: `已交付 · 附 ${noteCount || ''} 条改进建议`.replace('附  条', '附') }
     case 'inconclusive':
-      return { type: 'info' as const, label: '审核未定论（已放行）' }
+      // 2026-12-04：审核全挂时不能只说「未定论」——用户会以为审过但结论模糊。
+      // 实测 ba013b7e 三个审核员全部因流式超时输出为空，任务却显示为已交付。
+      return { type: 'warning' as const, label: '⚠️ 未经审核（审核服务异常，已放行，请人工复核质量）' }
     case 'veto':
       return { type: 'danger' as const, label: '审核未通过（一票否决）' }
     case 'failed':
@@ -77,7 +79,7 @@ function rowVerdictMeta(row: any): { type: 'success' | 'warning' | 'danger' | 'i
     case 'passed_with_notes':
       return { type: 'warning', label: `已交付 · 附 ${noteCount} 条改进建议`, short: '已交付·附建议' }
     case 'inconclusive':
-      return { type: 'info', label: '有效评审不足，已放行', short: '未定论' }
+      return { type: 'warning', label: '审核服务异常，未经审核即放行，请人工复核质量', short: '未经审核' }
     case 'veto':
       return { type: 'danger', label: '审核未通过（一票否决）', short: '否决' }
     case 'failed':

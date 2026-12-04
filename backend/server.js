@@ -17816,6 +17816,8 @@ async function callOpenClawAPI(agentId, taskInput, streamCallback, messagesOverr
       'test-case-generator',   // 九维 × 黑盒9法，300+ 条用例
       'test-requirement-analyzer', // 长需求文档逐条抽取
       'ai-app-tester',
+      // 审核员同样要吞十几万字再逐条比对，单次调用天然长（2026-12-04）
+      'ai-quality-reviewer-1', 'ai-quality-reviewer-2', 'ai-quality-reviewer-3',
     ]);
     const defaultTimeoutMs = HEAVY_AGENTS.has(agentId) ? 1800000 : 900000;
     const perAttemptTimeout = Number(process.env.AGENT_CALL_TIMEOUT_MS) > 0
@@ -18000,8 +18002,21 @@ async function callOpenClawAPI(agentId, taskInput, streamCallback, messagesOverr
         // 轻活仍是 5 分钟（真有死连接也不用等太久）。AGENT_STREAM_IDLE_TIMEOUT_MS
         // 可全局覆盖。
         let lastChunkTime = Date.now();
+        /**
+         * 重活智能体：流式静默预算放宽到 20 分钟（2026-12-04 补审核员）
+         *
+         * 实测任务 ba013b7e：交付物 19 万字，三个审核员全部触发
+         * `Stream idle timeout (1317714ms, 阈值 300000ms)` —— 静默 22 分钟，
+         * 被 5 分钟的空闲看门狗掐断，输出为空，判定 inconclusive 后被自动放行。
+         * 也就是说**审核完全没跑起来，任务却显示已交付**，比判不合格更糟。
+         *
+         * 审核员要读完十几万字再逐条比对原文，思考期天然很长，
+         * 与大生成任务同级，必须进重活名单。
+         */
         const STREAM_IDLE_HEAVY_AGENTS = new Set([
           'test-case-generator', 'test-requirement-analyzer', 'ai-app-tester',
+          // 三个审核员（2026-12-04）
+          'ai-quality-reviewer-1', 'ai-quality-reviewer-2', 'ai-quality-reviewer-3',
         ]);
         const streamIdleTimeoutMs = Number(process.env.AGENT_STREAM_IDLE_TIMEOUT_MS) > 0
           ? Number(process.env.AGENT_STREAM_IDLE_TIMEOUT_MS)
