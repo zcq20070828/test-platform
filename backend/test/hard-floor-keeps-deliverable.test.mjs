@@ -46,10 +46,30 @@ function gateBranch() {
 
 t('低于硬底线不再 return success:false（会丢掉全部交付物）', () => {
   const block = gateBranch();
-  // 允许出现 belowHardFloor 判断，但不允许作为 return 的守卫
-  assert.ok(!/低于硬底线 \$\{CASE_QUALITY_HARD_FLOOR\}，拒绝交付[\s\S]{0,200}return \{\s*success: false/.test(block),
-    '仍然在硬底线处直接 return success:false');
-  assert.ok(/belowHardFloor/.test(block), '没有 belowHardFloor 标记');
+  // 必须剔除注释再判 —— 注释里写着「原来这里 return { success: false }」，
+  // 直接正则匹配会把它当成真代码（我第一版就这样误判了一次）。
+  const code = block.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+  assert.ok(!/return\s*\{\s*success:\s*false/.test(code),
+    '门禁分支里仍有 return success:false（执行会被短路，物化全跳过）');
+  assert.ok(/belowHardFloor/.test(code), '没有 belowHardFloor 标记');
+});
+
+t('判定链完整：门禁改 text → result 用它 → executeTaskAsync 才会物化', () => {
+  // 这条链断在任何一环，都会重现 e8f4ce12 的症状（result 只有失败占位）。
+  const gateStart = SERVER.indexOf('if (!gateReport.pass) {');
+  const resIdx = SERVER.indexOf('const result = { success: true, text, skillExecutions };');
+  const execIdx = SERVER.indexOf('if (result && result.success !== false)');
+  assert.ok(gateStart > 0 && resIdx > 0 && execIdx > 0, '找不到关键位置');
+  // ① 门禁在 result 构造之前（否则改了 text 也用不上）
+  assert.ok(gateStart < resIdx, '门禁排在 result 构造之后，改 text 无效');
+  // ② result 用 text 变量构造（不是原始 modelOutput）
+  assert.ok(/const result = \{ success: true, text, skillExecutions \}/.test(SERVER),
+    'result 没用门禁修改后的 text');
+  // ③ executeTaskAsync 的物化门槛是 success !== false
+  assert.ok(execIdx > 0, '找不到 success 判定');
+  // ④ 横幅确实拼进了 text
+  const block = SERVER.slice(gateStart, gateStart + 4000);
+  assert.ok(/text = banner \+ text/.test(block), '强警告横幅没有拼进 text');
 });
 
 t('低于硬底线时加「严重质量警告」横幅，而不是普通提示', () => {
