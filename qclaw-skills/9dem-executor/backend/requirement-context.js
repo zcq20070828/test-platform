@@ -603,6 +603,53 @@ function extractMissingInSource(text) {
 }
 
 /**
+ * 提取签名串的字段构成（2026-12-03）
+ *
+ * 需求原文常见写法：
+ *   「| sign | 字符串 | 是 | Md5对字符串（clientId+interfaceVersion+timestamp+traceId）进行hash处理 |」
+ *   「sign 为指定字段串的 Md5（clientId+interfaceVersion+timestamp+traceId+clawUid+...）」
+ *
+ * 这是**确定性可提取**的规则：签名串由哪几个字段按顺序拼接而成。
+ * 实测任务 37280014：#2 —— 原文 smsSend 明确是四字段
+ * （clientId+interfaceVersion+timestamp+traceId），而 TC-009 第 4 组按五字段
+ * （多加了 loginName）算 sign 并期望 103000，与原文定义冲突，审核判 fact major。
+ *
+ * @param {string} text
+ * @returns {Array<{fields:string[], raw:string, near?:string}>} 去重后的签名构成列表
+ */
+function extractSignCompositions(text) {
+  const src = String(text || '');
+  const out = [];
+  const seen = new Set();
+
+  // 形态一：括号里用 + 连接的字段清单，前面 30 字内出现 sign/Md5/hash
+  const RE_BRACKET = /(?:sign|签名)[^。\n]{0,60}?[（(]([A-Za-z][A-Za-z0-9_]*(?:\s*[+＋]\s*[A-Za-z][A-Za-z0-9_]*){1,12})[)）]/gi;
+  for (const m of src.matchAll(RE_BRACKET)) {
+    const fields = m[1].split(/\s*[+＋]\s*/).map((x) => x.trim()).filter(Boolean);
+    if (fields.length < 2) continue;
+    const key = fields.map((f) => f.toLowerCase()).sort().join('|');
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const near = src.slice(Math.max(0, m.index - 60), m.index + m[0].length).replace(/\s+/g, ' ');
+    out.push({ fields, raw: m[0].trim(), near });
+  }
+
+  // 形态二：表格里「Md5对字符串（A+B+C）」独立出现（sign 在别的单元格）
+  const RE_MD5 = /Md5\s*对?字符串[^（(]{0,10}[（(]([A-Za-z][A-Za-z0-9_]*(?:\s*[+＋]\s*[A-Za-z][A-Za-z0-9_]*){1,12})[)）]/gi;
+  for (const m of src.matchAll(RE_MD5)) {
+    const fields = m[1].split(/\s*[+＋]\s*/).map((x) => x.trim()).filter(Boolean);
+    if (fields.length < 2) continue;
+    const key = fields.map((f) => f.toLowerCase()).sort().join('|');
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const near = src.slice(Math.max(0, m.index - 60), m.index + m[0].length).replace(/\s+/g, ' ');
+    out.push({ fields, raw: m[0].trim(), near });
+  }
+
+  return out;
+}
+
+/**
  * 一次性提取完整需求上下文
  *
  * @param {string} requirementText - 原始需求文本
@@ -627,6 +674,8 @@ function deriveRequirementContext(requirementText) {
     hasUI: detectHasUI(text),
     stateValues: extractStateValues(text),
     fieldConstraints: extractFieldConstraints(text),
+    // 签名串由哪些字段拼成（2026-12-03）：用例里的 sign 必须按这个清单算
+    signCompositions: extractSignCompositions(text),
     // 有没有真正拿到可用的需求上下文（决定模板要不要降级）
     hasAny: !!(success || endpoints.length || extractHttpCodes(text).length),
   };
@@ -645,4 +694,5 @@ module.exports = {
   extractMissingInSource,
   extractStateValues,
   extractFieldConstraints,
+  extractSignCompositions,
 };
