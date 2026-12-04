@@ -645,6 +645,18 @@ export function decideReviewVerdictByDensity(results, options = {}) {
 
   const minValid = Number(options.minValid ?? 2);
 
+  /**
+   * 门禁未达标时的文案要点明「哪几项没过」（2026-12-04）
+   *
+   * 实测 2299dc51：可用率 100%、九维覆盖 100%，但 pass=false 因为
+   * dataConsistency / assertionKind / codeConsistency / templateResidue 四项没过。
+   * 只写「门禁未达标」会让用户看到「可用率 100% 却说未达标」而困惑。
+   */
+  const gateFailText = (() => {
+    const checks = Array.isArray(options.gateFailedChecks) ? options.gateFailedChecks.filter(Boolean) : [];
+    return checks.length ? `（未过项：${checks.length > 5 ? `${checks.slice(0, 5).join('、')} 等 ${checks.length} 项` : checks.join('、')}）` : '';
+  })();
+
   // 门禁未达标：客观硬事实优先，用原阈值判定（与历史行为一致）
   if (!gatePassed) {
     if (validScores.length < minValid) {
@@ -661,8 +673,8 @@ export function decideReviewVerdictByDensity(results, options = {}) {
       passed,
       verdict: passed ? 'passed' : 'failed',
       reason: passed
-        ? `门禁未达标但审核中位数 ${median} ≥ ${threshold}（评分 ${validScores.join(', ')}）`
-        : `门禁未达标，审核中位数 ${median} < ${threshold}（评分 ${validScores.join(', ')}）`,
+        ? `门禁客观检查未通过${gateFailText}，但审核中位数 ${median} ≥ ${threshold}（评分 ${validScores.join(', ')}）：按审核结论放行，门禁未过项请人工确认`
+        : `门禁客观检查未通过${gateFailText}，审核中位数 ${median} < ${threshold}（评分 ${validScores.join(', ')}）`,
     };
   }
 

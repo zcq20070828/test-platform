@@ -18717,6 +18717,57 @@ async function executeTaskWithReview(task, userId = null) {
         // 门禁达标 + 无 blocker + major 密度 ≤3% 放行；≤6% 带意见放行。
         const gateForVerdict = taskCaseQualityReports.get(task.id);
         const gateObjectivelyPassed = !!(gateForVerdict && gateForVerdict.applicable && gateForVerdict.pass);
+        // 诊断（2026-12-04）：实测 2299dc51 门禁可用率 100% 但 verdict 写「门禁未达标」。
+        // 打出 get 到的到底是不是完整 gate 对象，避免「取不到就静默当未达标」。
+        console.log(
+          `[TaskWithReview] ${task.id} 门禁快照: ${gateForVerdict
+            ? `applicable=${gateForVerdict.applicable} pass=${gateForVerdict.pass} total=${gateForVerdict.total} usableRate=${gateForVerdict.usabilityRate}`
+            : '(注册表里没有该任务的 gate 报告)'}`
+        );
+        /**
+         * 门禁未达标时，把**具体哪几项没过**告诉判定层（2026-12-04）
+         *
+         * 实测 2299dc51：可用率 100%，但 pass=false —— 因为 dataConsistency /
+         * assertionKind / codeConsistency / templateResidue 四项检测没过。
+         * 判定层只收到 gatePassed=false，于是文案写「门禁未达标」，
+         * 用户看到「可用率 100% 却说门禁未达标」会觉得自相矛盾。
+         * 把失败的检测项名传下去，文案就能写清是哪几项。
+         */
+        const gateFailedChecks = (() => {
+          if (!gateForVerdict || !gateForVerdict.applicable || gateForVerdict.pass) return [];
+          const names = [];
+          const top = {
+            usabilityPass: '可用率',
+            dimensionPass: '九维覆盖',
+            quantityPass: '数量口径',
+            inventionPass: '编造标识符',
+            constraintPass: '约束无依据',
+            declaredTotalPass: '自报总数',
+            traceabilityPass: '需求可回溯',
+            assertionPass: '断言可判定',
+            dataConsistencyPass: '输入数据一致性',
+            codeConsistencyPass: '同接口成功码唯一',
+            templateResiduePass: '模板残留',
+            fieldNamesPass: '字段名真实性',
+            endpointExistsPass: '接口真实性',
+            sameInputPass: '同输入结论一致',
+            assertionKindPass: '接口/UI 断言匹配',
+            credentialsPass: '无明文凭据',
+            signFormatPass: 'sign 格式',
+            coverageIntegrityPass: '覆盖表可信',
+          };
+          for (const [k, label] of Object.entries(top)) {
+            if (gateForVerdict[k] === false) names.push(label);
+          }
+          // 部分标记挂在 fabrication 下
+          const fab = gateForVerdict.fabrication || {};
+          if (fab.credentialsPass === false) names.push('无明文凭据');
+          if (fab.signFormatPass === false) names.push('sign 格式');
+          if (fab.coverageIntegrityPass === false) names.push('覆盖表可信');
+          if (fab.sameInputPass === false) names.push('同输入结论一致');
+          if (fab.assertionKindPass === false) names.push('接口/UI 断言匹配');
+          return [...new Set(names)];
+        })();
         const taskVerdict = decideReviewVerdictByDensity(reviewResults, {
           threshold: REVIEW_PASS_THRESHOLD,
           softThreshold: REVIEW_SOFT_THRESHOLD,
@@ -18724,6 +18775,7 @@ async function executeTaskWithReview(task, userId = null) {
           totalCases: gateForVerdict && gateForVerdict.applicable ? gateForVerdict.total : 0,
           majorDensityLimit: CASE_REVIEW_MAJOR_DENSITY_LIMIT,
           majorDensityWarn: CASE_REVIEW_MAJOR_DENSITY_WARN,
+          gateFailedChecks,
         });
         if (taskVerdict.union) {
           console.log(`[TaskWithReview] 并集去重问题: blocker=${taskVerdict.union.blocker} major=${taskVerdict.union.major} minor=${taskVerdict.union.minor} 总=${taskVerdict.union.total}，major 密度=${(taskVerdict.majorDensity * 100).toFixed(1)}%（分母 ${taskVerdict.totalCases}）`);
