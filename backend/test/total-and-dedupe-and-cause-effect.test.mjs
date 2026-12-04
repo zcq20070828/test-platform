@@ -127,5 +127,38 @@ t('全不满足那条也不再写 C1=N', () => {
   assert.ok(/labelMap/.test(block), '没改用业务标签');
 });
 
+// ---- 总数校正的四种加粗写法 ----
+
+t('reconcileDeclaredTotal 覆盖四种加粗/分项写法', () => {
+  const src = fs.readFileSync(path.join(ROOT, 'backend', 'server.js'), 'utf8');
+  const start = src.indexOf('function reconcileDeclaredTotal');
+  let i = src.indexOf('{', start), depth = 0;
+  for (; i < src.length; i += 1) {
+    if (src[i] === '{') depth += 1;
+    else if (src[i] === '}') { depth -= 1; if (depth === 0) { i += 1; break; } }
+  }
+  const body = src.slice(start, i).replace(/^function reconcileDeclaredTotal[^{]*/, '');
+  const fn = new Function('text', 'actual', body);
+
+  // 四种形态各踩过一次：
+  //   ① 总计:**164** 个（数字被加粗）—— 37280014
+  //   ② 总计**：198 个（加粗插在词与冒号之间）—— 177453d5
+  //   ③ 合计 196 条（普通）
+  //   ④ 总计：154 条用例**（planner 估算 113）（分项括注）
+  const forms = [
+    '- 总计:**164** 个（去重后）',
+    '- 总计**：198 个（去重后）',
+    '- 合计 196 条',
+    '- 总计：154 条用例**（planner 估算 113）',
+  ];
+  for (const f of forms) {
+    const r = fn(f, 308);
+    assert.ok(r.patched > 0, `没改到：${f}`);
+    assert.ok(/308/.test(r.text), `改完不含 308：${r.text}`);
+    // 不能把加粗符号改坏（出现四个连续 *）
+    assert.ok(!/\*{4}/.test(r.text), `加粗被改坏：${r.text}`);
+  }
+});
+
 console.log(`\n结果：${pass} 通过 / ${fail} 失败`);
 process.exit(fail ? 1 : 0);
