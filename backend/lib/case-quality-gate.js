@@ -3141,6 +3141,8 @@ export function checkDeliverable(text, options = {}) {
   const preflightPass = !preflight.overLimit;
 
   // ⑫ 模板残留：电商/长连接/分页模板词与残缺重复串（2026-12-01）
+  // 两个豁免标记都接通（2026-12-04）：原来 hasStreaming 从未被赋值，
+  // 而 hasCommerce 只在这一处传、另一处漏，导致真做电商/长连接的需求被误判模板残留。
   const residue = checkTemplateResidue(cases, {
     hasCommerce: !!(options.reqContext && options.reqContext.hasCommerce),
     hasStreaming: !!(options.reqContext && options.reqContext.hasStreaming),

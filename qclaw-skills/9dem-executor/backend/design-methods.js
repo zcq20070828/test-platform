@@ -865,7 +865,20 @@ function expectedForLevel(factorName, value, ctx = {}) {
   if (isTrue) return `开启「${f}」后接口返回 200，受该开关控制的字段/入口出现在响应中`;
   if (isFalse) return `关闭「${f}」后接口返回 200，受该开关控制的字段/入口不出现或返回 403`;
 
-  // 兜底：仍然可判定
+  /**
+   * 兜底：仍然可判定，但必须区分「测接口」还是「测界面」（2026-12-04）
+   *
+   * 实测任务 2299dc51 的 DC-031~035：因子是 interfaceVersion，不匹配上面任何
+   * 分类，落进这个兜底分支，于是 5 条正交用例的预期统一写成
+   * 「interfaceVersion=1.0 组合下**页面加载返回 200 且关键元素可见**，接口无 5xx」
+   * —— 被测对象是 /custody/preAuth 这类接口，返回 JSON，没有页面和元素。
+   * 门禁 assertionKind 判错配，审核也判「接口错配且不可判定」。
+   *
+   * 兜底分支同样要看 ctx.hasUI：无 UI 时只断言协议层与业务码，不提页面/元素。
+   */
+  if (!ctx.hasUI) {
+    return `${f}=${v} 组合下接口返回业务成功码，响应体含该操作对应的业务字段且值符合预期，无 5xx`;
+  }
   return `${f}=${v} 组合下页面加载返回 200 且关键元素可见，接口无 5xx`;
 }
 
@@ -904,7 +917,24 @@ function genOrthogonal(input) {
     // 同一组合内是否有「未登录」，决定端侧判据要不要换成登录页
     const loggedOut = names.some((n, i) => /登录态|登录状态|认证|login|auth/i.test(n)
       && /^(?:false|否|未登录)$/i.test(String(levels[i][row[i]])));
-    const expectations = names.map((n, i) => expectedForLevel(n, levels[i][row[i]], { loggedOut, hasUI }));
+    /**
+     * 端侧因子是否该用接口断言：看这条用例能不能落到具体接口（2026-12-04）
+     *
+     * 需求同时有 UI 与接口时（托管系统就是：有授权页也有 /custody/* 接口），
+     * detectHasUI 会返回 true，于是端侧因子一律生成「页面加载/按钮可见」。
+     * 但正交组合的另一维常常是 interfaceVersion / clientId 这类**接口参数**——
+     * 这条用例实际是打接口的，断言界面就没法执行。
+     *
+     * 判据：组合里出现接口参数类因子的名字（interfaceVersion/clientId/sign/…）
+     * 或该组合能落到 fieldEndpointMap 里的接口 → 这条用例按接口语义断言。
+     */
+    const API_FACTOR_RE = /interfaceVersion|clientId|sign|timestamp|traceId|accessToken|creditToken|authToken|accessCode|appId|uuid|clawUid|skillId|devId|platformType|authType/i;
+    const comboLooksApi = names.some((n, i) => API_FACTOR_RE.test(String(n)));
+    const hasEndpoint = !!(input && input.fieldEndpointMap && Object.keys(input.fieldEndpointMap).length);
+    const caseHasUI = hasUI && !comboLooksApi;
+    const expectations = names.map((n, i) => expectedForLevel(n, levels[i][row[i]], {
+      loggedOut, hasUI: caseHasUI, comboLooksApi, hasEndpoint,
+    }));
     return makeCase('orthogonal', {
       dimension: compatFactor ? '⑨ 兼容性' : '② 数据',
       name: `正交组合-${String(idx + 1).padStart(2, '0')}(${mode})`,
