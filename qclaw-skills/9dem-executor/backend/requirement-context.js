@@ -676,6 +676,17 @@ function deriveRequirementContext(requirementText) {
     fieldConstraints: extractFieldConstraints(text),
     // 签名串由哪些字段拼成（2026-12-03）：用例里的 sign 必须按这个清单算
     signCompositions: extractSignCompositions(text),
+    /**
+     * 需求本身有没有长连接 / 电商域（2026-12-04）
+     *
+     * 门禁的 checkTemplateResidue 早就支持 hasStreaming / hasCommerce 豁免，
+     * 但这两个值**从来没有被传进来**（reqContext 里没这两个字段），
+     * 于是「SSE」「pageNum」这类词一律被判模板残留。
+     * 实测任务 2299dc51 的 TC-170 前置写「已建立长连接（轮询或 SSE）」被判残留，
+     * 而该需求确实没有任何长连接定义 —— 判得对，但得先把判据接通。
+     */
+    hasStreaming: /\bSSE\b|EventSource|WebSocket|长连接|断流重连|事件流|实时推送/.test(text),
+    hasCommerce: /库存|超卖|SKU|优惠券|购物车|下单|订单号|商品/.test(text),
     // 有没有真正拿到可用的需求上下文（决定模板要不要降级）
     hasAny: !!(success || endpoints.length || extractHttpCodes(text).length),
   };
