@@ -1955,6 +1955,69 @@ export function checkSameInputConflictingExpectation(cases) {
  * @param {string} text 交付物全文
  * @returns {{hits:Array, overLimit:boolean}}
  */
+/**
+ * sign 的格式必须符合需求声明的签名方式（2026-12-03）
+ *
+ * 需求原文常明确写「sign 为 Md5对字符串（clientId+interfaceVersion+timestamp+traceId）
+ * 进行hash处理」—— MD5 的密文**必然是 32 位十六进制**。
+ * 实测任务 37280014：sign 长度分布是 31 位×3、32 位×2、33 位×3、64 位×1、7/11/19/25 位各 1，
+ * 而唯一 2 条 32 位的是 `abcdefghijklmnopqrstuvwxyz012345`（含 g-z，不是十六进制）。
+ * 审核判 fact major「用非按签名串计算的 31~33 位串作 sign，却预期返回 103000，
+ * 与原文『Md5 对字符串 hash』规则冲突」。
+ *
+ * 这是**纯格式确定性**：MD5/SHA 的密文形态是固定的，与业务语义无关。
+ *
+ * 判据（只在需求确实声明了「Md5/hash」时才启用，避免误杀不签名的场景）：
+ *   · sign 值必须是 32 位（MD5）或 40/64 位（SHA1/SHA256）的**十六进制**；
+ *   · 值是占位（重复字符、连续字母表、含非十六进制字符）→ 判不可用；
+ *   · 需求没提签名方式 → 跳过（skipped）。
+ *
+ * @param {Array} cases
+ * @param {string} original 原始需求
+ * @param {Object} [reqContext] 需求上下文（含 signCompositions）
+ * @returns {{checked:number, violations:Array, overLimit:boolean, skipped?:string}}
+ */
+export function checkSignFormat(cases, original, reqContext = null) {
+  const list = Array.isArray(cases) ? cases : [];
+  const empty = { checked: 0, violations: [], overLimit: false };
+  if (!list.length) return { ...empty, skipped: 'no-cases' };
+  const src = String(original || '');
+  // 需求有没有声明「sign 是 Md5/hash」
+  const declaresMd5 = /(?:sign|签名)[^。\n]{0,80}?(?:md5|hash|哈希)/i.test(src)
+    || /(?:md5|hash)[^。\n]{0,40}?(?:sign|签名)/i.test(src);
+  if (!declaresMd5) return { ...empty, skipped: 'source-does-not-declare-md5' };
+
+  const violations = [];
+  let checked = 0;
+  for (const c of list) {
+    const input = String(c.input || '');
+    const m = input.match(/\bsign\s*[=:]\s*["']([^"']{1,128})["']/i);
+    if (!m) continue;
+    const v = m[1];
+    if (!v) continue;
+    checked += 1;
+
+    // 允许的非空占位说明（如「按规则计算的 sign」）不算违规
+    if (/^[按用取填]|计算|规则|密钥/.test(v)) continue;
+
+    const hexLower = v.toLowerCase();
+    const isHex = /^[0-9a-f]+$/i.test(v);
+    const okLen = v.length === 32 || v.length === 40 || v.length === 64;
+    // 明显占位：连续字符序列（abcdef…、012345…）、单一字符重复
+    const looksPlaceholder = /^(?:abcdefghijklmnopqrstuvwxyz|0123456789)/i.test(v)
+      || new Set(hexLower).size <= 3;
+
+    if (!okLen) {
+      violations.push({ id: c.id || '', detail: `${c.id || ''} sign 长度 ${v.length}，但需求声明用 Md5（必为 32 位十六进制）` });
+    } else if (!isHex) {
+      violations.push({ id: c.id || '', detail: `${c.id || ''} sign 含非十六进制字符（「${v.slice(0, 12)}…」），Md5 结果只可能是 0-9a-f` });
+    } else if (looksPlaceholder) {
+      violations.push({ id: c.id || '', detail: `${c.id || ''} sign 是占位串（「${v.slice(0, 12)}…」），不是按签名串计算的密文` });
+    }
+  }
+  return { checked, violations, overLimit: violations.length > 0 };
+}
+
 export function checkPlaintextCredentials(text) {
   const src = String(text || '');
   const empty = { hits: [], overLimit: false };
@@ -1989,6 +2052,147 @@ export function checkPlaintextCredentials(text) {
     return true;
   });
   return { hits: uniq, overLimit: uniq.length > 0, skipped: null };
+}
+
+/**
+ * 覆盖分析表里声明的用例号必须真实存在（2026-12-03）
+ *
+ * 实测任务 37280014：#5/#19 —— 覆盖分析表标注
+ * 「FR-020（getUserInfo 限流）由 TC-107/TC-108/TC-109 覆盖」，
+ * 但 TC-107/108 实际测的是 `/custody/validate` 的限流，根本没测 getUserInfo。
+ * 审核判 coverage major「标称与实际不符」。
+ *
+ * 这是**半确定性**：能确定的是「编号是否存在」，以及「用例步骤里提到的接口
+ * 是否与覆盖表所在行的需求描述吻合」；语义级「是否真覆盖」仍需审核。
+ * 这里只做前两件 —— 存在性与接口吻合度，宁可漏判也不错杀。
+ *
+ * 判据：
+ *   · 覆盖分析表形如 `| FR-020 | <描述> | TC-107、TC-108 | 已覆盖 |`；
+ *   · 声明的编号在用例清单里不存在 → 判「引用了不存在的用例」；
+ *   · 描述里点名了接口路径（/xxx/yyy），而被引用用例的步骤里**都没出现**该路径
+ *     → 判「标称覆盖与实际被测接口不符」；
+ *   · 状态列写「已覆盖」但用例列是「—」/空 → 判「声称已覆盖却无用例」。
+ *
+ * @param {string} text 交付物全文
+ * @returns {{rows:number, violations:Array, overLimit:boolean, skipped?:string}}
+ */
+export function checkCoverageTableIntegrity(text, original) {
+  const src = String(text || '');
+  const originalSrc = String(original || '');
+  const empty = { rows: 0, violations: [], overLimit: false };
+  if (!src) return { ...empty, skipped: 'no-text' };
+
+  /**
+   * 从**需求原文**取某条需求的描述（2026-12-03）
+   *
+   * 覆盖分析表往往只有 3 列（需求编号 | 用例 | 状态），没有描述列，
+   * 无法从表里知道这条需求涉及哪个接口。但原文的需求清单里有：
+   *   `| FR-020 | V2 用户信息通知接口扩展与限流 | … getUserInfo … |`
+   * 所以拿编号回原文查。查不到就不做接口吻合检查（宁可漏判）。
+   */
+  const reqDescCache = new Map();
+  const descOfRequirement = (reqId) => {
+    const id = String(reqId || '').trim().toUpperCase();
+    if (!id) return '';
+    if (reqDescCache.has(id)) return reqDescCache.get(id);
+    let desc = '';
+    const esc = id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`\\|\\s*${esc}\\s*\\|([^\\n]{0,300})`, 'i');
+    const m = originalSrc.match(re);
+    if (m) desc = m[1];
+    reqDescCache.set(id, desc);
+    return desc;
+  };
+
+  /**
+   * 原文没有需求编号体系时，覆盖表的「需求编号」全是自造的 ——
+   * 此时无法用「回原文查描述」的办法核对，直接跳过本项。
+   * （自造编号本身由 traceability 检查覆盖，不该在这里重复判。）
+   * 2026-12-03：实测 37280014 的原文根本没有 FR-020 这种编号。
+   */
+  const srcReqIds = new Set(
+    [...originalSrc.matchAll(/\b((?:FR|NFR|API|REQ|UC)-\d{1,4})\b/gi)].map((m) => m[1].toUpperCase()),
+  );
+  const sourceHasIdSystem = srcReqIds.size >= 2;
+
+  // 用例清单里真实存在的编号
+  const caseIds = new Set();
+  for (const m of src.matchAll(/^\|\s*((?:TC|DC|OD|TM|PF|NW|CP|UD|SD|IT)-[A-Za-z0-9_]+)\s*\|/gm)) {
+    caseIds.add(m[1].toUpperCase());
+  }
+  if (!caseIds.size) return { ...empty, skipped: 'no-cases' };
+
+  // 每个用例的「步骤 + 名称」文本，用于核对它是否提到某接口
+  const caseText = new Map();
+  for (const line of src.split('\n')) {
+    const m = line.match(/^\|\s*((?:TC|DC|OD|TM|PF|NW|CP|UD|SD|IT)-[A-Za-z0-9_]+)\s*\|/);
+    if (!m) continue;
+    caseText.set(m[1].toUpperCase(), line);
+  }
+
+  // 覆盖分析表：找到表头含「需求编号」且含「覆盖用例」的表
+  const lines = src.split('\n');
+  let inCoverage = false;
+  let colReq = -1;
+  let colCases = -1;
+  let colStatus = -1;
+  let rows = 0;
+  const violations = [];
+
+  for (const line of lines) {
+    if (!/^\s*\|/.test(line)) { inCoverage = false; continue; }
+    const cells = line.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
+    if (/需求编号/.test(cells[0] || '') && cells.some((c) => /覆盖用例|对应用例/.test(c))) {
+      inCoverage = true;
+      colReq = 0;
+      colCases = cells.findIndex((c) => /覆盖用例|对应用例/.test(c));
+      colStatus = cells.findIndex((c) => /覆盖状态|状态/.test(c));
+      continue;
+    }
+    if (!inCoverage) continue;
+    if (/^[-:\s|]+$/.test(cells.join(''))) continue;
+    if (!cells.some(Boolean)) continue;
+    rows += 1;
+
+    const reqId = String(cells[colReq] || '').trim();
+    const casesCell = String(cells[colCases] || '').trim();
+    const status = colStatus >= 0 ? String(cells[colStatus] || '').trim() : '';
+
+    // ① 状态说已覆盖但没写用例
+    if (/已覆盖/.test(status) && (/^[—\-－/／]?$/.test(casesCell) || !casesCell)) {
+      violations.push({ detail: `覆盖分析称 ${reqId}「已覆盖」但用例列是空的` });
+      continue;
+    }
+    // ② 引用了不存在的用例号
+    const ids = [...casesCell.matchAll(/\b((?:TC|DC|OD|TM|PF|NW|CP|UD|SD|IT)-[A-Za-z0-9_]+)\b/gi)]
+      .map((m) => m[1].toUpperCase());
+    const missing = ids.filter((id) => !caseIds.has(id));
+    if (missing.length) {
+      violations.push({ detail: `覆盖分析引用了不存在的用例：${missing.join(',')}（${reqId}）` });
+    }
+    // ③ 需求描述里点名了接口，被引用用例却都没提
+    //
+    // 描述来源：表里有独立描述列（colCases > 1）才用表内的；
+    // 三列表（需求编号 | 用例 | 状态）没有描述列 —— 此时 cells.slice(1, ...)
+    // 取到的是「TC-107 已覆盖」这类文字，长度 >6 会误判成「表内有描述」
+    // （初版就栽在这，FR-020 那条一直检不出来）。所以 colCases <= 1 必须回原文查。
+    const hasDescColumn = colCases > 1;
+    const descInTable = hasDescColumn ? cells.slice(1, colCases).join(' ') : '';
+    const desc = descInTable.trim().length > 6 ? descInTable : descOfRequirement(reqId);
+    const epMatch = sourceHasIdSystem
+      ? desc.match(/\/[A-Za-z][A-Za-z0-9_-]*(?:\/[A-Za-z0-9_{}-]+){1,4}/)
+      : null;
+    if (epMatch && ids.length) {
+      const ep = epMatch[0];
+      const hit = ids.some((id) => String(caseText.get(id) || '').includes(ep));
+      if (!hit) {
+        violations.push({ detail: `覆盖分析称 ${reqId}（${ep}）由 ${ids.slice(0, 3).join('/')} 覆盖，但这些用例的步骤里都没出现 ${ep}` });
+      }
+    }
+  }
+
+  if (!rows) return { ...empty, skipped: 'no-coverage-table' };
+  return { rows, violations, overLimit: violations.length > 0 };
 }
 
 export function checkCaseDataConsistency(cases) {
@@ -2896,6 +3100,18 @@ export function checkDeliverable(text, options = {}) {
   const plaintextCreds = checkPlaintextCredentials(text);
   const credentialsPass = !plaintextCreds.overLimit;
 
+  // ⑬f sign 必须是符合需求声明的密文形态（2026-12-03）
+  //     实测 37280014：sign 长度 31/33/64 位混用，32 位那条还是非十六进制串，
+  //     而需求明写「Md5 对字符串 hash」—— MD5 必是 32 位十六进制。
+  const signFormat = checkSignFormat(cases, original, options.reqContext || null);
+  const signFormatPass = !signFormat.overLimit;
+
+  // ⑬g 覆盖分析表声明的用例号必须真实存在且接口吻合（2026-12-03）
+  //     实测 37280014：覆盖表称 FR-020（getUserInfo 限流）由 TC-107/108 覆盖，
+  //     而这两条实际测的是 /custody/validate 的限流。
+  const coverageIntegrity = checkCoverageTableIntegrity(text, original);
+  const coverageIntegrityPass = !coverageIntegrity.overLimit;
+
   // ⑦ 响应字段必须在需求契约内（2026-12-01）
   //
   // 传入 missingInSource：原始需求里明确标注「未定义」的字段予以豁免
@@ -3026,6 +3242,17 @@ export function checkDeliverable(text, options = {}) {
     assertionKindPass,
     plaintextCredentialHits: plaintextCreds.hits,
     credentialsPass,
+    // sign 格式与覆盖表一致性（2026-12-03）
+    signFormatChecked: signFormat.checked,
+    signFormatViolations: signFormat.violations,
+    signFormatSamples: (signFormat.violations || []).slice(0, 5).map((v) => v.detail),
+    signFormatSkipped: signFormat.skipped || null,
+    signFormatPass,
+    coverageTableRows: coverageIntegrity.rows,
+    coverageIntegrityViolations: coverageIntegrity.violations,
+    coverageIntegritySamples: (coverageIntegrity.violations || []).slice(0, 5).map((v) => v.detail),
+    coverageIntegritySkipped: coverageIntegrity.skipped || null,
+    coverageIntegrityPass,
     responseFieldChecked: responseFields.checked,
     responseFieldViolations: responseFields.violations,
     responseFieldSamples: (responseFields.violations || []).slice(0, 6).map((v) => v.detail),
@@ -3058,7 +3285,8 @@ export function checkDeliverable(text, options = {}) {
     && dataConsistencyPass && responseFieldPass && formatSelfPass && codeConsistencyPass
     && boundaryDistinctPass && preflightPass && templateResiduePass && fieldNamesPass
     && endpointExistsPass
-    && sameInputPass && assertionKindPass && credentialsPass;
+    && sameInputPass && assertionKindPass && credentialsPass
+    && signFormatPass && coverageIntegrityPass;
 
   return {
     applicable: true,
