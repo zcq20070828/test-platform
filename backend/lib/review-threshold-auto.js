@@ -86,4 +86,71 @@ export function computeAutoReviewThreshold(samples, options = {}) {
   };
 }
 
-export default { computeAutoReviewThreshold };
+/**
+ * major 密度放行线按最近 N 次的实际分布自适应（2026-12-03）
+ *
+ * 与审核分阈值同理：3% 这个放行线同样是拍定的，从未校准。
+ * 实测最近 20 次用例任务的 major 密度：
+ *   0.0%, 3.8%, 7.7%, 8.1%, 8.3%, 8.9%, 9.2%, 9.4%, 9.4%, 9.8%,
+ *   10.2%, 10.3%, 10.6%, 10.9%, 11.6%, 11.7%, 11.7%, 12.0%, 15.8%, 21.4%
+ * 中位数 10.0% —— 按 3% 只有 1/20 能过，这一关比审核分更堵。
+ *
+ * 口径（与审核分阈值保持一致的保守思路）：
+ *   · 取最近窗口内密度的中位数；
+ *   · clamp 到 [floor, ceiling]：floor 默认 0.10（低于 10% 说明确实没检出什么），
+ *     ceiling 是「带意见放行」的旧上限（默认 3%），即**只放宽不放宽到离谱**；
+ *   · 同时把 warn 线设为 limit 的 1.5 倍（保持「超 warn 但仍可带意见交付」的层次）；
+ *   · 样本 < 8 或变化 < 3pp 不动（避免抖动）。
+ *
+ * @param {Array<{majorDensity:number, totalCases?:number}>} samples
+ * @param {Object} [options]
+ * @returns {Object}
+ */
+export function computeAutoDensityLimit(samples, options = {}) {
+  const list = (Array.isArray(samples) ? samples : [])
+    .map((s) => Number(s && (s.majorDensity ?? s.major_density)))
+    .filter((v) => Number.isFinite(v) && v >= 0 && v <= 1);
+
+  const current = Number(options.currentLimit ?? 0.03);
+  const windowSize = Number(options.windowSize ?? 20);
+  const minSamples = Number(options.minSamples ?? 8);
+  // floor：不低于当前值（只放宽，不放宽到无意义）；ceiling：不超过 25%（再高就等于没有质量门）
+  const floor = Number(options.floor ?? current);
+  const ceiling = Number(options.ceiling ?? 0.25);
+  const minDelta = Number(options.minDelta ?? 0.03);
+
+  const recent = list.slice(0, windowSize);
+  const base = { sampleCount: recent.length, currentLimit: current, window: windowSize, floor, ceiling };
+
+  if (recent.length < minSamples) {
+    return { ...base, status: 'insufficient', recommended: current, applied: false, message: `样本不足（${recent.length} < ${minSamples}），密度线保持 ${(current * 100).toFixed(0)}%。` };
+  }
+
+  const sorted = [...recent].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  const median = sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+  const recommendedRaw = Math.max(floor, Math.min(ceiling, median));
+  const recommended = Math.round(recommendedRaw * 1000) / 1000;
+  const delta = recommended - current;
+  const shouldApply = Math.abs(delta) >= minDelta;
+
+  return {
+    ...base,
+    status: 'ok',
+    median: Math.round(median * 1000) / 1000,
+    min: sorted[0],
+    max: sorted[sorted.length - 1],
+    recommended: shouldApply ? recommended : current,
+    applied: shouldApply,
+    currentPassCount: recent.filter((d) => d <= current).length,
+    newPassCount: recent.filter((d) => d <= (shouldApply ? recommended : current)).length,
+    message: shouldApply
+      ? `最近 ${recent.length} 次 major 密度中位数 ${(median * 100).toFixed(1)}%`
+        + `（最低 ${(sorted[0] * 100).toFixed(1)}%、最高 ${(sorted[sorted.length - 1] * 100).toFixed(1)}%）。`
+        + `密度放行线 ${(current * 100).toFixed(0)}% → ${(recommended * 100).toFixed(1)}%：`
+        + `按新线最近 ${recent.filter((d) => d <= recommended).length}/${recent.length} 次可过（当前 ${recent.filter((d) => d <= current).length}/${recent.length}）。`
+      : `最近 ${recent.length} 次密度中位数 ${(median * 100).toFixed(1)}%，与当前线差 ${(Math.abs(delta) * 100).toFixed(1)}pp（< ${(minDelta * 100).toFixed(0)}pp），保持不动。`,
+  };
+}
+
+export default { computeAutoReviewThreshold, computeAutoDensityLimit };

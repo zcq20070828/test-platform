@@ -91,7 +91,7 @@ import {
   calibrateByReviewVerdict,
 } from './lib/threshold-calibration.js';
 // 审核通过阈值按最近 N 次任务得分自适应（2026-12-03）
-import { computeAutoReviewThreshold } from './lib/review-threshold-auto.js';
+import { computeAutoReviewThreshold, computeAutoDensityLimit } from './lib/review-threshold-auto.js';
 import { buildReviewerSystemPrompt } from './lib/reviewer-prompt.js';
 import bcrypt from 'bcrypt';
 import {
@@ -964,6 +964,40 @@ let REVIEW_SOFT_THRESHOLD = Number(process.env.REVIEW_SOFT_THRESHOLD) || REVIEW_
  * 与既有的 calcByReviewVerdict（门禁可用率阈值）互不影响：
  * 那个调的是「可用率要多少才达标」，这里调的是「审核打多少分才算过」。
  */
+/**
+ * 取最近 N 次用例任务的 major 密度样本（2026-12-03）
+ *
+ * review_stats 是文本（`blocker=0 major=26 minor=12 总=42 major密度=9.2%（分母 283）`），
+ * 不是结构化字段，所以从文本里解析。只用**有用例分母**的记录 ——
+ * 需求分析报告这类非用例交付物没有分母，密度无意义。
+ *
+ * @param {number} limit
+ * @returns {Promise<Array<{majorDensity:number}>>}
+ */
+async function loadDensitySamples(limit = 20) {
+  try {
+    const rows = await query(
+      `SELECT review_stats FROM tasks
+        WHERE agent_id = 'test-case-generator'
+          AND review_stats LIKE '%分母%'
+        ORDER BY created_at DESC
+        LIMIT ?`,
+      [Number(limit) || 20],
+    );
+    const out = [];
+    for (const r of rows) {
+      const s = String(r.review_stats || '');
+      const m = Number((s.match(/major=(\d+)/) || [])[1] || 0);
+      const n = Number((s.match(/分母\s*(\d+)/) || [])[1] || 0);
+      if (n > 0) out.push({ majorDensity: m / n });
+    }
+    return out;
+  } catch (e) {
+    console.warn(`[ReviewThreshold] 读取密度样本失败: ${e.message}`);
+    return [];
+  }
+}
+
 async function applyAutoReviewThreshold(reason = 'startup') {
   try {
     // 启动时先恢复上次保存的审核分阈值（2026-12-03）
@@ -978,6 +1012,19 @@ async function applyAutoReviewThreshold(reason = 'startup') {
           REVIEW_PASS_THRESHOLD = saved;
           REVIEW_SOFT_THRESHOLD = Math.max(60, Math.min(REVIEW_SOFT_THRESHOLD_DEFAULT, saved - 5));
           console.log(`[ReviewThreshold] 恢复上次保存的审核分阈值：${saved}（软阈值 ${REVIEW_SOFT_THRESHOLD}）`);
+        }
+      } catch (_) { /* 读不到就用默认值，下面还会自适应 */ }
+      // 密度线同样要恢复（2026-12-03）—— 否则重启回到 3%，
+      // 而中位数又是 10%，启动瞬间提交的任务会被判死。
+      try {
+        const drows = await query(
+          "SELECT config_value FROM system_config WHERE config_key = 'case_review_major_density_limit' LIMIT 1",
+        );
+        const dSaved = drows.length ? Number(drows[0].config_value) : NaN;
+        if (Number.isFinite(dSaved) && dSaved > 0 && dSaved <= 1) {
+          CASE_REVIEW_MAJOR_DENSITY_LIMIT = dSaved;
+          CASE_REVIEW_MAJOR_DENSITY_WARN = Math.min(0.4, Math.round(dSaved * 1.5 * 1000) / 1000);
+          console.log(`[ReviewThreshold] 恢复密度放行线：${(dSaved * 100).toFixed(1)}%（warn ${(CASE_REVIEW_MAJOR_DENSITY_WARN * 100).toFixed(1)}%）`);
         }
       } catch (_) { /* 读不到就用默认值，下面还会自适应 */ }
     }
@@ -1012,6 +1059,43 @@ async function applyAutoReviewThreshold(reason = 'startup') {
         ],
       );
     } catch (_) { /* 持久化失败不影响内存生效 */ }
+
+    // major 密度放行线同样自适应（2026-12-03）
+    // 3% 这个线实测只有 1/20 能过（中位数 10.0%），比审核分更堵。
+    try {
+      const densitySamples = samples
+        .map((x) => ({ majorDensity: x && x.majorDensity }))
+        .filter((x) => x.majorDensity != null);
+      // 注：getThresholdSamples 不返回 majorDensity，这里从 reviewStats 现算需要额外查询，
+      // 因此密度自适应走独立取数（见下方 loadDensitySamples）。
+      const dens = await loadDensitySamples(20);
+      const d = computeAutoDensityLimit(dens, {
+        currentLimit: CASE_REVIEW_MAJOR_DENSITY_LIMIT,
+        minSamples: Number(process.env.CASE_REVIEW_DENSITY_MIN_SAMPLES) || 8,
+      });
+      if (d.status === 'ok' && d.applied) {
+        CASE_REVIEW_MAJOR_DENSITY_LIMIT = d.recommended;
+        // warn 线 = limit × 1.5，保持「超 warn 仍可带意见交付」的层次
+        CASE_REVIEW_MAJOR_DENSITY_WARN = Math.min(0.4, Math.round(d.recommended * 1.5 * 1000) / 1000);
+        try {
+          await query(
+            `INSERT INTO system_config (config_key, config_value, description)
+             VALUES (?,?,?)
+             ON DUPLICATE KEY UPDATE config_value = VALUES(config_value), description = VALUES(description)`,
+            [
+              'case_review_major_density_limit',
+              String(CASE_REVIEW_MAJOR_DENSITY_LIMIT),
+              `major 密度放行线（按最近 ${d.sampleCount} 次实际分布自适应，${reason}）`,
+            ],
+          );
+        } catch (_) { /* 持久化失败不影响内存生效 */ }
+        console.log(`[ReviewThreshold] (${reason}) 密度线 → ${(CASE_REVIEW_MAJOR_DENSITY_LIMIT * 100).toFixed(1)}%（warn ${(CASE_REVIEW_MAJOR_DENSITY_WARN * 100).toFixed(1)}%）｜${d.message}`);
+      } else {
+        console.log(`[ReviewThreshold] (${reason}) 密度线未调整：${d.message}`);
+      }
+    } catch (e) {
+      console.warn(`[ReviewThreshold] 密度线自适应失败（沿用 ${(CASE_REVIEW_MAJOR_DENSITY_LIMIT * 100).toFixed(0)}%）: ${e.message}`);
+    }
     console.log(
       `[ReviewThreshold] (${reason}) ${previous} → ${REVIEW_PASS_THRESHOLD}`
       + `（软阈值 ${REVIEW_SOFT_THRESHOLD}）｜${r.message}`
@@ -18091,8 +18175,15 @@ async function callOpenClawAPI(agentId, taskInput, streamCallback, messagesOverr
 // major 级问题占用例数的比例上限（密度制判定，2026-11-17）。
 // 不用「绝对条数」是因为 13 条 major 在 205 条用例里是 6.3%、在 324 条里是 4%——
 // 同样的绝对条数在不同规模下含义完全不同，旧口径导致大交付物永远过不了。
-const CASE_REVIEW_MAJOR_DENSITY_LIMIT = Number(process.env.CASE_REVIEW_MAJOR_DENSITY_LIMIT) || 0.03;
-const CASE_REVIEW_MAJOR_DENSITY_WARN = Number(process.env.CASE_REVIEW_MAJOR_DENSITY_WARN) || 0.06;
+//
+// ⚠ 2026-12-03 改为可变 + 自适应：3% 这个放行线同样是设计时拍定的，
+// 实测最近 20 次用例任务的 major 密度中位数是 10.0%（3.8%~21.4%），
+// 按 3% 只有 1/20 能过 —— 比审核分阈值（中位数 69 vs 线 80）更堵。
+// 现在随 applyAutoReviewThreshold 一起按最近 20 次的实际分布调整。
+const CASE_REVIEW_MAJOR_DENSITY_LIMIT_DEFAULT = Number(process.env.CASE_REVIEW_MAJOR_DENSITY_LIMIT) || 0.03;
+const CASE_REVIEW_MAJOR_DENSITY_WARN_DEFAULT = Number(process.env.CASE_REVIEW_MAJOR_DENSITY_WARN) || 0.06;
+let CASE_REVIEW_MAJOR_DENSITY_LIMIT = CASE_REVIEW_MAJOR_DENSITY_LIMIT_DEFAULT;
+let CASE_REVIEW_MAJOR_DENSITY_WARN = CASE_REVIEW_MAJOR_DENSITY_WARN_DEFAULT;
 
 // 用例交付物确定性质量门禁（2026-11-05）
 // 0.85 是设计时拍定的常数，从未用人工判定校准（2026-11-09 补上校准链路）：

@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(here, '..', '..');
 const SERVER = fs.readFileSync(path.join(ROOT, 'backend', 'server.js'), 'utf8');
-const { computeAutoReviewThreshold } = await import(
+const { computeAutoReviewThreshold, computeAutoDensityLimit } = await import(
   path.resolve(ROOT, 'backend', 'lib', 'review-threshold-auto.js')
 );
 
@@ -102,6 +102,51 @@ t('不能把审核分阈值写进门禁可用率配置键（两套口径）', ()
   assert.ok(!/saveGateThreshold\(REVIEW_PASS_THRESHOLD/.test(block),
     '把审核分阈值写进了门禁可用率配置');
   assert.ok(/review_pass_threshold/.test(block), '应写独立配置键');
+});
+
+// ---- major 密度放行线自适应 ----
+
+const REAL_DENSITY = [0, 0.038, 0.077, 0.081, 0.083, 0.089, 0.092, 0.094, 0.094, 0.098,
+  0.102, 0.103, 0.106, 0.109, 0.116, 0.117, 0.117, 0.12, 0.158, 0.214]
+  .map((x) => ({ majorDensity: x }));
+
+t('密度放行线用最近 20 次的中位数（真实数据 10%）', () => {
+  // 3% 是拍定的，实测中位数 10.0%，按 3% 只有 1/20 能过 —— 比审核分更堵。
+  const r = computeAutoDensityLimit(REAL_DENSITY, { currentLimit: 0.03 });
+  assert.strictEqual(r.status, 'ok');
+  assert.strictEqual(r.median, 0.1, `中位数算错：${r.median}`);
+  assert.strictEqual(r.recommended, 0.1);
+  assert.strictEqual(r.applied, true);
+  assert.strictEqual(r.currentPassCount, 1);
+  assert.strictEqual(r.newPassCount, 10);
+});
+
+t('密度线只放宽不收严，且不放到无意义', () => {
+  // 密度普遍极低 → 不应把线收严到 0
+  const low = Array.from({ length: 20 }, () => ({ majorDensity: 0.005 }));
+  const r1 = computeAutoDensityLimit(low, { currentLimit: 0.03, floor: 0.03 });
+  assert.strictEqual(r1.recommended, 0.03, `不应收严，实际 ${r1.recommended}`);
+  // 密度普遍极高 → 不超过 ceiling 25%
+  const high = Array.from({ length: 20 }, () => ({ majorDensity: 0.6 }));
+  const r2 = computeAutoDensityLimit(high, { currentLimit: 0.03, ceiling: 0.25 });
+  assert.strictEqual(r2.recommended, 0.25, `应封顶 0.25，实际 ${r2.recommended}`);
+});
+
+t('密度线样本不足或变化太小不动', () => {
+  const few = computeAutoDensityLimit(REAL_DENSITY.slice(0, 5), { currentLimit: 0.03 });
+  assert.strictEqual(few.applied, false);
+  const small = Array.from({ length: 20 }, () => ({ majorDensity: 0.035 }));
+  const r = computeAutoDensityLimit(small, { currentLimit: 0.03, minDelta: 0.03 });
+  assert.strictEqual(r.applied, false, '差 0.5pp 不应调整');
+});
+
+t('密度线随审核阈值一起自适应，且都从 DB 恢复', () => {
+  assert.ok(/computeAutoDensityLimit/.test(SERVER), '没接入密度自适应');
+  assert.ok(/loadDensitySamples/.test(SERVER), '没有密度样本取数');
+  assert.ok(/case_review_major_density_limit/.test(SERVER), '没有持久化密度线');
+  assert.ok(/恢复密度放行线/.test(SERVER), '启动时没恢复密度线');
+  // 密度阈值声明要可变（let）
+  assert.ok(/let CASE_REVIEW_MAJOR_DENSITY_LIMIT =/.test(SERVER), '密度线仍是 const，无法自适应');
 });
 
 console.log(`\n结果：${pass} 通过 / ${fail} 失败`);
