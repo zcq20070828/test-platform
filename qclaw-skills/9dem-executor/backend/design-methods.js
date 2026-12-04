@@ -643,8 +643,23 @@ function genCauseEffect(input) {
   const labelMap = causeLabelMap(causes);
   for (const rule of rules) {
     const condText = renderRuleConditions(rule, labelMap, false) || '(无条件)';
+    /**
+     * 用例名只放「规则编号 + 条件摘要」（2026-12-03）
+     *
+     * 原来把全部条件（可达数百字）塞进用例名，实测交付物里出现
+     * 「因果图-规则R1(clawUid 传入非空值（C1）=true 且 sign 与约定字段串 MD5 一致（C2）=true
+     *   且 interfaceVersion 非空（C3）=true 且 …)」这种一屏放不下的名字，
+     * 审核判 format major「用例名不可读、无法据以定位」。
+     * 名称只取前 2 个条件的**标签**做摘要，完整条件仍放在输入数据列。
+     */
+    const labels = rule.conditions.slice(0, 2)
+      .map((c) => labelMap.get(String(c.id)) || String(c.id))
+      .filter(Boolean);
+    const shortName = labels.length
+      ? `${labels.join('+')}${rule.conditions.length > 2 ? `等${rule.conditions.length}项` : ''}`
+      : '条件组合';
     cases.push(makeCase('causeEffect', {
-      name: `因果图-规则${rule.id}(${condText})`,
+      name: `因果图-规则${rule.id}（${shortName}）`,
       dimension: /状态|流程|流转|审批/i.test(String(rule.actions.join(''))) ? '③ 流程' : '② 数据',
       layer: '正常',
       input: condText,
@@ -665,9 +680,14 @@ function genCauseEffect(input) {
         name: `因果图-规则${rule.id}反例(${first.id}取反)`,
         layer: '异常',
         input: flipped,
-        expected: renderRuleExpectation([], input) === '不产生任何结果'
-          ? '该规则不成立，走其他规则或默认分支，不产生本条结果'
-          : '该规则不成立，不产生本条结果；若命中其他规则则按其结论返回',
+        /**
+         * 反例预期必须唯一可判（2026-12-03）
+         *
+         * 原来写「该规则不成立，不产生本条结果；若命中其他规则则按其结论返回」——
+         * 二选一，执行者不知道该按哪个验收，审核判 assertion major。
+         * 改用「不产生本条动作」这个**可观察否证**：本条规则的动作名不在响应里出现。
+         */
+        expected: `不产生本条结果：响应/页面中不出现「${rule.actions.join('、') || '本条动作'}」对应的提示或状态变更`,
         priority: '中',
         trace: `因果规则 ${rule.id} 取反`,
         ruleSig: '',
@@ -696,8 +716,15 @@ function genDecisionTable(input) {
   const labelMap = causeLabelMap(input && input.causes);
   for (const rule of rules) {
     const condText = renderRuleConditions(rule, labelMap, true) || '(默认)';
+    // 与因果图同理：名称只放条件摘要，完整条件在输入列（2026-12-03）
+    const dtLabels = rule.conditions.slice(0, 2)
+      .map((c) => labelMap.get(String(c.id)) || String(c.id))
+      .filter(Boolean);
+    const dtShort = dtLabels.length
+      ? `${dtLabels.join('+')}${rule.conditions.length > 2 ? `等${rule.conditions.length}项` : ''}`
+      : '条件组合';
     cases.push(makeCase('decisionTable', {
-      name: `判定表-规则${rule.id}(${condText})`,
+      name: `判定表-规则${rule.id}（${dtShort}）`,
       dimension: /状态|流程|流转|审批/i.test(String(rule.actions.join(''))) ? '③ 流程' : '② 数据',
       layer: '正常',
       input: `条件：${condText}`,
@@ -707,7 +734,10 @@ function genDecisionTable(input) {
       ruleSig: ruleSignature(rule),
     }));
   }
-  const allOff = rules[0].conditions.map((c) => `${c.id}=N`).join(',');
+  // 全不满足：用业务标签而非 C1=N（2026-12-03）
+  const allOff = rules[0].conditions
+    .map((c) => `${labelMap.get(String(c.id)) || c.id}=否`)
+    .join('、');
   cases.push(makeCase('decisionTable', {
     name: '判定表-所有条件均不满足',
     layer: '异常',
