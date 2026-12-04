@@ -264,7 +264,23 @@ const PLACEHOLDER_PRECONDITION = [
   { re: /^(?:无|无特殊要求|按需求准备|略|同上|同前)$/i, tag: 'emptyish' },
   { re: /按输入数据构造条件/, tag: 'circularSteps' },
   { re: /执行该操作并记录(?:接口)?响应体与时序/, tag: 'genericSteps' },
+  /**
+   * 「已准备合法基线数据」这类换了马甲的套话（2026-12-03）
+   *
+   * 系统把前置条件从「系统已部署」改写成「被测接口已部署且可访问；已准备
+   * ${field} 的合法基线数据」—— 看起来具体了，其实仍是**任何用例都能套**的空话：
+   * 执行者不知道那个「合法基线数据」是什么值、在哪个账号/哪条记录上。
+   * 实测任务 37280014：46 条前置全是这句话，审核判 placeholder major（#9）。
+   *
+   * 判据：出现「已准备…（合法）基线数据」而**没有**具体标识（手机号/uid/
+   * clawUid/编号/id=…）时判占位。给了具体值的（如「已准备 clawUid=CU6001
+   * 的绑定记录」）不判。
+   */
+  { re: /已准备[^；;]{0,12}?基线数据/, tag: 'baselineDataNoId', requireNoId: true },
 ];
+
+/** 前置里是否含「具体标识」——用于区分「已准备 X 的基线数据」是否为空话 */
+const CONCRETE_ID_IN_TEXT = /(?:[0-9]{6,}|(?:clawUid|uid|clientId|skillId|accountId|taskId|userId|mobile|phone)\s*[=:：]\s*\S|\d{3}[\*x]{2,}\d{4}|「[^」]{2,20}」)/;
 
 /** 常见字段语义 → 真实示例值（用于自动修复） */
 const FIELD_EXAMPLES = [
@@ -602,11 +618,24 @@ export function inspectCase(c, ctx = {}) {
     reasons.push('missingField');
     details.push(`缺少 ${missing.join('/')}`);
   }
+  // 1b) 整行占位（名称/输入/预期全是「—」「-」「/」）
+  //
+  // 实测任务 37280014：#11 —— TC-122A 的名称/输入/预期/优先级全为「—」，
+  // 是排版占位行却占用了一个用例编号（TC-122 之后又跳到 TC-123）。
+  // 原来只判「空」不判「全是破折号」，这类漏过去了。
+  const DASH_ONLY = /^[\s—\-－/／·•…\.]+$/;
+  const dashCount = ['name', 'input', 'expected'].filter((k) => {
+    const v = String(c[k] || '').trim();
+    return v && DASH_ONLY.test(v);
+  }).length;
+  if (dashCount >= 2) {
+    reasons.push('placeholderRow');
+    details.push('整行是排版占位（名称/输入/预期多为「—」），应删除该行并让编号连续');
+  }
 
   // 2) 维度与层级标注（提示词把「维度」列为必填，过去门禁解析了却从不判定，
   //    结果是「九维覆盖率」只是交付物里的一张自证表：不写维度也能通过）
-  if (ctx.requireDimension) {
-    const dims = isAiApp ? extractAiDimensions(c.dimension) : extractDimensions(c.dimension);
+  if (ctx.requireDimension) {    const dims = isAiApp ? extractAiDimensions(c.dimension) : extractDimensions(c.dimension);
     if (!dims.length) {
       reasons.push('missingDimension');
       details.push(isAiApp
@@ -717,8 +746,14 @@ export function inspectCase(c, ctx = {}) {
   // 「系统已部署且可访问对应功能」—— 这一列从来没被任何检查看过。
   const pre = String(c.precondition || '');
   if (pre) {
-    const prePlaceholder = PLACEHOLDER_PRECONDITION.find((p) => p.tag !== 'circularSteps'
-      && p.tag !== 'genericSteps' && p.re.test(pre));
+    const prePlaceholder = PLACEHOLDER_PRECONDITION.find((p) => {
+      if (p.tag === 'circularSteps' || p.tag === 'genericSteps') return false;
+      if (!p.re.test(pre)) return false;
+      // requireNoId：只有「没给具体标识」时才算套话。
+      // 「已准备 clawUid=CU6001 的绑定记录」是合格前置，不能判。
+      if (p.requireNoId && CONCRETE_ID_IN_TEXT.test(pre)) return false;
+      return true;
+    });
     if (prePlaceholder) {
       reasons.push('placeholderPrecondition');
       details.push(`前置条件是套话（「${pre.trim().slice(0, 20)}」），未说明需要哪些数据/账号/环境`);
@@ -1491,6 +1526,18 @@ export function inspectAssertionAmbiguity(expected, ctx = {}) {
   if (HTTP_OR_CODE.test(e) || CODE_OR_HTTP.test(e)) {
     issues.push('HTTP 状态码与业务码以「或」并列（如「返回 HTTP 200 或业务成功码」），执行者无法确定按哪个验收');
   }
+  /**
+   * 两个**业务码**用「或」并列（2026-12-03）
+   *
+   * 实测任务 37280014：#15 —— 16 条功能图用例预期写
+   * 「103001+authPageUrl 或 103000+creditToken」，两个成功码二选一，
+   * 执行者不知道按哪个验收。原文里 103001 是「返回授权页」、103000 是「成功」，
+   * 它们是**不同分支**，不可能同时是同一条用例的合法结论。
+   */
+  const TWO_CODES = /\b\d{4,8}\b[\s\S]{0,24}?或[\s\S]{0,24}?\b\d{4,8}\b/;
+  if (TWO_CODES.test(e) && !/不等于|不得返回|不应返回/.test(e)) {
+    issues.push('两个业务码以「或」并列（如「103001 或 103000」），不同码是不同分支，执行者无法确定按哪个验收');
+  }
   // 「4xx」这类状态码区间：只有在**本身构不成唯一判据**时才算多选。
   //
   // 判定口径（2026-12-02 二次修正）：
@@ -1815,6 +1862,133 @@ export function checkInventedFieldNames(cases, original, opts = {}) {
     affectedRatio: Math.round(affectedRatio * 1000) / 1000,
     overLimit,
   };
+}
+
+/**
+ * 同一输入不能给出相反的预期（2026-12-03）
+ *
+ * 实测任务 37280014：#3/#12/#25 ——
+ *   · clawUid="" 在 DC-017 判拒绝、DC-071 判成功 103000（共 5 组）
+ *   · skillName="张三"（2 字符）在 DC-005 判成功 103001、DC-006 判「长度超限」
+ *   · 31 位 sign 在 DC-037/041 判拒绝、DC-039/040 判成功
+ * 审核判 logic major「同一输入给出相反预期，执行者无法判断哪条是对的」。
+ *
+ * 这是**纯确定性**问题：输入相同、结论相反，必然至少一条是错的。
+ *
+ * 判据：
+ *   · 把输入数据归一化（去空白/标点、小写）后分组；
+ *   · 每组内看预期结论是否一致 —— 按「成功 / 失败」二分，不看具体码值
+ *     （103000 与 103001 都算成功侧，103101 与 130030 都算失败侧）；
+ *   · 同组内既有成功又有失败 → 判冲突；
+ *   · 只比对输入长度 ≥8 的（太短的输入如「qty=1」区分度不足，容易误判）。
+ *
+ * @param {Array} cases
+ * @returns {{total:number, groups:number, violations:Array, overLimit:boolean}}
+ */
+export function checkSameInputConflictingExpectation(cases) {
+  const list = Array.isArray(cases) ? cases : [];
+  const empty = { total: 0, groups: 0, violations: [], overLimit: false };
+  if (!list.length) return { ...empty, skipped: 'no-cases' };
+
+  // 结论二分：成功侧 / 失败侧
+  const SUCCESS_SIDE = /成功|正常|通过|允许|受理|103000|103001|返回\s*2\d{2}\b/;
+  const FAIL_SIDE = /拒绝|失败|错误|异常|不允许|拦截|非法|超限|超长|越界|不合法|103101|1300\d{2}|110044|105121|返回\s*[45]\d{2}\b/;
+
+  const verdictOf = (expected) => {
+    const e = String(expected || '');
+    // 先剔掉「不得/不返回」这类否定提及，避免「返回 103000，不得返回 103101」被判成两侧都有
+    const positive = e.replace(/(?:不得|不应|不能|不|未|非|≠|不等于|排除|而不是)[^0-9\n]{0,6}\d{3,8}/g, '');
+    const fail = FAIL_SIDE.test(positive);
+    const ok = SUCCESS_SIDE.test(positive);
+    if (fail && !ok) return 'fail';
+    if (ok && !fail) return 'ok';
+    if (fail && ok) return null; // 自身就二义，交给断言歧义检查
+    return null;
+  };
+
+  const norm = (v) => String(v || '').replace(/[\s，,。；;、|"'“”（）()【】\[\]]/g, '').toLowerCase();
+  const groups = new Map();
+  for (const c of list) {
+    const key = norm(c.input);
+    if (key.length < 8) continue;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push({ id: String(c.id || '').trim(), verdict: verdictOf(c.expected) });
+  }
+
+  const violations = [];
+  for (const [, items] of groups) {
+    if (items.length < 2) continue;
+    const oks = items.filter((x) => x.verdict === 'ok');
+    const fails = items.filter((x) => x.verdict === 'fail');
+    if (!oks.length || !fails.length) continue;
+    violations.push({
+      detail: `同一输入给出相反预期：${oks.map((x) => x.id).join('/')} 判成功，`
+        + `${fails.map((x) => x.id).join('/')} 判失败（至少一条是错的）`,
+      okIds: oks.map((x) => x.id),
+      failIds: fails.map((x) => x.id),
+    });
+  }
+  return {
+    total: list.length,
+    groups: groups.size,
+    violations,
+    overLimit: violations.length > 0,
+  };
+}
+
+/**
+ * 交付物不得明文写出凭据材料（2026-12-03）
+ *
+ * 实测任务 37280014：#22 ——「测试数据基线」表明文给出完整 ClientSecret
+ * `AbCd1234EfGh5678IjKl9012`，以及「用作 AES 密钥的前 16 位」。
+ * 交付物外发（发给开发、贴到工单、存进知识库）即等于泄露密钥。
+ *
+ * 这是安全问题，不是格式问题：测试用例只需要说明「用配置中的 ClientSecret」，
+ * 不需要把真实值打印出来。
+ *
+ * 判据（避免误杀）：
+ *   · 只认「明确的密钥标签 + 紧跟的值」：ClientSecret/AppSecret/apiKey/secretKey/
+ *     password 后面的值长度 ≥12 且混合大小写或含数字；
+ *   · 排除占位与示例：含 xxx / *** / <...> / 全是同一字符 / 明显是说明文字；
+ *   · 也排除已被打码的（1234****5678）。
+ *
+ * @param {string} text 交付物全文
+ * @returns {{hits:Array, overLimit:boolean}}
+ */
+export function checkPlaintextCredentials(text) {
+  const src = String(text || '');
+  const empty = { hits: [], overLimit: false };
+  if (!src) return { ...empty, skipped: 'no-text' };
+
+  // 标签与值之间可能隔着 markdown 标记、粗体、表格分隔符、中文说明（2026-12-03）
+  // 实测 37280014 的写法是「**ClientSecret**：AbCd1234…」或表格里「| ClientSecret | AbCd… |」
+  const LABEL = /(?:ClientSecret|AppSecret|api[_-]?key|secret[_-]?key|access[_-]?key|password|passwd|pwd)[*`\s]*[=:：|]?[*`\s]*\|?\s*([A-Za-z0-9_\-+/=.]{16,64})\b/gi;
+  const hits = [];
+  for (const m of src.matchAll(LABEL)) {
+    const v = m[1];
+    // 排除占位与打码
+    if (/^[*x]+$/i.test(v)) continue;
+    if (/[*]{2,}/.test(v)) continue;                     // 已打码
+    if (/^[<{(]/.test(v)) continue;                       // <your-key>
+    if (/^[a-z]+$/i.test(v) && new Set(v.toLowerCase()).size <= 2) continue; // aaaaaa
+    if (/^(?:your|my|test|example|sample|placeholder|changeme|xxx)/i.test(v)) continue;
+    // 必须像真凭据：≥16 位且（有大小写混合 或 有数字+字母混合）
+    const hasUpper = /[A-Z]/.test(v);
+    const hasLower = /[a-z]/.test(v);
+    const hasDigit = /\d/.test(v);
+    if (v.length < 16) continue;
+    if (!((hasUpper && hasLower) || (hasDigit && (hasUpper || hasLower)))) continue;
+    hits.push({ label: m[0].split(/[=:：]/)[0].trim(), valuePreview: `${v.slice(0, 4)}…${v.slice(-3)}` });
+  }
+  // 去重（同一密钥在全文出现多次只报一次）
+  const seen = new Set();
+  const uniq = hits.filter((h) => {
+    const k = h.valuePreview;
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+  return { hits: uniq, overLimit: uniq.length > 0, skipped: null };
 }
 
 export function checkCaseDataConsistency(cases) {
@@ -2339,6 +2513,78 @@ export function checkInventedEndpoints(cases, original, opts = {}) {
 }
 
 /**
+ * 测接口的用例不能用 UI 断言，反之亦然（2026-12-03）
+ *
+ * 实测任务 37280014：#13/#4 —— 24 条正交用例调用的是 `POST /custody/preAuth`
+ * （HTTP 接口），预期却统一写「页面加载返回 200 且关键元素可见」。
+ * 接口返回的是 JSON，没有「页面」「元素可见」这回事；执行者按接口调用永远判不了。
+ * 审核判 assertion major「接口错配且不可判定，24 条预期文本完全相同」。
+ *
+ * 判据（双向都查）：
+ *   · 步骤里出现 HTTP 方法 + 路径（GET/POST/… /xxx）→ 接口类用例；
+ *     若预期只有 UI 语义（页面/渲染/元素可见/点击/跳转/弹窗）且**没有**任何
+ *     接口语义（状态码/返回码/字段/JSON/data./resultcode）→ 错配。
+ *   · 反之：步骤是纯 UI 操作（点击/输入/滑动）而预期全是接口语义 → 也可能错配，
+ *     但这类可能是「点击后接口返回 400」的合法写法，所以只在**同时**出现
+ *     「UI 步骤 + 预期里字段名带 data. 前缀」时才判，避免误杀。
+ *
+ * @param {Array} cases
+ * @returns {{total:number, checked:number, violations:Array, overLimit:boolean}}
+ */
+export function checkAssertionKindMismatch(cases) {
+  const list = Array.isArray(cases) ? cases : [];
+  const empty = { total: 0, checked: 0, violations: [], overLimit: false };
+  if (!list.length) return { ...empty, skipped: 'no-cases' };
+
+  const HTTP_CALL = /\b(?:GET|POST|PUT|DELETE|PATCH)\s+\/[A-Za-z0-9_\-./{}:]+/;
+  /**
+   * 没有显式「方法+路径」时，怎么判断这是接口用例（2026-12-03 补）
+   *
+   * 实测 37280014 的 DC-047/048：步骤写「构造输入：interfaceVersion=1.0,
+   * platformType=139, …」，没有 GET/POST 字样，但输入列全是**接口参数名**。
+   * 判据：输入/步骤里出现 ≥2 个典型接口参数字段名（clientId/sign/timestamp/
+   * interfaceVersion/traceId/accessToken/creditToken 等），即视为接口用例。
+   */
+  // 覆盖常见请求参数名（含各业务域的叫法），用于在「没有方法+路径」时也认出接口用例。
+  // 实测 DC-047 的输入是 interfaceVersion/platformType/authType/refer —— 只有
+  // interfaceVersion 在初版列表里，命中数 1 < 2，导致 24 条错配全漏。
+  const API_PARAM_FIELDS = /\b(?:clientId|sign|timestamp|interfaceVersion|traceId|accessToken|creditToken|authToken|accessCode|clawUid|skillId|skillName|skillKey|devId|uuid|appId|appid|biz_uid|platformType|authType|loginType|refer|origin|loginName|smsCode|verifyCode|expireTime|tokenConsumed|drawTimes|rank|taskId|userId|mobile|phone|channelId|deviceId|version|nonce)\b/gi;
+  /**
+   * 强 UI 词：出现即说明这条断言是**看界面**，与接口调用无关（2026-12-03 二修）
+   *
+   * 初版要求「有 UI 词 且 完全没有接口语义」才判错配 —— 实测 DC-047 的预期是
+   * 「interfaceVersion=1.0 组合下**页面加载**返回 200 且**关键元素可见**，接口无 5xx」
+   * 同时含 UI 词和 `5xx`，因此被判成「有接口语义」放过。
+   * 但「页面加载」+「元素可见」这两个词本身就否证了「这是接口断言」：
+   * 接口返回 JSON，没有页面也没有元素。混写只会让执行者不知道去看接口还是看界面。
+   */
+  const STRONG_UI = /页面(?:加载|渲染|展示|跳转)|元素可见|关键元素|按钮可见可点击|控制台无\s*JS|无\s*JS\s*报错/;
+  const UI_ONLY_EXPECT = STRONG_UI;
+
+  const violations = [];
+  let checked = 0;
+  for (const c of list) {
+    const steps = String(c.steps || '');
+    const expected = String(c.expected || '');
+    if (!steps || !expected) continue;
+    checked += 1;
+    // 接口用例的两种识别方式：显式「方法+路径」，或输入列里 ≥2 个接口参数名
+    const paramHits = new Set([...`${steps} ${String(c.input || '')}`.matchAll(API_PARAM_FIELDS)].map((m) => m[0].toLowerCase()));
+    const isApiCase = HTTP_CALL.test(steps) || paramHits.size >= 2;
+    if (!isApiCase) continue;
+    // 接口用例的预期里出现强 UI 词 → 错配（不管有没有 HTTP 码）
+    const uiOnly = UI_ONLY_EXPECT.test(expected);
+    if (uiOnly) {
+      violations.push({
+        id: c.id || '',
+        detail: `${c.id || ''} 测的是 HTTP 接口，预期却只写 UI 语义（「${expected.trim().slice(0, 30)}」），接口返回 JSON 没有「页面/元素」`,
+      });
+    }
+  }
+  return { total: list.length, checked, violations, overLimit: violations.length > 0 };
+}
+
+/**
  * 用例不得把协议预检方法当作被测接口（2026-12-01）
  *
  * 实测任务 7c520ec3 审核判：
@@ -2633,6 +2879,23 @@ export function checkDeliverable(text, options = {}) {
   const inventedEndpoints = checkInventedEndpoints(cases, original);
   const endpointExistsPass = !inventedEndpoints.overLimit;
 
+  // ⑬c 同一输入不能给出相反预期（2026-12-03）
+  //     实测 37280014：clawUid="" 在 DC-017 判拒绝、DC-071 判成功（5 组同类）。
+  //     纯确定性：输入相同、结论相反，至少一条是错的。
+  const sameInputConflict = checkSameInputConflictingExpectation(cases);
+  const sameInputPass = !sameInputConflict.overLimit;
+
+  // ⑬d 测接口的用例不能用 UI 断言（2026-12-03）
+  //     实测 37280014：24 条正交用例调 POST /custody/preAuth，预期却写
+  //     「页面加载返回 200 且关键元素可见」——接口返回 JSON，没有「页面/元素」。
+  const assertionKind = checkAssertionKindMismatch(cases);
+  const assertionKindPass = !assertionKind.overLimit;
+
+  // ⑬e 交付物不得明文写出凭据（2026-12-03）
+  //     实测 37280014 泄漏完整 ClientSecret 及 AES 前 16 位。
+  const plaintextCreds = checkPlaintextCredentials(text);
+  const credentialsPass = !plaintextCreds.overLimit;
+
   // ⑦ 响应字段必须在需求契约内（2026-12-01）
   //
   // 传入 missingInSource：原始需求里明确标注「未定义」的字段予以豁免
@@ -2754,6 +3017,15 @@ export function checkDeliverable(text, options = {}) {
     inventedEndpointUsages: inventedEndpoints.usages,
     inventedEndpointSkipped: inventedEndpoints.skipped || null,
     endpointExistsPass,
+    // 同输入相反预期 / 接口用例用 UI 断言 / 明文凭据（2026-12-03）
+    sameInputConflicts: sameInputConflict.violations,
+    sameInputSamples: (sameInputConflict.violations || []).slice(0, 5).map((v) => v.detail),
+    sameInputPass,
+    assertionKindViolations: assertionKind.violations,
+    assertionKindSamples: (assertionKind.violations || []).slice(0, 5).map((v) => v.detail),
+    assertionKindPass,
+    plaintextCredentialHits: plaintextCreds.hits,
+    credentialsPass,
     responseFieldChecked: responseFields.checked,
     responseFieldViolations: responseFields.violations,
     responseFieldSamples: (responseFields.violations || []).slice(0, 6).map((v) => v.detail),
@@ -2785,7 +3057,8 @@ export function checkDeliverable(text, options = {}) {
     && declaredTotalPass && traceabilityPass && assertionPass && dbObjectPass && endpointCodePass
     && dataConsistencyPass && responseFieldPass && formatSelfPass && codeConsistencyPass
     && boundaryDistinctPass && preflightPass && templateResiduePass && fieldNamesPass
-    && endpointExistsPass;
+    && endpointExistsPass
+    && sameInputPass && assertionKindPass && credentialsPass;
 
   return {
     applicable: true,
@@ -3301,6 +3574,9 @@ export function buildSurgicalRepairPrompt(report, options = {}) {
     if (c.reasons.includes('declaredLengthMismatch')) needs.push('输入数据');
     // 「账号 A/B」泛指代号要改成具体账号标识（手机号/uid + 状态）
     if (c.reasons.includes('placeholderAccount')) needs.push('执行步骤+输入数据');
+    // 排版占位行（全为「—」）没法靠改字段修，只能删；
+    // 由上层的确定性删除处理，标记出来让日志可追溯。
+    if (c.reasons.includes('placeholderRow')) needs.push('删除该行');
     return needs;
   });
   // 只要有任一待修用例需要改「输入数据」，补丁表就带上该列
