@@ -1035,30 +1035,37 @@ async function applyAutoReviewThreshold(reason = 'startup') {
       minSamples: Number(process.env.REVIEW_THRESHOLD_MIN_SAMPLES) || 8,
       floor: Number(process.env.REVIEW_THRESHOLD_FLOOR) || 65,
     });
-    if (r.status !== 'ok' || !r.applied) {
-      console.log(`[ReviewThreshold] (${reason}) 未调整：${r.message}`);
-      return r;
+    // 注意：不能在这里 return —— 密度线是**独立**的判定关卡，
+    // 审核分不调整不等于密度线不用调整（2026-12-03 实测踩到：
+    // 审核分已稳定在 69 不动，密度线却还卡在 3%，全被它拦死）。
+    const reviewAdjusted = r.status === 'ok' && r.applied;
+    if (!reviewAdjusted) {
+      console.log(`[ReviewThreshold] (${reason}) 审核分阈值未调整：${r.message}`);
     }
     const previous = REVIEW_PASS_THRESHOLD;
-    REVIEW_PASS_THRESHOLD = r.recommended;
+    if (reviewAdjusted) REVIEW_PASS_THRESHOLD = r.recommended;
     // 软阈值 = 新通过线 - 5（保持「门禁达标时可带意见交付」的既有语义，
     // 但不低于 60 —— 再低就没有区分度了）
-    REVIEW_SOFT_THRESHOLD = Math.max(60, Math.min(REVIEW_SOFT_THRESHOLD_DEFAULT, r.recommended - 5));
+    if (reviewAdjusted) {
+      REVIEW_SOFT_THRESHOLD = Math.max(60, Math.min(REVIEW_SOFT_THRESHOLD_DEFAULT, r.recommended - 5));
+    }
     // ⚠ 不能用 caseFeedbackDAO.saveGateThreshold —— 它写的是 case_quality_min_rate
     // （门禁**可用率**阈值，0~1 之间，且会被 saveGateThreshold 的校验拒绝 >1 的值）。
     // 审核分阈值是 0~100 的另一套口径，必须用独立配置键。
-    try {
-      await query(
-        `INSERT INTO system_config (config_key, config_value, description)
-         VALUES (?,?,?)
-         ON DUPLICATE KEY UPDATE config_value = VALUES(config_value), description = VALUES(description)`,
-        [
-          'review_pass_threshold',
-          String(REVIEW_PASS_THRESHOLD),
-          `审核通过分阈值（按最近 ${r.sampleCount} 次任务审核中位数自适应，${reason}）`,
-        ],
-      );
-    } catch (_) { /* 持久化失败不影响内存生效 */ }
+    if (reviewAdjusted) {
+      try {
+        await query(
+          `INSERT INTO system_config (config_key, config_value, description)
+           VALUES (?,?,?)
+           ON DUPLICATE KEY UPDATE config_value = VALUES(config_value), description = VALUES(description)`,
+          [
+            'review_pass_threshold',
+            String(REVIEW_PASS_THRESHOLD),
+            `审核通过分阈值（按最近 ${r.sampleCount} 次任务审核中位数自适应，${reason}）`,
+          ],
+        );
+      } catch (_) { /* 持久化失败不影响内存生效 */ }
+    }
 
     // major 密度放行线同样自适应（2026-12-03）
     // 3% 这个线实测只有 1/20 能过（中位数 10.0%），比审核分更堵。
@@ -1096,10 +1103,12 @@ async function applyAutoReviewThreshold(reason = 'startup') {
     } catch (e) {
       console.warn(`[ReviewThreshold] 密度线自适应失败（沿用 ${(CASE_REVIEW_MAJOR_DENSITY_LIMIT * 100).toFixed(0)}%）: ${e.message}`);
     }
-    console.log(
-      `[ReviewThreshold] (${reason}) ${previous} → ${REVIEW_PASS_THRESHOLD}`
-      + `（软阈值 ${REVIEW_SOFT_THRESHOLD}）｜${r.message}`
-    );
+    if (reviewAdjusted) {
+      console.log(
+        `[ReviewThreshold] (${reason}) 审核分 ${previous} → ${REVIEW_PASS_THRESHOLD}`
+        + `（软阈值 ${REVIEW_SOFT_THRESHOLD}）｜${r.message}`
+      );
+    }
     return r;
   } catch (e) {
     console.warn(`[ReviewThreshold] 自适应失败（沿用 ${REVIEW_PASS_THRESHOLD}）: ${e.message}`);
@@ -14607,7 +14616,20 @@ function buildDesignCasesMarkdown(text, designCases, stats, reqCtx = null) {
   // 需求编号索引：DC 用例的「关联需求」列要用原文真实编号（2026-12-03）
   const requirementIndex = buildRequirementIndex(reqCtx && reqCtx.sourceText ? reqCtx.sourceText : '');  const existingIds = new Set(existing.map((c) => String(c.id || '').trim()).filter(Boolean));
   // 内容指纹去重：模型可能改写编号但内容是同一条
-  const fingerprint = (c) => `${String(c.name || '').trim()}|${String(c.dimension || '').trim()}|${String(c.input || '').trim()}`.slice(0, 200);
+  /**
+   * 内容指纹改为「输入 + 预期」为主（2026-12-03）
+   *
+   * 原来把 name 放进指纹 —— 而 DC 基线用例名是「因果图-规则R1（…）」，
+   * 模型写的 TC 用例名是「登录态校验「成功」」，两者永远不可能相同，
+   * 于是**跨块去重完全失效**。
+   * 实测任务 b2426b6d：25 条 DC 与 TC 段同场景重复且预期相反
+   * （DC-005 vs TC-009、DC-007 vs TC-004…），审核判 duplicate major。
+   *
+   * 现在：输入数据 + 预期结果同时相同才算重复（名称、方法标签不参与判定）。
+   * 归一化去掉空白与标点，因为「C1=true 且 C2=true」与「C1=true,C2=true」是同一条件。
+   */
+  const norm = (v) => String(v || '').replace(/[\s，,。；;、|（）()【】\[\]]/g, '').slice(0, 160);
+  const fingerprint = (c) => `${norm(c.input)}|${norm(c.expected || c.expect)}`;
   const existingFp = new Set(existing.map(fingerprint));
 
   let seq = 0;
@@ -15728,22 +15750,6 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
         }
       }
 
-      // 所有系统回填（接口用例/黑盒基线/九维必测点）都在上面完成，
-      // 这里把正文自报的用例总数校正成实际条数，避免「三处口径冲突」
-      if (CASE_QUALITY_GATE_AGENTS.has(agentId)) {
-        try {
-          const counted = parseCaseTableForCount(text);
-          if (counted && counted.cases && counted.cases.length) {
-            const fixedTotal = reconcileDeclaredTotal(text, counted.cases.length);
-            if (fixedTotal.patched > 0) {
-              text = fixedTotal.text;
-              console.log(`[TotalFix] 用例总数按实际 ${counted.cases.length} 条校正 ${fixedTotal.patched} 处`);
-            }
-          }
-        } catch (totalErr) {
-          console.warn(`[TotalFix] 总数校正失败（不影响主流程）: ${totalErr.message}`);
-        }
-      }
 
       // ── 用例交付物确定性质量门禁（2026-11-05）──
       // 硬伤（占位输入/弱断言/重复/需求断链）不交给 LLM 判，先用规则查出来：
@@ -16411,6 +16417,33 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
             text = banner + text;
             console.warn(`[CaseGate] ${agentId} 未达标但高于硬底线，已标注后交付（${reasons.join('；')}）`);
           }
+        }
+      }
+
+      /**
+       * 用例总数校正必须放在**所有回填之后**（2026-12-03 修）
+       *
+       * 原来这段在接口用例回填之后、**黑盒基线（DC 段）追加之前**，
+       * 于是 `parseCaseTableForCount` 只数到模型的 TC 段（154 条），
+       * 把正文的「总计」改成 154，紧接着 DC 段又追加 25 条 ——
+       * 落库正文写着 154、实际 179 条，审核判 format major
+       * 「统计口径与实际条数不符」。
+       * 实测任务 b2426b6d 的日志铁证：`[TotalFix] 按实际 154 条校正 1 处`。
+       *
+       * 九维必测点补齐在 while 循环里、每轮都可能追加，所以只能放循环之后。
+       */
+      if (CASE_QUALITY_GATE_AGENTS.has(agentId)) {
+        try {
+          const counted = parseCaseTableForCount(text);
+          if (counted && counted.cases && counted.cases.length) {
+            const fixedTotal = reconcileDeclaredTotal(text, counted.cases.length);
+            if (fixedTotal.patched > 0) {
+              text = fixedTotal.text;
+              console.log(`[TotalFix] 用例总数按实际 ${counted.cases.length} 条校正 ${fixedTotal.patched} 处`);
+            }
+          }
+        } catch (totalErr) {
+          console.warn(`[TotalFix] 总数校正失败（不影响主流程）: ${totalErr.message}`);
         }
       }
 
