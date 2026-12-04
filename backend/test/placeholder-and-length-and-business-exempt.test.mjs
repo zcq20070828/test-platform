@@ -22,7 +22,7 @@ const SERVER = read('backend', 'server.js');
 const GATE = read('backend', 'lib', 'case-quality-gate.js');
 const VERDICT = read('backend', 'lib', 'review-verdict.js');
 const VIEW = read('frontend', 'src', 'views', 'TasksView.vue');
-const { inspectCase, buildSurgicalRepairPrompt } = await import(
+const { inspectCase, buildSurgicalRepairPrompt, checkAssertionKindMismatch, checkSameInputConflictingExpectation, checkPlaintextCredentials, inspectAssertion } = await import(
   path.resolve(ROOT, 'backend', 'lib', 'case-quality-gate.js')
 );
 
@@ -169,6 +169,76 @@ t('reconcileDeclaredTotal 容忍 **加粗** 插在词与冒号之间', () => {
 t('提示词禁止「账号 A/B」泛指代号', () => {
   assert.ok(/禁止用「账号 A」「用户 B」这类泛指代号/.test(SERVER), '提示词没禁止泛指代号');
   assert.ok(/可直接使用的标识/.test(SERVER), '没要求给出可直接使用的标识');
+});
+
+// ---- 四类新检测（2026-12-03）----
+
+t('「已准备合法基线数据」这种换马甲的套话也判占位', () => {
+  const bad = { id: 'DC-001', name: 'x', dimension: '② 数据 / 等价类划分法', layer: '正常',
+    precondition: '被测接口已部署且可访问；已准备合法基线数据',
+    input: 'clawUid="CU6001"', steps: '1. 调用 POST /api/x', expected: '返回 resultcode=103000' };
+  assert.ok(inspectCase(bad, ctx).reasons.includes('placeholderPrecondition'),
+    '「已准备合法基线数据」没被判占位');
+  // 给了具体标识就不判
+  const good = { ...bad, precondition: '已准备 clawUid=CU6001 的绑定记录（bind_status=1）' };
+  assert.ok(!inspectCase(good, ctx).reasons.includes('placeholderPrecondition'),
+    '给了具体 clawUid 仍被判占位');
+});
+
+t('整行是「—」的排版占位判不可用', () => {
+  const c = { id: 'TC-122A', name: '—', dimension: '② 数据 / 等价类划分法', layer: '正常',
+    precondition: '已登录', input: '—', steps: '1. 操作', expected: '—' };
+  const r = inspectCase(c, ctx);
+  assert.ok(r.reasons.includes('placeholderRow'), '整行占位没被判：' + r.reasons);
+});
+
+t('接口用例的预期只写 UI 语义 → 判错配（25 条实测来源）', () => {
+  const c = { id: 'DC-047', name: '正交-接口', dimension: '② 数据 / 正交试验法', layer: '正常',
+    precondition: '已准备合法基线数据 clawUid=CU1', input: 'interfaceVersion=1.0, platformType=139, authType=0',
+    steps: '1. 构造输入 interfaceVersion=1.0, platformType=139 2. 调用接口',
+    expected: 'interfaceVersion=1.0 组合下页面加载返回 200 且关键元素可见，接口无 5xx' };
+  const r = checkAssertionKindMismatch([c]);
+  assert.ok(r.overLimit, 'UI 断言错配没被判');
+  assert.ok(/页面\/元素/.test(r.violations[0].detail), '问题描述没点明');
+});
+
+t('纯接口断言不误判（有 HTTP 码但无 UI 词）', () => {
+  const c = { id: 'TC-001', name: 'x', dimension: '② 数据 / 等价类划分法', layer: '正常',
+    precondition: '已准备 clawUid=CU1', input: 'clawUid="CU1", sign="S1"',
+    steps: '1. 调用 POST /custody/preAuth', expected: '返回 HTTP 200 且 resultcode=103000，data.uid 非空' };
+  assert.ok(!checkAssertionKindMismatch([c]).overLimit, '纯接口断言被误判');
+});
+
+t('同输入相反预期判冲突（clawUid="" 成功 vs 拒绝）', () => {
+  const cases = [
+    { id: 'DC-017', input: 'clawUid=""', expected: '拒绝，返回 resultcode=103101' },
+    { id: 'DC-071', input: 'clawUid=""', expected: '返回 resultcode=103000 成功' },
+    { id: 'TC-001', input: 'clawUid="CU1"', expected: '返回 103000' },
+  ];
+  const r = checkSameInputConflictingExpectation(cases);
+  assert.ok(r.overLimit, '同输入相反预期没被判');
+  assert.ok(/DC-017|DC-071/.test(r.violations[0].detail), '没点出冲突的用例号');
+});
+
+t('同输入同结论（码值不同但都是成功侧）不误判', () => {
+  const cases = [
+    { id: 'A-1', input: 'clawUid=""', expected: '返回 103000 成功' },
+    { id: 'A-2', input: 'clawUid=""', expected: '返回 103001，成功返回授权页' },
+  ];
+  assert.ok(!checkSameInputConflictingExpectation(cases).overLimit, '两个成功码被误判为冲突');
+});
+
+t('明文 ClientSecret 判不合格，打码/占位不误判', () => {
+  const bad = '| ClientSecret | AbCd1234EfGh5678IjKl9012 |';
+  assert.ok(checkPlaintextCredentials(bad).overLimit, '真凭据没被判');
+  assert.ok(!checkPlaintextCredentials('| ClientSecret | AbCd****9012 |').overLimit, '打码的误判');
+  assert.ok(!checkPlaintextCredentials('| ClientSecret | <your-client-secret> |').overLimit, '占位误判');
+  assert.ok(!checkPlaintextCredentials('ClientSecret 前 16 位用作 AES 密钥').overLimit, '说明文字误判');
+});
+
+t('两个业务码用「或」并列判二义', () => {
+  const r = inspectAssertion('返回 103001+authPageUrl 或 103000+creditToken');
+  assert.ok(!r.verifiable, '双成功码并列没判弱');
 });
 
 console.log(`\n结果：${pass} 通过 / ${fail} 失败`);

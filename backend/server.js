@@ -15971,6 +15971,8 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
             'weakAssertion', 'badSteps', 'placeholderSteps', 'placeholderPrecondition',
             'missingDimension', 'missingMethod', 'missingLayer', 'placeholderInput',
             'templateResidue',
+            // 2026-12-03 新增：都能通过改「预期结果/执行步骤/输入数据」修
+            'placeholderAccount', 'declaredLengthMismatch', 'placeholderRow',
           ]);
           const surgicalTargets = (gateReport.cases || []).filter(
             (c) => Array.isArray(c.reasons) && c.reasons.some((r) => SURGICAL_REASONS.has(r)),
