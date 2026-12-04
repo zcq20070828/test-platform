@@ -366,10 +366,28 @@ export function decideReviewVerdict(results, options = {}) {
     .map((r) => Number(r.score));
 
   if (validScores.length < minValid) {
+    /**
+     * 审核全部/多数失败时的语义（2026-12-04 调整文案与标记）
+     *
+     * 设计原则不变：**审核自身挂了不该由交付物承担后果**（模型超时、解析失败
+     * 与内容质量无关），所以仍然放行。
+     *
+     * 但实测任务 ba013b7e：三个审核员全部因流式空闲超时（静默 22 分钟）输出为空，
+     * 判定 inconclusive 后**显示为已交付**，用户完全不知道这份东西没经过审核。
+     * 这比判不合格更危险 —— 判不合格至少用户知道要改。
+     *
+     * 所以保留放行，但把结论**明确标成「未经审核」**：
+     * 前端据 verdict='inconclusive' 显示「⚠️ 未经审核（审核服务异常）」，
+     * 而不是混在「已通过」里。
+     */
+    const allFailed = validScores.length === 0 && list.length > 0;
     return {
       passed: true,
       verdict: 'inconclusive',
-      reason: `有效审核结果不足（${validScores.length}/${list.length}${reviewerFailures ? `，其中 ${reviewerFailures} 条为审核自身失败` : ''}），按审核不可用处理，已放行并告警`,
+      reviewed: false,
+      reason: allFailed
+        ? `审核未执行（${list.length} 个审核员全部失败：${reviewerFailures} 条为审核自身异常）。交付物已放行但**未经质量审核**，请人工复核质量后再使用`
+        : `有效审核结果不足（${validScores.length}/${list.length}${reviewerFailures ? `，其中 ${reviewerFailures} 条为审核自身失败` : ''}），交付物已放行但未获完整审核结论`,
       median: null,
       validCount: validScores.length,
       scores,
