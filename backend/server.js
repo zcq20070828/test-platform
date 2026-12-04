@@ -16453,27 +16453,49 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
           }
 
           if (!gateReport.pass) {
-            if (gateReport.usabilityRate < CASE_QUALITY_HARD_FLOOR) {
-              console.error(`[CaseGate] ${agentId} 可用率 ${gateReport.usabilityRate} 低于硬底线 ${CASE_QUALITY_HARD_FLOOR}，拒绝交付`);
-              return {
-                success: false,
-                error: `测试用例可用率仅 ${(gateReport.usabilityRate * 100).toFixed(1)}%（${gateReport.usable}/${gateReport.total} 条可直接使用），低于要求 ${(CASE_QUALITY_HARD_FLOOR * 100).toFixed(0)}%。${gateReport.summary.text}`,
-                caseQuality: gateReport,
-                skillExecutions,
-              };
+            /**
+             * 低于硬底线也要交付（2026-12-04 改）
+             *
+             * 原来这里 `return { success: false }`，直接掐断——
+             * 后果是**连物化都不做**，用户一个文件都拿不到。
+             * 实测任务 e8f4ce12：176 条用例里 58 条可用（33%），
+             * 全被丢掉；而同期 e93daa40/deaa1865/752cbf09 等 6 个同样低于
+             * 硬底线的任务**都保留了 artifacts** —— 两条路径行为不一致。
+             *
+             * 判断：33% 可用也意味着 58 条能用的用例，比"什么都没有"强得多。
+             * 用户至少能挑着用、能看到门禁指出了什么问题、能在原任务继续改。
+             * 「避免把半成品当成品」这个意图应该靠**明确标注**实现，不是靠丢弃。
+             *
+             * 现在改为：仍然完成物化与落盘，但在正文顶部加醒目的红色横幅，
+             * 并在 result 开头标明这是未达硬底线的交付物。
+             */
+            const belowHardFloor = gateReport.usabilityRate < CASE_QUALITY_HARD_FLOOR;
+            if (belowHardFloor) {
+              console.warn(
+                `[CaseGate] ${agentId} 可用率 ${(gateReport.usabilityRate * 100).toFixed(1)}% 低于硬底线 ${(CASE_QUALITY_HARD_FLOOR * 100).toFixed(0)}%，`
+                + `仍落盘交付并强标注（${gateReport.usable}/${gateReport.total} 条可用）`
+              );
             }
-            // 介于硬底线与阈值之间：交付但标注，让用户知道需要人工筛选。
             // 未达标的原因可能是可用率不足、九维覆盖不足，或两者兼有——分开写清楚。
             const reasons = [];
+            if (belowHardFloor) {
+              reasons.push(`**可用率仅 ${(gateReport.usabilityRate * 100).toFixed(1)}%（${gateReport.usable}/${gateReport.total}）**，低于硬底线 ${(CASE_QUALITY_HARD_FLOOR * 100).toFixed(0)}%，大量条目需人工筛除`);
+            }
             if (!gateReport.usabilityPass) {
               reasons.push(`可用率 ${(gateReport.usabilityRate * 100).toFixed(1)}%（${gateReport.usable}/${gateReport.total}）未达 ${(CASE_QUALITY_MIN_RATE * 100).toFixed(0)}%`);
             }
             if (!gateReport.dimensionPass) {
               reasons.push(`九维覆盖未达标：${gateReport.dimensions ? gateReport.dimensions.text : ''}`);
             }
-            const banner = `> ⚠️ **质量提示**：${reasons.join('；')}。${gateReport.summary.issues.join('；')}。建议优先使用其余用例，或按提示补充断言/维度后重跑。\n\n`;
+            const banner = belowHardFloor
+              ? `> ❌ **严重质量警告：本交付物未达最低可用标准**\n>\n> ${reasons.join('；')}。${gateReport.summary.issues.join('；')}\n>\n> 以下用例**仅供人工筛选参考**，不建议直接入库。建议按提示修正后重跑，或在本任务对话里要求定向修改。\n\n`
+              : `> ⚠️ **质量提示**：${reasons.join('；')}。${gateReport.summary.issues.join('；')}。建议优先使用其余用例，或按提示补充断言/维度后重跑。\n\n`;
             text = banner + text;
-            console.warn(`[CaseGate] ${agentId} 未达标但高于硬底线，已标注后交付（${reasons.join('；')}）`);
+            console.warn(
+              belowHardFloor
+                ? `[CaseGate] ${agentId} 低于硬底线，已强标注后交付（${reasons.join('；')}）`
+                : `[CaseGate] ${agentId} 未达标但高于硬底线，已标注后交付（${reasons.join('；')}）`
+            );
           }
         }
       }
