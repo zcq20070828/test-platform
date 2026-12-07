@@ -223,6 +223,26 @@ t('覆盖表：真的漏测接口仍要检出', async () => {
   assert.ok(r.violations.length >= 1, '漏测接口未被检出');
 });
 
+console.log('\n=== 成功码抽取（任务 44345f3b） ===');
+
+t('「成功码」不能跨句/跨列表抓数字', async () => {
+  const { createRequire } = await import('node:module');
+  const require = createRequire(import.meta.url);
+  const rc = require(path.join(backendDir, '../qclaw-skills/9dem-executor/backend/requirement-context.js'));
+  // 真实原文：「前 1000 次全部正常返回成功码；第 1001 次被限流拒绝」
+  const text = '预期：前 1000 次全部正常返回成功码；第 1001 次被限流拒绝（超限码待确认）';
+  const got = rc.extractSuccessCode(text);
+  assert.ok(!got || got.code !== '1001', `把「第 1001 次」当成成功码：${JSON.stringify(got)}`);
+});
+
+t('正常写法的成功码仍能抽出', async () => {
+  const { createRequire } = await import('node:module');
+  const require = createRequire(import.meta.url);
+  const rc = require(path.join(backendDir, '../qclaw-skills/9dem-executor/backend/requirement-context.js'));
+  assert.equal(rc.extractSuccessCode('成功码：103000')?.code, '103000');
+  assert.equal(rc.extractSuccessCode('解密失败返回非成功码（103308）'), null, '否定用法未被排除');
+});
+
 console.log('\n=== 入口与上下文 ===');
 
 t('前端 409 先判意图确认，不再被改写成任务锁', () => {
