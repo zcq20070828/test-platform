@@ -27,9 +27,13 @@ const MAIN_TS = fs.readFileSync(path.join(backendDir, '../frontend/src/stores/ma
 const DIM_CASES = fs.readFileSync(path.join(backendDir, '../qclaw-skills/9dem-executor/backend/dimension-cases.js'), 'utf8');
 
 let pass = 0, fail = 0;
+const pending = [];
 function t(name, fn) {
-  try { fn(); pass++; console.log(`  ✅ ${name}`); }
-  catch (e) { fail++; console.log(`  ❌ ${name} :: ${e.message}`); }
+  // 支持异步用例：先收进队列，末尾统一 await（同步用例也走同一队列，保持输出顺序）
+  pending.push((async () => {
+    try { await fn(); pass++; console.log(`  ✅ ${name}`); }
+    catch (e) { fail++; console.log(`  ❌ ${name} :: ${e.message}`); }
+  })());
 }
 
 console.log('\n=== 交付物物化 ===');
@@ -168,5 +172,45 @@ t('前端对超大完成事件有兜底（出错也要出交付物提示）', ()
   assert.ok(/maxAttempts = 960/.test(MAIN_TS), '轮询上限仍不足 40 分钟');
 });
 
+console.log('\n=== 同输入冲突（真实数据） ===');
+
+t('长度边界用例修完输入仍与有效用例不同（避免自造同输入冲突）', async () => {
+  const g = await import('../lib/case-quality-gate.js');
+  const long = 'A'.repeat(600);
+  const boundary = g.repairPlaceholderInput(`phone="${long}"`, '等价类-phone-长度过长 | 边界');
+  const normal = g.repairPlaceholderInput(`phone="${long}"`, '等价类-phone-有效取值 | 正常');
+  assert.ok(boundary.repaired && normal.repaired, '两条都应触发修复');
+  assert.notEqual(boundary.input, normal.input, '边界用例与有效用例被修成了同一输入');
+  assert.ok(boundary.input.length > 30, '边界用例没保住长度');
+});
+
+t('「HTTP 400」算失败侧，「不得返回 5xx」不算（避免假冲突/漏判）', async () => {
+  const g = await import('../lib/case-quality-gate.js');
+  const cases = [
+    { id: 'A-001', input: 'lotteryTimes=101', expected: 'HTTP 400；响应体 code≠0 且 message 含「超出范围」' },
+    { id: 'A-002', input: 'lotteryTimes=101', expected: 'HTTP 状态码 400；响应体 code 非 0；参数校验失败' },
+  ];
+  const r = g.checkSameInputConflictingExpectation(cases);
+  assert.equal(r.violations.length, 0, `同判失败的两条被判成冲突：${JSON.stringify(r.violations)}`);
+
+  const okCases = [
+    { id: 'B-001', input: 'rank=5, pageNum=2', expected: '返回 200 且不得返回 5xx' },
+    { id: 'B-002', input: 'rank=5, pageNum=2', expected: 'HTTP 400，参数越界' },
+  ];
+  const r2 = g.checkSameInputConflictingExpectation(okCases);
+  assert.equal(r2.violations.length, 1, '一成功一失败没被判出冲突');
+});
+
+t('「无特定输入」这类说明不参与同输入分组', async () => {
+  const g = await import('../lib/case-quality-gate.js');
+  const cases = [
+    { id: 'PD-001', input: '无特定输入（按执行步骤构造条件）', expected: '每一步接口均返回成功状态' },
+    { id: 'PD-003', input: '无特定输入（按执行步骤构造条件）', expected: '接口返回 403，越权被拒绝' },
+  ];
+  const r = g.checkSameInputConflictingExpectation(cases);
+  assert.equal(r.violations.length, 0, '系统说明串被当成真实输入');
+});
+
+await Promise.all(pending);
 console.log(`\n回归测试：${pass} 通过 / ${fail} 失败`);
 process.exit(fail === 0 ? 0 : 1);

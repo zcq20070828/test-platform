@@ -362,6 +362,18 @@ function lengthAwareValue(field, len, wantIllegal = false) {
  * @param {string} input
  * @returns {{ input: string, repaired: boolean, repairs: Array<{field:string,from:string,to:string}> }}
  */
+/**
+ * 「这是长度/边界场景吗」的判据
+ *
+ * 用例名里常写「长度过长」「长度过短」「maxLength+1」「31 位」。
+ * 早期只认「超长/过短」，漏了最常用的「长度过长」——于是等价类生成器
+ * 产出的「等价类-phone-长度过长」被当成普通占位串，输入被替换成有效值
+ * 13800138000，与「长度合法」那条**输入完全相同但预期相反**，
+ * 自造出「同一输入相反预期」冲突（2026-12-04 实测 DC-001/DC-003）。
+ */
+const BOUNDARY_CONTEXT_RE = /边界|min|max|超长|过[长短]|长度|位字符|位数字|\d+\s*位/i;
+const isBoundaryContext = (...texts) => texts.some((t) => BOUNDARY_CONTEXT_RE.test(String(t || '')));
+
 export function repairPlaceholderInput(input, context = '') {
   const original = String(input || '');
   if (!original.trim()) return { input: original, repaired: false, repairs: [] };
@@ -392,7 +404,7 @@ export function repairPlaceholderInput(input, context = '') {
       const lenMatch = rawValue.match(/(\d+)\s*位/);
       const len = lenMatch ? Number(lenMatch[1]) : 0;
       const semantic = fieldExample(field, wantIllegal);
-      const looksBoundary = /边界|min|max|超长|过短|\d+\s*位/i.test(part) || /边界|min|max|超长|过短|\d+\s*位/i.test(ctx);
+      const looksBoundary = isBoundaryContext(part, ctx);
       if (looksBoundary && len > 0) {
         replacement = `"${lengthAwareValue(field, len, wantIllegal)}"`;
       } else {
@@ -401,7 +413,7 @@ export function repairPlaceholderInput(input, context = '') {
     } else if (placeholder.tag === 'repeatedA') {
       const inner = rawValue.replace(/^"|"$/g, '');
       const len = Math.max(inner.length, 1);
-      const looksBoundary = /边界|min|max|超长|过短|\d+\s*位/i.test(part) || /边界|min|max|超长|过短|\d+\s*位/i.test(ctx);
+      const looksBoundary = isBoundaryContext(part, ctx);
       if (looksBoundary) {
         // 长度边界用例：必须保住原长度，否则用例名「密码31位」与输入 8 位自相矛盾
         replacement = `"${lengthAwareValue(field, len, wantIllegal)}"`;
@@ -1915,13 +1927,24 @@ export function checkSameInputConflictingExpectation(cases) {
   if (!list.length) return { ...empty, skipped: 'no-cases' };
 
   // 结论二分：成功侧 / 失败侧
-  const SUCCESS_SIDE = /成功|正常|通过|允许|受理|103000|103001|返回\s*2\d{2}\b/;
-  const FAIL_SIDE = /拒绝|失败|错误|异常|不允许|拦截|非法|超限|超长|越界|不合法|103101|1300\d{2}|110044|105121|返回\s*[45]\d{2}\b/;
+  //
+  // 失败侧要认「HTTP 400」「HTTP 状态码为 400」这类写法（2026-12-04）：
+  // 原来只认「返回 4xx/5xx」和中文动词，实测 DC-012 写「HTTP 400」被判不出失败，
+  // 与同样输入、同样判失败的 DC-039 组成「一成功一失败」的假冲突。
+  // 但**不能**裸写 `4xx|5xx`：正确断言普遍带「不返回 5xx」「无 5xx」，
+  // 裸匹配会把它们算成失败侧，让每条用例都变成二义（实测把 3 个真冲突变成 0 冲突的假象）。
+  const SUCCESS_SIDE = /成功|正常|通过|允许|受理|103000|103001|HTTP\s*2\d{2}\b|状态码\s*(?:为)?\s*2\d{2}\b|返回\s*2\d{2}\b/;
+  const FAIL_SIDE = /拒绝|失败|错误|异常|不允许|拦截|非法|超限|超长|越界|不合法|103101|1300\d{2}|110044|105121|HTTP\s*[45]\d{2}\b|状态码\s*(?:为)?\s*[45]\d{2}\b|返回\s*[45]\d{2}\b/;
 
   const verdictOf = (expected) => {
     const e = String(expected || '');
-    // 先剔掉「不得/不返回」这类否定提及，避免「返回 103000，不得返回 103101」被判成两侧都有
-    const positive = e.replace(/(?:不得|不应|不能|不|未|非|≠|不等于|排除|而不是)[^0-9\n]{0,6}\d{3,8}/g, '');
+    // 先剔掉「不得/不返回」这类否定提及，避免「返回 103000，不得返回 103101」被判成两侧都有。
+    // 数字要同时覆盖 103000 与 2xx/4xx 两种写法（2026-12-04）：
+    // 原来只认 \d{3,8}，「不返回 2xx」剔不掉，成功侧误命中。
+    const positive = e.replace(
+      /(?:不得|不应|不能|不|未|非|≠|不等于|排除|而不是)[^0-9\n]{0,6}(?:\d{3,8}|\d{1,3}xx\b)/g,
+      '',
+    );
     const fail = FAIL_SIDE.test(positive);
     const ok = SUCCESS_SIDE.test(positive);
     if (fail && !ok) return 'fail';
@@ -1930,11 +1953,26 @@ export function checkSameInputConflictingExpectation(cases) {
     return null;
   };
 
+  /**
+   * 「输入数据」列的系统占位语义（2026-12-04）
+   *
+   * 九维用例里非字段驱动的维度统一写「无特定输入（按执行步骤构造条件）」——
+   * 这是**说明**不是输入值。以前它被当成真实的相同输入参与分组，
+   * 于是 PD-001（断言成功）与 PD-003（断言失败）被判「同一输入相反预期」。
+   * 这类语义串不参与同输入判定。
+   */
+  const NON_INPUT_SEMANTICS = /^无特定输入|按执行步骤构造条件|按前置条件准备测试数据/;
+
   const norm = (v) => String(v || '').replace(/[\s，,。；;、|"'“”（）()【】\[\]]/g, '').toLowerCase();
   const groups = new Map();
   for (const c of list) {
-    const key = norm(c.input);
-    if (key.length < 8) continue;
+    const rawInput = String(c.input || '').trim();
+    if (!rawInput || NON_INPUT_SEMANTICS.test(rawInput)) continue;
+    const key = norm(rawInput);
+    // 短输入也要判（2026-12-04）：`rank=5` 只有 6 字符，原来被长度阈值直接跳过，
+    // 同一字段同一取值一成功一失败这种典型冲突就漏检了。
+    // 但只对「确实是字段赋值」的短串放开（含 = 或 :），避免把「无」「—」这类噪声成组。
+    if (key.length < 8 && !/[=:：]/.test(rawInput)) continue;
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push({ id: String(c.id || '').trim(), verdict: verdictOf(c.expected) });
   }
