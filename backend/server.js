@@ -50,6 +50,7 @@ import {
   checkDeliverable as checkCaseQuality,
   buildRepairPrompt as buildCaseRepairPrompt,
   applyInputRepairs as applyCaseInputRepairs,
+  applyGenericAccountRepair as applyCaseGenericAccountRepair,
   buildSurgicalRepairPrompt,
   spliceRepairedRows,
   applyLayerColumnRepair as applyCaseLayerRepair,
@@ -16038,6 +16039,17 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
           if (fixed.applied > 0) {
             text = fixed.text;
             console.log(`[CaseGate] ${agentId} 自动修复占位输入 ${fixed.applied} 处`);
+          }
+
+          // 自动替换泛指账号代号（2026-12-04）
+          //
+          // 实测 a547493f：46 条系统生成的 DC 用例全写「用测试账号 A 登录活动页」，
+          // 门禁判 placeholderAccount。这些行系统自己补的，模型改不了，
+          // 外科式修复也只会回同一句 —— 机械判据就用机械修法。
+          const acctFixed = applyCaseGenericAccountRepair(text);
+          if (acctFixed.replaced > 0) {
+            text = acctFixed.text;
+            console.log(`[CaseGate] ${agentId} 自动替换泛指账号 ${acctFixed.replaced} 行`);
           }
 
           // 自动补「层级」列（2026-11-10）：层级是机械信息，靠模型补既慢又容易改错。

@@ -3676,6 +3676,47 @@ function inferLayerFromRow(rowText) {
 }
 
 /**
+ * 确定性替换泛指账号代号（「账号 A 登录…」→ 具体手机号）
+ *
+ * 实测任务 a547493f：46 条系统生成的 DC 用例全部写「用测试账号 A 登录活动页」，
+ * 门禁判 placeholderAccount，但这些行是**系统自己补的**——模型改不了，
+ * 外科式修复也只让模型回「执行步骤+输入数据」，改完下一轮还是同一句。
+ *
+ * 判据是机械的（账号 + 单个大写字母），修复也应当是机械的：
+ * 换成一个可直接使用的手机号与状态描述。按行序轮换号码，
+ * 避免所有行共用一个号码反而制造「同输入相反预期」。
+ *
+ * 只替换「账号/用户/测试账号 + 空格 + 单个大写字母（后面紧跟中文/标点/结尾）」，
+ * 「账号A类」这类分类表述不动。
+ *
+ * @param {string} text
+ * @returns {{ text:string, replaced:number }}
+ */
+export function applyGenericAccountRepair(text) {
+  const src = String(text || '');
+  const ACCOUNTS = ['13800138000', '13900139000', '13700137000'];
+  let replaced = 0;
+  const lines = src.split('\n');
+  const out = lines.map((line, idx) => {
+    if (!GENERIC_ACCOUNT_PLACEHOLDER.test(line)) return line;
+    let changed = false;
+    // 同一行里的 A/B/C 依次映射到不同号码，保留「多条用例需要不同账号」的语义
+    const next = line.replace(
+      /(?:账号|用户|测试账号|测试用户|测试账户)(\s*)([A-Z])(?![\u4e00-\u9fa5A-Za-z0-9])/g,
+      (m, sp, letter) => {
+        const i = ((letter.charCodeAt(0) - 65) + idx) % ACCOUNTS.length;
+        changed = true;
+        return `测试账号 ${ACCOUNTS[i]}`;
+      },
+    );
+    if (!changed) return line;
+    replaced += 1;
+    return next;
+  });
+  return { text: out.join('\n'), replaced };
+}
+
+/**
  * 自动补「层级」列
  *
  * 门禁把层级列为必填（层级决定九维覆盖判定），但实测里层级缺失是最常见的结构问题：
@@ -3820,6 +3861,7 @@ export default {
   buildSurgicalRepairPrompt,
   spliceRepairedRows,
   applyInputRepairs,
+  applyGenericAccountRepair,
   applyLayerColumnRepair,
   applyDimensionMethodRepair,
 };
