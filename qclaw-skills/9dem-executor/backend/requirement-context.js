@@ -311,13 +311,41 @@ function extractFieldEndpointMap(text) {
   const map = {};
   if (!src) return map;
 
+  /**
+   * 先排除**非业务接口的 URL**（2026-12-07 修）
+   *
+   * 实测任务 c80c0a69：需求文档里带了一个飞书文档链接
+   * `https://xxx.feishu.cn/docx/KPEAd1m9uoJ5bnxOPRLciHSbnff`，
+   * 本函数把 `/docx/KPEAd1m…` 当成接口路径，并把同一段里的
+   * feishu / openbrd / doc_app_id / blockId / blockType 这些**飞书 OpenAPI 字段**
+   * 记成了业务字段。后果：
+   *   · 生成器按字段名反查接口，造出 `/api/token/consume` 这类不存在的路径；
+   *   · 门禁的 checkInventedEndpoints 判「虚构接口」，整份 99.6% 可用的交付物不过。
+   * 判据：路径首段是文档/协作平台/静态资源/跳转类前缀时跳过整行。
+   */
+  const NON_BIZ_PATH = /^\/(?:Users|home|private|Volumes|var|tmp|opt|mnt|root|etc|usr|data|srv)\b/i;
+  // 文档/协作平台与静态资源类前缀（不含 Users 这类本地路径，见上一条）
+  const NON_BIZ_PATH2 = /^\/(?:docx|docs|doc|sheets?|slides?|wiki|drive|file|files|s|goto|redirect|cookie|assets?|static|images?|img|css|js|fonts?)\b/i;
+  // 文档协作平台的第三方字段：不是被测系统的业务字段
+  const DOC_PLATFORM_FIELDS = /^(?:feishu|lark|openbrd|open_?id|doc_?app_?id|blockId|blockType|block_?id|block_?type|tenant_?key|obj_?token|wiki_?token|file_?token|revision|spreadsheetToken)$/i;
+
   // 逐行扫：一行里既有接口路径、又有「必填/选填 字段列表」的，建立归属
   for (const line of src.split(/\r?\n/)) {
+    /**
+     * App 深链不是 HTTP 接口（2026-12-07）
+     *
+     * 实测 c80c0a69：原文「安卓 IOS 客户端内直接跳：mcloud://main/navigationColumn?params=…」
+     * 被抽成接口 /main/navigationColumn，进而让生成器给字段编出调用路径。
+     * 判据：`scheme://` 形式（mcloud://、app://、myapp://）整行跳过。
+     */
+    if (/[a-zA-Z][a-zA-Z0-9+.\-]*:\/\//.test(line) && !/^\s*(?:GET|POST|PUT|PATCH|DELETE)/i.test(line)) continue;
     const epMatch = line.match(/(GET|POST|PUT|PATCH|DELETE)?\s*(\/[\w\-]+\/[\w\-./{}$:]+)/i);
     if (!epMatch) continue;
+    const epPath = epMatch[2];
+    if (NON_BIZ_PATH.test(epPath) || NON_BIZ_PATH2.test(epPath)) continue;   // 本地路径/文档链接/静态资源，不是业务接口
     const ep = {
       method: (epMatch[1] || '').toUpperCase(),
-      path: epMatch[2],
+      path: epPath,
     };
 
     // 该行里的字段名：中文/英文标识符，出现在「必填」「选填」「Body」「参数」附近
@@ -327,6 +355,8 @@ function extractFieldEndpointMap(text) {
       const name = m[1];
       // 过滤掉中文语境里的普通英文单词与接口自身片段
       if (/^(?:http|https|json|body|post|get|put|delete|true|false|null|string|number)$/i.test(name)) continue;
+      // 文档平台元数据字段不是业务字段（2026-12-07）
+      if (DOC_PLATFORM_FIELDS.test(name)) continue;
       if (ep.path.includes(`/${name}`)) continue;
       if (!map[name]) map[name] = ep;
     }

@@ -275,6 +275,36 @@ t('残缺重复串「领取领取」可确定性折叠，合法叠用不动', as
   assert.equal(g.applyRepeatedTokenRepair(legit).text, legit, '合法叠用被误改');
 });
 
+console.log('\n=== 非业务 URL 不得被当成接口（任务 c80c0a69） ===');
+
+t('飞书文档链接、App 深链、本地路径不被抽成业务接口', async () => {
+  const { createRequire } = await import('node:module');
+  const require = createRequire(import.meta.url);
+  const rc = require(path.join(backendDir, '../qclaw-skills/9dem-executor/backend/requirement-context.js'));
+  const text = [
+    '参考文档：https://xxx.feishu.cn/docx/KPEAd1m9uoJ5bnxOPRLciHSbnff 必填 feishu blockId blockType doc_app_id',
+    '安卓 IOS 客户端内直接跳：mcloud://main/navigationColumn?params=eyJjb2x1bW5JZCI6IDEwNTl9',
+    '附件路径 /Users/zhaochengqing/WorkBuddy/x.docx 参数 platform params',
+  ].join('\n');
+  const ctx = rc.deriveRequirementContext(text);
+  const fields = Object.keys(ctx.fieldEndpointMap || {});
+  const badFields = fields.filter((f) => /^(feishu|blockId|blockType|doc_app_id|platform|params)$/i.test(f));
+  assert.equal(badFields.length, 0, `文档平台/本地路径字段被当成业务字段：${badFields.join(',')}`);
+  const badPaths = Object.values(ctx.fieldEndpointMap || {}).filter((v) => /^\/(docx|Users|main)\b/.test(v.path));
+  assert.equal(badPaths.length, 0, `非业务路径被当成接口：${JSON.stringify(badPaths)}`);
+});
+
+t('真实业务接口仍能被抽出', async () => {
+  const { createRequire } = await import('node:module');
+  const require = createRequire(import.meta.url);
+  const rc = require(path.join(backendDir, '../qclaw-skills/9dem-executor/backend/requirement-context.js'));
+  const text = 'POST /custody/smsSend 必填 loginName, mobile, sign\nGET /custody/getUserInfo 参数 accessToken';
+  const ctx = rc.deriveRequirementContext(text);
+  const paths = (ctx.endpoints || []).map((e) => e.path);
+  assert.ok(paths.includes('/custody/smsSend'), `真实接口没抽到：${paths.join(',')}`);
+  assert.equal(ctx.fieldEndpointMap?.loginName?.path, '/custody/smsSend', '字段未归到所属接口');
+});
+
 console.log('\n=== 入口与上下文 ===');
 
 t('前端 409 先判意图确认，不再被改写成任务锁', () => {
