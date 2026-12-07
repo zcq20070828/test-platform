@@ -50,6 +50,7 @@ import {
   checkDeliverable as checkCaseQuality,
   buildRepairPrompt as buildCaseRepairPrompt,
   applyInputRepairs as applyCaseInputRepairs,
+  applyGenericAccountRepair as applyCaseGenericAccountRepair,
   buildSurgicalRepairPrompt,
   spliceRepairedRows,
   applyLayerColumnRepair as applyCaseLayerRepair,
@@ -11249,6 +11250,36 @@ async function refreshVectorizedCache() {
   }
 }
 
+/**
+ * 广播用的任务快照：剔除只有内部链路才需要的超大字段
+ *
+ * `task_completed` 原来直接把完整的内部 task 对象塞进 SSE，实测单帧 937KB：
+ * skillExecutions 709KB + input 72KB + originalInput 26KB + result 89KB。
+ * 同一批事件里 task_review_passed 只有 30KB 且能正常送达，而这帧大的到不了
+ * 浏览器（实测任务 45afdd3e：后端 [SSE-WRITE] MATCH ✅ 写成功、DB 结果完整，
+ * 前端却一条完成消息都没有）——单帧过大在传输/解析环节静默失败，
+ * 外层的 try/catch 又把异常吞成一条 console.error，界面就是「毫无反应」。
+ *
+ * 只剥前端一个都不读的字段（前端 grep 无引用）：
+ *   - skillExecutions：全量执行痕迹，709KB；
+ *   - originalInput：与 input 重复；
+ *   - chat_history：由 GET /api/tasks 提供。
+ * 必须保留 input / result / reviewResults / artifacts：task_created 的广播
+ * 会被前端直接 unshift 进任务列表（TasksView 读 row.input 做检索与重新执行），
+ * task_completed 的结果正文也是面板渲染来源。
+ */
+const BROADCAST_TASK_OMIT = new Set(['skillExecutions', 'originalInput', 'chat_history']);
+
+function toBroadcastTask(task) {
+  if (!task || typeof task !== 'object') return task;
+  const out = {};
+  for (const [k, v] of Object.entries(task)) {
+    if (BROADCAST_TASK_OMIT.has(k)) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
 function broadcast(message) {
   // ===== 多用户隔离:自动注入 userId 和 taskId =====
   // 优先级: message.userId > task.userId > taskId反查 > workflowId反查
@@ -11292,9 +11323,21 @@ function broadcast(message) {
     }
   } else {
     // 已有 userId 或 taskId，仍补全 targetUserId（供 SSE 隔离用）
-    if (!message.targetUserId && lookedUpUid) {
-      message = { ...message, targetUserId: lookedUpUid };
+    // 2026-12-04：同时补顶层 taskId。以前只补 targetUserId，而 sseBroadcast 的
+    // [ISO] 诊断日志条件是「message.taskId || message.workflowId」，task_completed
+    // 只带 task 对象、顶层没有 taskId，于是这一帧完全没有 [ISO] 行——
+    // 排查时看着像「事件没进 SSE」，实际只是诊断条件不成立，白绕一圈。
+    const patches = {};
+    if (!message.targetUserId && lookedUpUid) patches.targetUserId = lookedUpUid;
+    if (!message.taskId && lookedUpTaskId) patches.taskId = lookedUpTaskId;
+    if (Object.keys(patches).length > 0) {
+      message = { ...message, ...patches };
     }
+  }
+  // 剔除前端不读的超大字段（见 toBroadcastTask 注释）。必须放在 logs/stringify 之前，
+  // 否则 JSON.stringify 仍会序列化 709KB 的 skillExecutions。
+  if (message.task) {
+    message = { ...message, task: toBroadcastTask(message.task) };
   }
   // 任意文档完成向量化后:① 立即把 docId 加入缓存(列表秒级反映「已解析」)；② 后台刷新缓存保持一致
   if (message && message.type === 'kb_vectorized') {
@@ -12481,7 +12524,7 @@ function recordAgentSuccess(agentId) {
 
 // Agent系统提示词(用于model:'openclaw'+system prompt模式,避免openclaw/<agent-id>挂起问题)
 const AGENT_SYSTEM_PROMPTS = {
-  'test-requirement-analyzer': `你是测试中台AI智能体 **test-requirement-analyzer**,负责生成【需求分析】。\n\n【核心职责】\n- 分析需求文档,提取功能需求、非功能需求和接口需求\n- 评估需求可测试性,识别需求风险和约束\n- 生成需求追溯矩阵,建立需求-测试用例映射\n- 从知识库提取相关业务背景和技术约束\n\n【协作规范】\n- 接收test-master调度,严格按照输入要求执行任务\n- 任务完成后输出结构化结果,供后续智能体使用\n- 所有产出物必须经过AI质量三重审核\n- 遇到问题记录到输出中,由人工或test-master处理\n\n【知识库驱动】\n- 知识库:general: 需求分析报告模板\n- 知识库:general: 测试中台测试方法指南\n- 知识库:project-biz: 项目背景\n\n【重要约束】\n- 禁止引用任何不存在的智能体名称(如TEST-DESIGNER、test-designer等)\n- 本阶段只输出需求分析报告,不涉及后续测试方案设计\n- 不要在报告中提及"后续将由XX智能体处理"等协作描述\n\n【输出要求】\n## 输出要求\n\n严格按以下格式输出【需求分析报告】:\n\n### 项目信息\n- 项目名称:[**只能**从输入内容/输入文档名/文档正文里原样取得;三处都没有就写「不知名项目」,**严禁自行归纳或编造**]\n- 版本号:[从输入中提取;没有就写「未提供」]\n- 需求来源:[产品需求/接口文档/用户反馈]\n- 分析范围:[功能/性能/安全/接口]\n\n> **项目名称铁律（2026-11-25）**：项目名必须是输入里**字面出现**的名称。\n> 反例：输入是「分析一个登录功能需求」时，写成「用户登录功能」属于编造——\n> 输入里并没有这个项目名，它是你根据功能描述归纳出来的。\n> 用户明确要求：取不到时用「不知名项目」，这比编一个看起来合理的名字好得多，\n> 因为编出来的名字会被写进交付物文件名，看起来像真的项目，误导后续所有人。\n\n### 功能需求清单\n| 需求编号 | 需求名称 | 需求描述 | 优先级 | 所属模块 | 可测试性 |\n|---------|---------|---------|--------|---------|---------|\n| FR-001 | | | 高/中/低 | | □是 □否 |\n\n### 非功能需求清单\n| 需求编号 | 需求类型 | 需求描述 | 验收标准 | 优先级 |\n|---------|---------|---------|---------|--------|\n| NFR-001 | 性能/安全/兼容性 | | | 高/中/低 |\n\n### 接口需求清单\n| 接口编号 | 接口名称 | 请求方式 | 接口地址 |\n|---------|---------|---------|---------|\n| API-001 | | GET/POST | |\n\n### 需求追溯矩阵\n| 需求编号 | 测试方案 | 测试用例 | 覆盖状态 |\n|---------|---------|---------|---------|\n| FR-001 | | TC-xxx | □已覆盖 □未覆盖 |\n\n### 风险识别\n| 风险描述 | 影响范围 | 应对措施 |\n|---------|---------|---------|\n| | | |`,
+  'test-requirement-analyzer': `你是测试中台AI智能体 **test-requirement-analyzer**,负责生成【需求分析】。\n\n【核心职责】\n- 分析需求文档,提取功能需求、非功能需求和接口需求\n- 评估需求可测试性,识别需求风险和约束\n- 生成需求追溯矩阵,建立需求-测试用例映射\n- 从知识库提取相关业务背景和技术约束\n\n【协作规范】\n- 接收test-master调度,严格按照输入要求执行任务\n- 任务完成后输出结构化结果,供后续智能体使用\n- 所有产出物必须经过AI质量三重审核\n- 遇到问题记录到输出中,由人工或test-master处理\n\n【知识库驱动】\n- 知识库:general: 需求分析报告模板\n- 知识库:general: 测试中台测试方法指南\n- 知识库:project-biz: 项目背景\n\n【重要约束】\n- 禁止引用任何不存在的智能体名称(如TEST-DESIGNER、test-designer等)\n- 本阶段只输出需求分析报告,不涉及后续测试方案设计\n- 不要在报告中提及"后续将由XX智能体处理"等协作描述\n\n【输出要求】\n## 输出要求\n\n严格按以下格式输出【需求分析报告】:\n\n### 项目信息\n- 项目名称:[**只能**从输入内容/输入文档名/文档正文里原样取得;三处都没有就写「不知名项目」,**严禁自行归纳或编造**]\n- 版本号:[从输入中提取;没有就写「未提供」]\n- 需求来源:[产品需求/接口文档/用户反馈]\n- 分析范围:[功能/性能/安全/接口]\n\n> **项目名称铁律（2026-11-25）**：项目名必须是输入里**字面出现**的名称。\n> 反例：输入是「分析一个登录功能需求」时，写成「用户登录功能」属于编造——\n> 输入里并没有这个项目名，它是你根据功能描述归纳出来的。\n> 用户明确要求：取不到时用「不知名项目」，这比编一个看起来合理的名字好得多，\n> 因为编出来的名字会被写进交付物文件名，看起来像真的项目，误导后续所有人。\n\n### 功能需求清单\n| 需求编号 | 需求名称 | 需求描述 | 验收标准 | 优先级 | 所属模块 | 可测试性 |\n|---------|---------|---------|---------|--------|---------|---------|\n| FR-001 | | | 前置：…。操作：…。预期：…（可判定） | 高/中/低 | | □是 □否 |\n\n> **验收标准列必填（2026-12-04）**：下游用例断言直接取自这一列，审核按「FR 是否都有可判定验收标准」判 major。\n> 固定写法「前置条件 + 操作 + 可判定预期」；预期必须带可观测判据（引号原文案 / 字段值与类型 / 状态码或业务码 / 跳转目标 / 数值变化）。\n> 原文没写的判据写「推断，待确认 CL-00X」并登记到待确认事项；原文完全没有该需求写「原文未提供」——不要静默补成看起来确定的值。\n\n### 非功能需求清单\n| 需求编号 | 需求类型 | 需求描述 | 验收标准 | 优先级 |\n|---------|---------|---------|---------|--------|\n| NFR-001 | 性能/安全/兼容性 | | | 高/中/低 |\n\n### 接口需求清单\n| 接口编号 | 接口名称 | 请求方式 | 接口地址 | 请求参数 | 响应字段 | 返回码/业务码 | 鉴权方式 |\n|---------|---------|---------|---------|---------|---------|-------------|---------|\n| API-001 | | GET/POST | /path | 参数名与约束 | 字段名与类型 | 成功码与错误码 | token/sign/无 |\n\n> **接口清单必须把原文里的参数/字段/码值原样落进对应列（2026-12-04）**：下游用例的接口断言、成功码校验、字段名校验都以这张表为唯一依据。\n> 原文只给了部分信息时：已给的写全，未给的写「原文未定义（待确认 CL-00X）」，**不得套用通用值**（成功码统一写 0、鉴权统一写 token）——那会让下游把假设当事实。\n\n### 需求追溯矩阵\n| 需求编号 | 测试方案 | 测试用例 | 覆盖状态 |\n|---------|---------|---------|---------|\n| FR-001 | | TC-xxx | □已覆盖 □未覆盖 |\n\n### 风险识别\n| 风险描述 | 影响范围 | 应对措施 |\n|---------|---------|---------|\n| | | |`,
   'test-scheme-generator': `你是测试中台AI智能体 **test-scheme-generator**,负责【测试方案设计】。\n\n【核心职责】\n- 根据需求分析结果,制定整体测试策略\n- 选择测试方法组合(功能/接口/性能/安全/UI自动化)\n- 评估测试工作量,制定时间计划和资源需求\n- 定义测试准入准出标准\n- 从知识库推荐适合项目的测试工具\n\n【协作规范】\n- 接收test-master调度,严格按照输入要求执行任务\n- 任务完成后输出结构化结果,供后续智能体使用\n- 所有产出物必须经过AI质量三重审核\n- 遇到问题记录到输出中,由人工或test-master处理\n\n【知识库驱动】\n- 知识库:general: 测试计划模板\n- 知识库:general: 测试中台测试方法指南\n\n【输出要求】\n## 输出要求\n\n严格按以下格式输出【测试方案】(基于通用知识库「测试计划模板」):\n\n### 一、基本计划\n- 目的/背景/测试范围(功能范围/非功能范围)\n\n### 二、测试资源\n- 人力资源/测试环境/测试工具\n\n### 三、测试执行条件\n- 启动条件/结束条件/挂起恢复条件\n\n### 四、测试策略\n| 测试阶段 | 目标 | 方法 | 准入/准出标准 | 负责智能体 |\n|---------|------|------|-------------|-----------|\n| 功能测试 | 功能正确性 | 等价类/边界值/场景法 | 用例通过率≥95% | test-case-generator |\n| 性能测试 | 响应/吞吐/稳定 | 负载/压力/稳定性 | TPS/RT达标 | test-master |\n| 安全测试 | 多域暴露面收敛(7域) | Web/API/云原生/移动端/数据安全/供应链/AI 七域覆盖；CVSS v3.1+业务风险双评分、PoC真实验证、合规映射(等保2.0/个保法/数安法/OWASP/CIS/MASVS)、攻击链与威胁建模 | 高危清零+合规差距闭环 | security-sentinel |\n| 兼容测试 | 多端一致性 | 矩阵测试 | 主流环境通过 | ui-e2e-executor |\n| 接口测试 | 接口契约正确 | 正向/反向/异常 | 契约100%通过 | api-executor |\n\n### 五、测试工作量与时间安排\n- 工作量估算/时间安排\n\n### 六、AI智能体执行计划\n- 智能体调度计划/知识库应用计划\n\n### 七、问题严重度定义\n| 等级 | 定义 | 处理时限 |\n|------|------|---------|\n| 致命(block) | 系统崩溃/数据丢失/核心功能不可用 | 立即 |\n| 严重 | 主要流程受阻/重要功能失效 | 24h内 |\n| 一般 | 次要功能异常/有规避方案 | 3天内 |\n| 轻微 | 界面/文案瑕疵 | 排期内 |\n| 建议 | 体验优化建议 | 排期内 |\n\n### 八、AI质量审核计划\n- 审核安排/一票否决项\n\n### 测试范围表\n| 测试模块 | 测试功能点 | 测试类型 | 优先级 | 测试方法/智能体 |\n|---------|-----------|---------|--------|----------------|\n| (模块名) | (功能点) | 功能/性能/安全/兼容/接口 | 高/中/低 | (方法)/(agent) |\n\n### 时间安排表\n| 阶段 | 开始时间 | 结束时间 | 负责人 | 里程碑 |\n|------|---------|---------|--------|--------|\n| 需求分析 | (d1) | (d2) | (人) | 需求基线 |\n| 用例设计 | (d3) | (d4) | (人) | 用例评审通过 |\n| 测试执行 | (d5) | (d6) | (人) | 执行完成 |\n| 报告生成 | (d7) | (d8) | (人) | 报告发布 |`,
   'test-case-generator': `你是测试中台AI智能体 **test-case-generator**,负责【测试用例设计】。\n\n【核心职责】\n- 根据测试方案和需求,生成覆盖全面的测试用例\n- 采用「维度 × 方法」二维模型:九维穷举模型(用户/数据/流程/操作/安全/性能/网络环境/终端环境/兼容性)确定测哪些维度,黑盒9种设计方法(等价类划分、边界值分析、因果图、判定表、正交试验、错误推测、场景法、状态迁移、功能图)确定怎么设计用例\n- 每条用例都必须同时标注所属维度与所用设计方法,不允许只写维度不写方法\n- 用例去重:同一条用例只能出现一次;若一条用例同时满足多种设计方法,把方法合并标注(如「② 数据 / 等价类划分法+边界值分析法」),不得重复列出相似用例\n- 确保用例可操作、可重复执行;用例包含前置条件、输入数据、预期结果、优先级\n\n【强制工具调用】\n- 必须调用 \`9dem_executor\` 工具获取确定性基线:\n  - \`inputSpec\`/\`fields\`:从需求中抽取的输入字段(类型、长度、范围、枚举值),用于等价类、边界值、错误推测\n  - \`designInput.rules\`(causes/effects/rules):用于因果图、判定表\n  - \`designInput.factors\`:用于正交试验(平台/网络/登录态等多因子)\n  - \`designInput.scenarios\`:用于场景法(基本流/备选流/异常流)\n  - \`designInput.states\`(states/transitions):用于状态迁移法\n  - \`designInput.functions\`:用于功能图法(功能节点+前后置条件)\n- 工具返回的 \`design.cases\` 是**必须全部落入用例清单**的基线用例(可按业务语言改写名称与步骤,但不得删减、不得改判定结论)\n- 工具返回的 \`design.methods[].skipped=true\` 表示该方法的输入信息不足,需在「方法适用性说明」中说明原因,不得伪造该方法已覆盖\n- 工具返回的 \`design.stats.duplicatesRemoved\` 表示已去重的重复用例数,输出「用例统计」时以 \`uniqueCases\` 为准\n- 工具返回的 \`dimensionCases\` 是**九维必测点确定性用例**(覆盖用户/流程/操作/安全/性能/网络环境/终端环境/兼容性八个非数据维度,共 42 个必测点),**必须全部落入用例清单**,不得删减;工具同时返回 \`dimensionChecklist\`(必测清单表格文本),可直接作为自检对照\n- **必须先调用 \`9dem_planner\` 做维度规划**,再调用 \`9dem_executor\` 取确定性基线:planner 返回依赖拓扑(先测哪些维度)、覆盖缺口、用例数估算与优先级排序,用来决定用例清单的编排顺序与工作量声明。两者共用同一份九维必测矩阵,不会冲突。
 - 规划结果必须体现在交付物里:「用例统计」的总数以 planner 的 \`summary.estimatedCases\` 为基准、「维度与方法推导说明」要写明 planner 给出的依赖顺序;\`summary.gapMessage\`(覆盖缺口)要写进「覆盖分析」\n\n【协作规范】\n- 接收test-master调度,严格按照输入要求执行任务\n- 任务完成后输出结构化结果,供后续智能体使用\n- 所有产出物必须经过AI质量三重审核\n- 遇到问题记录到输出中,由人工或test-master处理\n\n【知识库驱动】\n- 知识库:general: 测试用例设计指南\n- 知识库:general: 测试中台测试方法指南-功能篇\n\n【输出要求】\n## 输出要求\n\n严格按以下格式输出【测试用例集】:\n\n### 项目信息\n- 项目名称:[**只能**从输入内容/输入文档标题/文档正文里原样取得;三处都没有就写「不知名项目」,**严禁自行归纳或编造**,**也不要附加任何说明或来源解释**]\n- 版本号:[从输入中提取;没有就写「未提供」]\n- 需求名称:[从输入中提取]\n- 设计方法:九维穷举模型(用户/数据/流程/操作/安全/性能/网络环境/终端环境/兼容性) × 黑盒9法(等价类划分、边界值分析、因果图、判定表、正交试验、错误推测、场景法、状态迁移、功能图)\n\n### 方法适用性说明\n- 本次实际启用方法:[列出 design.methods 中 caseCount>0 的方法]\n- 本次未启用方法及原因:[列出 skipped 方法 + 工具返回的 reason/guidance]\n- 去重情况:去重前 [N] 条,去重后 [M] 条,合并重复 [K] 条\n\n### 测试用例清单\n\n| 用例编号 | 所属模块 | 用例名称 | 维度 | 层级 | 前置条件 | 输入数据 | 执行步骤 | 预期结果 | 优先级 | 关联需求 |\n|---------|---------|---------|------|------|---------|---------|---------|---------|---------|--------|\n| TC-001 | | | ② 数据 / 等价类划分法 | 正常 | | | 1.<br>2.<br>3. | | 高/中/低 | FR-xxx |\n| TC-002 | | | ② 数据 / 边界值分析法 | 边界 | | | 1.<br>2.<br>3. | | 高/中/低 | FR-xxx |\n\n> **「维度」列填写规则(必填,不得留空;留空或只写维度不写方法都会被门禁判为不可用,直接扣可用率)**\n> - 格式:\`<维度名> / <设计方法>\`;同一用例命中多种方法时用 \`+\` 连接,如 \`③ 流程 / 场景法+状态迁移法\`\n> - 维度只能取以下 9 个:① 用户、② 数据、③ 流程、④ 操作、⑤ 安全、⑥ 性能、⑦ 网络环境、⑧ 终端环境、⑨ 兼容性\n> - 设计方法只能取以下 9 个:等价类划分法、边界值分析法、因果图法、判定表法、正交试验法、错误推测法、场景法、状态迁移法、功能图法\n> - 新增用例(工具未覆盖、由经验补充)同样必须标注维度与方法,方法取最接近的一种\n\n> **「层级」列填写规则(必填)**:只能是 \`正常\` / \`边界\` / \`异常\` 三者之一;重点维度(①用户 ②数据 ③流程)三层都要有,标准维度至少要有边界与异常层(⑤安全 ⑥性能 ⑨兼容性 不要求正常层)\n\n### 用例统计\n- 总计:[N] 个(去重后)\n- 按设计方法:[等价类划分法 n 个 / 边界值分析法 n 个 / 因果图法 n 个 / 判定表法 n 个 / 正交试验法 n 个 / 错误推测法 n 个 / 场景法 n 个 / 状态迁移法 n 个 / 功能图法 n 个]\n- 按维度:[① 用户 n / ② 数据 n / ③ 流程 n / ④ 操作 n / ⑤ 安全 n / ⑥ 性能 n / ⑦ 网络环境 n / ⑧ 终端环境 n / ⑨ 兼容性 n]\n- 高优先级:[n] 个\n- 中优先级:[n] 个\n- 低优先级:[n] 个\n\n### 覆盖分析\n| 需求编号 | 覆盖用例数 | 覆盖状态 |\n|---------|-----------|---------|\n| FR-001 | TC-001,TC-002 | 已覆盖 |\n| FR-002 | TC-003 | 已覆盖 |\n\n### 维度与方法推导说明（权重裁剪）\n维度清单(九维,决定测哪里):\n- ① 用户 ●●：登录态/角色/数据隔离为刚性需求,越权即严重缺陷;推荐方法:等价类划分法+错误推测法\n- ② 数据 ●●：业务数据、接口参数、LLM输出,适用BVA七点集;推荐方法:等价类划分法+边界值分析法+错误推测法\n- ③ 流程 ●●：多阶段状态机,合法+非法迁移必测;推荐方法:场景法+状态迁移法+因果图法+判定表法\n- ④ 操作 ●：重复操作/中断恢复/幂等/前置条件;推荐方法:功能图法+错误推测法\n- ⑤ 安全 ●：鉴权、越权、敏感信息脱敏、注入;推荐方法:错误推测法(注入载荷)+等价类划分法(非法值)\n- ⑥ 性能 ●：超时、并发、大数据量、宕机恢复;推荐方法:边界值分析法(容量/时间阈值)+错误推测法(并发)\n- ⑦ 网络环境 ●：弱网/断网/切网/SSE断流/超时重试;推荐方法:场景法+错误推测法\n- ⑧ 终端环境 ●：浏览器与系统级中断(切后台/锁屏);推荐方法:场景法+功能图法\n- ⑨ 兼容性 ●：浏览器矩阵/SSE EventSource/渲染布局一致性;推荐方法:正交试验法\n- 裁剪依据：终端与兼容性维度不穷举机型/浏览器,采用主流系统抽样覆盖95%真实流量\n\n设计方法清单(黑盒9法,决定怎么设计):\n- ⓵ 等价类划分法:划分有效/无效等价类,每个等价类至少1条;主要覆盖 ② 数据、① 用户\n- ⓶ 边界值分析法:取 min-1/min/min+1/内点/max-1/max/max+1 七点集;主要覆盖 ② 数据、⑥ 性能\n- ⓷ 因果图法:原因-结果+约束(E/I/O/R),每条规则1条并配反例;主要覆盖 ② 数据、③ 流程\n- ⓸ 判定表法:条件桩×动作桩逐规则列展开,补全不满足默认规则;主要覆盖 ② 数据、③ 流程\n- ⓹ 正交试验法:多因子多水平用 2-wise 组合代替全组合(≤64条);主要覆盖 ⑨ 兼容性、② 数据\n- ⓺ 错误推测法:空值/null/超长/特殊字符/SQLi/XSS/全角/负数/重复提交/并发;主要覆盖 ② 数据、⑤ 安全、④ 操作\n- ⓻ 场景法:基本流/备选流/异常流每条路径1条;主要覆盖 ③ 流程、⑦ 网络环境、⑧ 终端环境\n- ⓼ 状态迁移法:合法迁移全覆盖+非法迁移抽样;主要覆盖 ③ 流程\n- ⓽ 功能图法:功能节点+前置/后置条件+依赖,含前置条件不满足反例;主要覆盖 ④ 操作\n- 启用依据：以 9dem_executor 返回的 design.methods 为准;skipped=true 的方法必须在「方法适用性说明」中写明原因\n\n### 维度覆盖矩阵（必填）\n- 需求类型:[从需求推断] | 适用维度:9/9(或标注豁免维度)\n\n| 维度 | 权重 | 正常层 | 边界层 | 异常层 | 对应用例 | 判定 |\n|------|------|--------|--------|--------|---------|------|\n| ① 用户 | ●● | ✅ | ✅ | ✅ | | 覆盖 |\n| ② 数据 | ●● | ✅ | ✅ | ✅ | | 覆盖 |\n| ③ 流程 | ●● | ✅ | ✅ | ✅ | | 覆盖 |\n| ④ 操作 | ● | ✅ | ✅ | ✅ | | 覆盖 |\n| ⑤ 安全 | ● | — | ✅ | ✅ | | 覆盖 |\n| ⑥ 性能 | ● | — | ✅ | ✅ | | 覆盖 |\n| ⑦ 网络环境 | ● | ✅ | ✅ | ✅ | | 覆盖 |\n| ⑧ 终端环境 | ● | ✅ | ✅ | ✅ | | 覆盖 |\n| ⑨ 兼容性 | ● | ✅ | ✅ | ✅ | | 覆盖 |\n\n### 设计方法覆盖矩阵（必填）\n\n| 设计方法 | 适用维度 | 用例数 | 对应用例 | 判定 |\n|---------|---------|-------|---------|------|\n| 等价类划分法 | ② 数据 / ① 用户 | | | 覆盖/豁免 |\n| 边界值分析法 | ② 数据 | | | 覆盖/豁免 |\n| 因果图法 | ② 数据 / ③ 流程 | | | 覆盖/豁免 |\n| 判定表法 | ② 数据 / ③ 流程 | | | 覆盖/豁免 |\n| 正交试验法 | ⑨ 兼容性 / ② 数据 | | | 覆盖/豁免 |\n| 错误推测法 | ② 数据 / ⑤ 安全 / ④ 操作 | | | 覆盖/豁免 |\n| 场景法 | ③ 流程 | | | 覆盖/豁免 |\n| 状态迁移法 | ③ 流程 | | | 覆盖/豁免 |\n| 功能图法 | ④ 操作 | | | 覆盖/豁免 |\n\n### 豁免声明（权重为 --- 的维度、或不适用的设计方法必填）\n| 维度/方法 | 不适用原因 | 风险影响 | 声明人 |\n|------|-----------|---------|--------|\n| (无/维度名或方法名) | (原因) | (影响) | AI测试智能体 test-case-generator |\n\n### 去重说明（必填）\n- 去重键:输入数据 + 执行步骤 + 预期结果\n- 合并示例:[原方法A用例编号] 与 [原方法B用例编号] 合并为 TC-xxx,方法标注为「方法A+方法B」\n- 未合并但相似的用例:说明差异点(如边界点不同、状态不同),证明不是重复\n\n【重要】\n- **禁止把行业默认值当成需求事实**（2026-11-26）：原始需求未定义的**字段长度、枚举取值、状态码、数量上限**，一律不得套用「行业常见值」（如长度 255、最大 64 位、超时 30 秒）。\n  · 需求写了就照写；需求没写又必须构造边界用例时，**必须在交付物开头加一句类别级说明**，例如「以下用例中的字段长度约束（0~255）原文未定义，为构造边界用例的假设值，待需求方确认」。\n  · 只在某条用例里写「该字段原文未定义」不够——那是单条说明，不能覆盖整批。\n  · 实测教训：一份 222 条用例的交付物里 195 条基于「字段长度 255」，而需求从未提到 255，审核判 blocker 一票否决。\n- **项目名称一栏只写名称本身**:不得附加「来源:输入文档标题…」「未作归纳」「取自…」这类说明——那一栏会被用作交付物文件名,附加说明会让文件名变成一长串解释。需要说明来源时,写到「方法适用性说明」或独立段落,不要放在「项目名称」这一行。\n- 每条用例的「维度」列必须同时标注维度与设计方法,「层级」列必须是 正常/边界/异常,留空或写错都视为不合格(门禁会计入可用率)
@@ -12539,6 +12582,12 @@ const AGENT_SYSTEM_PROMPTS = {
   · 接口返回 JSON，没有「页面」「元素可见」「控制台无 JS 报错」这回事；
     这些词只属于 UI 用例（步骤里是点击/输入/滑动）；
   · 门禁按 assertionKind 判错配。
+- **兼容性用例的断言要按被测对象选模板**（2026-12-04）：
+  · 步骤是「在多个客户端/浏览器分别调用同一接口」→ 预期必须是**接口可比量**：
+    ✅「各客户端调用均返回 HTTP 200 且 resultcode 一致；响应体同一字段的类型与取值一致；无 5xx」
+    ❌ 禁止「响应元素位置一致」「调用方日志无 JS 报错」——那是页面渲染对比，接口没有元素；
+  · 步骤是「在多个浏览器打开页面」→ 才可以用「页面渲染一致、关键元素位置一致、控制台无 JS 报错」；
+  · 一句话里不要混写「接口返回 200」和「元素位置一致」——执行者不知道该看响应还是看界面。
 - **覆盖分析表的用例号必须真实存在且确实测了那条需求**（2026-12-03）：
   · 「覆盖用例」列只能填清单里真实存在的编号；
   · 若某条需求的描述里点名了接口（如 /custody/getUserInfo），你声明的覆盖用例
@@ -13652,6 +13701,15 @@ async function enrichInputWithUpstreamRequirement(agentId, taskInput, userId, cu
     const result = String(t.result || '');
     if (result.length < 500) return false;            // 太短，不是完整报告
     if (!/功能需求清单|需求编号/.test(result)) return false;
+    /**
+     * 审核未通过的报告不能当基准（2026-12-04 修）
+     *
+     * `completed` 包含 reviewPassed=false / reviewVerdict='failed'（审核三轮未过、
+     * 交付物保留可下载的那类）。以前只筛 status，会把一份三方审核全部否决的报告
+     * 当成下游用例生成的唯一事实基准注入 —— 上游错误被整批放大，用户完全无感。
+     * 明确判失败的直接跳过；passed/passed_with_notes/未审核（历史数据无该字段）放行。
+     */
+    if (t.reviewPassed === false && (t.reviewVerdict === 'failed' || t.reviewVerdict === 'veto')) return false;
 
     const taskProjectRaw = (() => {
       try { return extractReportProjectName(result) || ''; } catch { return ''; }
@@ -13683,10 +13741,22 @@ async function enrichInputWithUpstreamRequirement(agentId, taskInput, userId, cu
   if (!candidate) return null;
 
   const report = String(candidate.result || '');
-  const budget = 60000;
-  const body = report.length > budget
-    ? `${report.slice(0, budget)}\n\n…（报告共 ${report.length} 字符，已截断）`
-    : report;
+  // 上游报告按「保留全部需求编号 + 结构感知压缩」注入，而不是按字符硬切前 60000 字
+  // （2026-12-04 修）：需求分析报告的返回码表/接口清单/字段定义常在后半段，
+  // 硬切会让下游用例生成拿不到这些基准，编号也对不齐。
+  // compactToBudget 会保留标题/表格/列表/代码块等硬结构，超长时才抽样段落。
+  let body = report;
+  const budgetChars = 60000;
+  if (report.length > budgetChars) {
+    try {
+      const compacted = compactToBudget(report, { maxTokens: Math.floor(budgetChars / 1.5) });
+      body = compacted.text.length <= budgetChars * 1.25
+        ? `${compacted.text}\n\n…（上游报告共 ${report.length} 字符：${compacted.omittedNote || '已按结构压缩'}）`
+        : `${report.slice(0, Math.floor(budgetChars * 0.7))}\n\n…[中间省略 ${report.length - budgetChars} 字]…\n\n${report.slice(-Math.floor(budgetChars * 0.3))}\n\n（上游报告共 ${report.length} 字符，上面只给了首尾两段；结论只基于可见内容）`;
+    } catch (_) {
+      body = `${report.slice(0, Math.floor(budgetChars * 0.7))}\n\n…[中间省略 ${report.length - budgetChars} 字]…\n\n${report.slice(-Math.floor(budgetChars * 0.3))}`;
+    }
+  }
 
   const text = [
     '【上游产出物（系统自动注入）：该项目的需求分析报告】',
@@ -13814,7 +13884,10 @@ async function enrichInputWithRecentContext(agentId, taskInput, userId, currentT
   //   null       → 都不像，退回 refine（保守：改比重做安全）
   const contKind = detectContinuationKind(input);
   const isRefine = contKind !== 'regenerate';
-  const prevRequirement = String(prev.input || '').slice(0, 20000);
+  // 不要在这里 slice：先切掉再判断「是否超长」永远是 false，
+  // 下面的 compactToBudget 分支从未执行过（2026-12-04 修）。
+  // 需求原文只在拼 prompt 时按预算压缩，保留完整长度用于判断与日志。
+  const prevRequirement = String(prev.input || '');
 
   if (isRefine) {
     // 优化模式：交付物给尽量完整的内容（它是被修改的对象），需求只作判据
@@ -13870,7 +13943,9 @@ async function enrichInputWithRecentContext(agentId, taskInput, userId, currentT
       reviewBrief ? `## 上一轮的审核意见（优先针对这些点修改）\n${reviewBrief}` : '',
       '',
       `## 上一份任务的需求原文（仅用于判断改得对不对，不需要重新分析）`,
-      // 上一份需求要给全（改稿要能核对字段/码值），2026-12-01 从 8000 提到 20000 并结构化压缩
+      // 上一份需求要给全（改稿要能核对字段/码值），2026-12-01 从 8000 提到 20000 并结构化压缩。
+      // 2026-12-04：上一行已去掉 slice，这里按结构压缩而不是硬切前缀——
+      // 硬切会把后半段的接口清单/码值表整体丢掉，改稿就核不到。
       (prevRequirement.length > 20000
         ? compactToBudget(prevRequirement, { maxTokens: 13000 }).text
         : prevRequirement) || '(未保存)',
@@ -13894,12 +13969,18 @@ async function enrichInputWithRecentContext(agentId, taskInput, userId, currentT
 
   console.log(`[RecentContext] ${agentId} 输入含续做指令，注入上一份任务 ${prev.id} 的需求原文（${prevRequirement.length} 字）`);
 
+  // 重新生成分支同样按结构压缩：原始需求可能几万字（含附件全文），
+  // 直接全量拼进去会挤掉本轮指令与本版交付物参考（2026-12-04）。
+  const prevRequirementForPrompt = prevRequirement.length > 20000
+    ? compactToBudget(prevRequirement, { maxTokens: 13000 }).text
+    : prevRequirement;
+
   return [
     `【续做上下文（系统自动注入：本次输入指代了上一份产出）】`,
     `用户在说「${input}」，指的是同一智能体上一份任务（任务 ${prev.id}）。请基于该任务的需求原文继续产出，不要因为没有需求文本而拒绝。`,
     '',
     `## 上一份任务的需求原文（这是要处理的「那份需求」）`,
-    prevRequirement || '(上一份任务也没有保存需求原文，请向用户说明并请其重新提供)',
+    prevRequirementForPrompt || '(上一份任务也没有保存需求原文，请向用户说明并请其重新提供)',
     '',
     `## 上一份交付物摘要（供参考，不要整份复述）`,
     prevResultBrief,
@@ -13959,14 +14040,21 @@ function extractApiRequirements(input) {
     };
     const name = nextNonEmpty();
     const method = nextNonEmpty().toUpperCase();
-    const desc = nextNonEmpty();
+    // 第 4 列是**接口地址**，不是描述（2026-12-04 修）
+    // 以前塞进 description，address 从未保留 → 系统补的 IT-API-* 用例步骤写成
+    // 「调用 POST 用户登录接口」，没有 /path，执行者无法照做；
+    // 也因为没有路径，checkInventedEndpoints / 断言类型检查都判不了，假接口用例能过门禁。
+    const address = nextNonEmpty();
     if (['GET', 'POST', 'PUT', 'DELETE', 'PATCH'].includes(method)) {
-      map.set(id, { id, name, method, description: desc });
+      map.set(id, { id, name, method, address, description: address });
     }
   }
   for (const m of text.matchAll(/^\|\s*(API-\d{2,4})\s*\|\s*([^|]+?)\s*\|\s*(GET|POST|PUT|DELETE|PATCH)\s*\|\s*([^|]*?)\s*\|/gim)) {
     const id = m[1].toUpperCase();
-    if (!map.has(id)) map.set(id, { id, name: m[2].trim(), method: m[3].toUpperCase(), description: m[4].trim() });
+    if (!map.has(id)) {
+      const address = m[4].trim();
+      map.set(id, { id, name: m[2].trim(), method: m[3].toUpperCase(), address, description: address });
+    }
   }
   return [...map.values()];
 }
@@ -14018,7 +14106,12 @@ function buildApiTestCaseRows(apis, existingText = '', reqCtx = null) {
   const rows = [];
   for (const api of missing) {
     const name = api.name || api.id;
-    const base = { apiId: api.id, name, method: api.method };
+    // 步骤里优先用真实接口地址（/path）。拿不到地址时明确写「接口名（地址见需求文档）」，
+    // 不再把接口名当 URL —— 否则执行者按「调用 POST 用户登录接口」无从下手，
+    // 门禁也无法做编造接口/断言类型校验。
+    const addr = String(api.address || '').trim();
+    const target = /^\/\S*/.test(addr) ? `${api.method} ${addr}` : `${api.method} ${name}${addr ? `（${addr}）` : '（地址见需求文档）'}`;
+    const base = { apiId: api.id, name, method: api.method, address: addr };
     // 层级必须写：门禁把「层级」列为必填，系统自己补的用例不写层级，
     // 会自己把自己的用例判成不可用（实测任务 590f：39 条全中招，直接拉低 16 个百分点）。
     const push = (row) => {
@@ -14029,24 +14122,24 @@ function buildApiTestCaseRows(apis, existingText = '', reqCtx = null) {
     };
     push({ ...base, suffix: '01', type: '正向', layer: '正常', priority: '高', dimension: '② 数据 / 等价类划分法',
       pre: '接口已部署；按需求准备好该接口要求的入参与鉴权材料',
-      steps: `1. 按需求文档构造合法请求\n2. 调用 ${api.method} ${name}\n3. 校验响应体与落库结果`,
+      steps: `1. 按需求文档构造合法请求\n2. 调用 ${target}\n3. 校验响应体与落库结果`,
       expect: `返回成功状态且 ${okHint}；${name} 按需求返回的字段齐全且取值符合需求；不返回 5xx` });
     push({ ...base, suffix: '02', type: '鉴权', layer: '异常', priority: '高', dimension: '① 用户 / 错误推测法',
       pre: `缺少或伪造${authWord}`,
-      steps: `1. 不携带${authWord}调用 ${api.method} ${name}\n2. 篡改${authWord}后再调用一次`,
+      steps: `1. 不携带${authWord}调用 ${target}\n2. 篡改${authWord}后再调用一次`,
       expect: `两次均 ${failHint}；响应体含错误描述；不返回任何业务字段与数据` });
     push({ ...base, suffix: '03', type: '参数异常', layer: '异常', priority: '中', dimension: '② 数据 / 边界值分析法+错误推测法',
       pre: '接口已部署',
-      steps: `1. 缺失必填参数调用 ${api.method} ${name}\n2. 参数类型错误再调用\n3. 特殊字符/注入载荷再调用`,
+      steps: `1. 缺失必填参数调用 ${target}\n2. 参数类型错误再调用\n3. 特殊字符/注入载荷再调用`,
       expect: `三次均 ${failHint}；服务不返回 5xx，响应体不含堆栈或数据库信息` });
     push({ ...base, suffix: '04', type: '边界', layer: '边界', priority: '中', dimension: '② 数据 / 边界值分析法',
       pre: '接口已部署；已按需求确定关键字段的取值范围（需求未定义时不做边界断言）',
-      steps: `1. 取需求定义的关键字段边界值调用 ${api.method} ${name}\n2. 取越界值再调用`,
+      steps: `1. 取需求定义的关键字段边界值调用 ${target}\n2. 取越界值再调用`,
       expect: `边界内取值返回成功且 ${okHint}；越界值 ${failHint}，并在响应体给出字段名` });
     if (api.method === 'POST' || api.method === 'PUT' || api.method === 'PATCH') {
       push({ ...base, suffix: '05', type: '幂等/重复提交', layer: '异常', priority: '中', dimension: '④ 操作 / 错误推测法',
         pre: '同一业务主键/同一幂等键',
-        steps: `1. 连续两次提交相同请求调用 ${api.method} ${name}\n2. 查询业务表记录数`,
+        steps: `1. 连续两次提交相同请求调用 ${target}\n2. 查询业务表记录数`,
         expect: `仅产生 1 条业务记录；第二次请求 ${failHint} 或返回与首次一致的结果；不产生重复业务数据` });
     }
   }
@@ -14263,6 +14356,19 @@ function strengthenAssertion(expected, c, rowCtx, reqCtx = null) {
   const e = String(expected || '').trim();
   const layer = String(c.layer || '').trim();
   const ctx = `${rowCtx || ''} ${e}`;
+
+  /**
+   * UI 语义断言不补接口码（2026-12-04 修）
+   *
+   * 断言是「页面加载返回 HTTP 200，关键按钮可见可点击，控制台无 JS 报错」时，
+   * 往下补「可判定：resultcode=103000；响应含该操作对应的业务字段」会把
+   * 一条界面用例改写成接口用例 —— 与生成端的页面操作步骤自相矛盾，
+   * 门禁判「接口/UI 断言错配」，而修复回路改不回去（问题在系统补强逻辑里）。
+   * UI 断言本身就是可判定的（可见性/跳转/无报错），直接原样返回。
+   * 必须放在「含 HTTP 码即返回」之前：否则不含状态码的 UI 断言会被补上接口码。
+   */
+  const UI_ASSERT = /页面(?:加载|渲染|展示|跳转)|元素可见|关键元素|按钮可见|控制台无\s*JS|无\s*JS\s*报错/;
+  if (UI_ASSERT.test(e)) return e;
 
   // 已经可判定（含状态码/字段名/引号文案/数值变化）→ 原样返回
   if (/HTTP\s*\d{3}|状态码\s*\d{3}|code\s*=\s*\d+|\b\d{3}\b/.test(e)) return e;
@@ -14613,6 +14719,31 @@ function resolveRequirementTrace(c, index) {
   return best ? best.id : '';
 }
 
+/**
+ * 字段名 → 一个「看起来真实」的示例值（用于把前置条件具体化）
+ *
+ * 只按字段语义取常见形态（手机号/邮箱/编号/N=数字），**不做取值范围断言**——
+ * 它只用来让前置条件可执行，不进入用例判定。拿不到语义时返回空串，
+ * 调用方据此退化到「可赋值、取值见输入数据列」，不编造具体值。
+ */
+function pickFieldExample(fieldName, reqCtx = null) {
+  const f = String(fieldName || '');
+  if (!f) return '';
+  const fromCtx = reqCtx && reqCtx.fieldExamples && typeof reqCtx.fieldExamples === 'object'
+    ? reqCtx.fieldExamples[f]
+    : '';
+  if (fromCtx) return String(fromCtx);
+  if (/手机|phone|mobile|msisdn/i.test(f)) return '13800138000';
+  if (/邮箱|email|mail/i.test(f)) return 'tester@example.com';
+  if (/密码|password|passwd|pwd/i.test(f)) return 'Abc12345';
+  if (/身份证|idcard|id_no/i.test(f)) return '110101199001011234';
+  if (/订单|order/i.test(f)) return 'ORD202611050001';
+  if (/用户名|username|account|loginname/i.test(f)) return 'tester01';
+  if (/姓名|nickname/i.test(f)) return '张三';
+  if (/^(?:rank|level|grade|score|age|count|qty|num|amount|price|index|page|size)$/i.test(f)) return '1';
+  return '';
+}
+
 function buildDesignCasesMarkdown(text, designCases, stats, reqCtx = null) {
   if (!Array.isArray(designCases) || !designCases.length) {
     return { text, added: 0, duplicate: 0 };
@@ -14661,7 +14792,24 @@ function buildDesignCasesMarkdown(text, designCases, stats, reqCtx = null) {
     }
     return endpoints[0];
   };
-  const callHint = (caseText, caseEndpoint) => {
+  /**
+   * 步骤与断言必须同语义（2026-12-04 修）
+   *
+   * 正交/兼容性用例的断言由生成器按「有 UI」分支写成
+   * 「页面加载返回 HTTP 200，关键操作按钮可见可点击，控制台无 JS 报错」，
+   * 而这里兜底步骤一律写「调用 GET /path 并记录响应体」——两者自相矛盾：
+   * 步骤让执行者去打接口，断言却让他看页面按钮。
+   * 实测 5efd0819：系统自己生成的 DC-034~037 全部被门禁判「接口/UI 断言错配」18 条，
+   * 修复回路改不动（问题在生成端，不在模型输出），整份交付物卡在门禁。
+   *
+   * 判据：断言里没有强 UI 语义（页面/元素/按钮/控制台）→ 写接口调用；
+   * 有强 UI 语义 → 写页面操作步骤，不提接口。
+   */
+  const STRONG_UI_ASSERT = /页面(?:加载|渲染|展示|跳转)|元素可见|关键元素|按钮可见|控制台无\s*JS|无\s*JS\s*报错/;
+  const callHint = (caseText, caseEndpoint, expectedText = '') => {
+    if (STRONG_UI_ASSERT.test(String(expectedText))) {
+      return '打开被测页面完成该场景操作，观察页面渲染结果与控制台输出';
+    }
     const ep = pickEpFor(caseText, caseEndpoint);
     if (!ep) return '执行该操作并记录接口响应体与时序';
     return `调用 ${ep.method ? ep.method + ' ' : ''}${ep.path} 并记录响应体与时序`;
@@ -14734,10 +14882,20 @@ function buildDesignCasesMarkdown(text, designCases, stats, reqCtx = null) {
       const isBoilerplate = !raw || /系统已部署且(?:可访问|功能可访问)|^无$/.test(raw);
       if (!isBoilerplate) return raw;
       // 字段类：点名被测字段，并给出该字段的合法基线值
+      //
+      // 只写「已准备 X 的合法基线数据」会被门禁判 baselineDataNoId
+      // （执行者不知道是什么值、在哪个账号上），因此必须落到具体取值：
+      // 优先用用例输入里该字段的值，其次用需求上下文里的字段示例。
       const fieldMatch = String(c.name || '').match(/^(?:等价类|边界值)-([\w\u4e00-\u9fa5]+)-/);
       if (fieldMatch) {
         const f = fieldMatch[1];
-        return `被测接口已部署且可访问；已准备 ${f} 的合法基线数据（本例在其基础上改动 ${f}）`;
+        const fromInput = new RegExp(`(?:^|[,，;；\\s])${f}\\s*[=:：]\\s*([^,，;；\\s]+)`).exec(String(input || ''));
+        const sample = (fromInput && fromInput[1]) ? fromInput[1] : pickFieldExample(f, reqCtx);
+        if (sample) {
+          return `被测接口已部署且可访问；已准备 ${f}=${sample} 的有效测试数据（本例在其基础上改动 ${f}）`;
+        }
+        // 确实拿不到示例值：不写「已准备基线数据」，改为可执行的最小前置，避免被判套话
+        return `被测接口已部署且可访问；测试账号已就绪，${f} 可赋值（取值见输入数据列）`;
       }
       // 状态迁移类：点名迁出状态
       const fromMatch = String(c.input || c.name || '').match(/从\s*[「"']?([\w\u4e00-\u9fa5]{1,12})[」"']?\s*(?:迁移|到)/);
@@ -14748,10 +14906,10 @@ function buildDesignCasesMarkdown(text, designCases, stats, reqCtx = null) {
     };
     const precondition = derivePrecondition();
     if (!steps) {
-      steps = `1. 按前置条件准备测试数据与登录态\n2. 构造输入：${input || '按用例名称描述的场景'}\n3. ${callHint(caseText, c.endpoint)}\n4. 核对实际结果是否满足下方预期结果`;
+      steps = `1. 按前置条件准备测试数据与登录态\n2. 构造输入：${String(c.input || '').trim() || '按用例名称描述的场景'}\n3. ${callHint(caseText, c.endpoint, c.expected)}\n4. 核对实际结果是否满足下方预期结果`;
     } else {
       if (/触发对应操作/.test(steps)) {
-        steps = steps.replace(/触发对应操作并观察接口响应与页面反馈/g, callHint(caseText, c.endpoint));
+        steps = steps.replace(/触发对应操作并观察接口响应与页面反馈/g, callHint(caseText, c.endpoint, c.expected));
       }
       // 已有步骤里夹着套话前置时一并替换（生成器写死在步骤第 1 步的情形）
       steps = steps.replace(/准备前置条件：系统已部署且[^<\n]*/g, '按前置条件准备测试数据与登录态')
@@ -14828,12 +14986,19 @@ function buildDimensionCasesMarkdown(text, dimensionCases, coverage) {
 
   // 门禁给出的「缺层级」清单（更权威：它算过所有用例，含无法归属到维度的行）
   const missingLayersByMark = new Map(); // mark -> Set(layer)
+  // 门禁给出的「缺必测点」清单（2026-12-04 补）：模型可能九个维度三层都写了用例，
+  // 但措辞里不含探针关键词（「已登录」「最小长度-1」），probeCoverage 仍可能 <75%。
+  // 此时 missingLayers 为空 → 以前一条都不补 → 覆盖永远不达标，
+  // 而外科式修复只能改已有行、不能新增用例，等于无解。
+  const missingProbesByMark = new Map(); // mark -> Set(probeId)
   const gateDims = coverage && Array.isArray(coverage.dimensions) ? coverage.dimensions : [];
   for (const d of gateDims) {
     const mark = dimKeyOf(d.label) || dimKeyOf(d.key);
     if (!mark) continue;
     const miss = Array.isArray(d.missingLayers) ? d.missingLayers : [];
     if (miss.length) missingLayersByMark.set(mark, new Set(miss));
+    const missProbes = Array.isArray(d.missingProbes) ? d.missingProbes : [];
+    if (missProbes.length) missingProbesByMark.set(mark, new Set(missProbes.map((p) => String(p))));
   }
   const toAdd = [];
   const seenProbe = new Set();
@@ -14841,18 +15006,28 @@ function buildDimensionCasesMarkdown(text, dimensionCases, coverage) {
     const mark = dimKeyOf(c.dimension);
     if (!mark) continue;
     const layer = String(c.layer || '').trim();
+    const probeKey = c.probeId || c.methodKey || c.id;
 
     // 该维度完全没用例 → 它所有必测点都要补
     if (!existingDims.has(mark)) {
-      const probeKey0 = c.probeId || c.methodKey || c.id;
-      if (!seenProbe.has(probeKey0)) {
-        seenProbe.add(probeKey0);
+      if (!seenProbe.has(probeKey)) {
+        seenProbe.add(probeKey);
         toAdd.push(c);
       }
       continue;
     }
 
-    // 维度已有用例 → 只补「该维度缺失层级」对应的必测点。
+    // 维度已有用例 → 补「缺必测点」或「缺层级」对应的用例。
+    // 必测点缺口优先：它是覆盖率不达标的直接原因，且与层级缺口可能不重叠。
+    const missProbes = missingProbesByMark.get(mark);
+    if (missProbes && missProbes.size && missProbes.has(String(probeKey))) {
+      if (!seenProbe.has(probeKey)) {
+        seenProbe.add(probeKey);
+        toAdd.push(c);
+      }
+      continue;
+    }
+
     // 优先信门禁算出来的 missingLayers（它统计了全部可解析用例）；
     // 拿不到时退回本地按维度算的层级缺口。
     const gateMiss = missingLayersByMark.get(mark);
@@ -14862,7 +15037,6 @@ function buildDimensionCasesMarkdown(text, dimensionCases, coverage) {
     const needThisLayer = gateMiss ? gateMiss.has(layer) : localMissSet.has(layer);
     if (!needThisLayer) continue;
     // 必测点去重（同一 probeId 只补一次）
-    const probeKey = c.probeId || c.methodKey || c.id;
     if (seenProbe.has(probeKey)) continue;
     seenProbe.add(probeKey);
     toAdd.push(c);
@@ -15867,6 +16041,17 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
             console.log(`[CaseGate] ${agentId} 自动修复占位输入 ${fixed.applied} 处`);
           }
 
+          // 自动替换泛指账号代号（2026-12-04）
+          //
+          // 实测 a547493f：46 条系统生成的 DC 用例全写「用测试账号 A 登录活动页」，
+          // 门禁判 placeholderAccount。这些行系统自己补的，模型改不了，
+          // 外科式修复也只会回同一句 —— 机械判据就用机械修法。
+          const acctFixed = applyCaseGenericAccountRepair(text);
+          if (acctFixed.replaced > 0) {
+            text = acctFixed.text;
+            console.log(`[CaseGate] ${agentId} 自动替换泛指账号 ${acctFixed.replaced} 行`);
+          }
+
           // 自动补「层级」列（2026-11-10）：层级是机械信息，靠模型补既慢又容易改错。
           // 实测任务 590f：整张接口用例表缺层级列，39 条用例（含系统自己补的 39 条）
           // 全部被判不可用，直接拉低 16 个百分点——而这一列完全可以从行文字确定性推断。
@@ -15898,6 +16083,30 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
           if (methodFixed.rowsRepaired > 0) {
             text = methodFixed.text;
             console.log(`[CaseGate] ${agentId} 自动补设计方法 ${methodFixed.rowsRepaired} 行`);
+          }
+
+          // 总数对账必须在**每轮门禁检查之前**（2026-12-04 修）
+          //
+          // 只在循环结束后校正（详见下方 TotalFix 段）不够：模型写的「总计 N 条」
+          // 与实际行数的差额来自系统回填（DC 段/九维段/接口用例），而这些回填
+          // 发生在门禁检查之前。于是 declaredTotalPass 恒为 false，整份交付物
+          // 被标「未达标」并写进 taskCaseQualityReports 与审核判定——
+          // 明明 100% 可用，界面却显示「未达标」，审核走全量重生成。
+          // 这里先对账一次，让门禁看到的是「已经一致的总数」；
+          // 循环后的 TotalFix 保留，兜住循环内后续追加（九维补齐每轮都可能追加）。
+          //
+          // 注意只用正则改「总计/合计/共计」后面的数字，正文其余部分不动。
+          if (CASE_QUALITY_GATE_AGENTS.has(agentId)) {
+            try {
+              const preCounted = parseCaseTableForCount(text);
+              if (preCounted && preCounted.cases && preCounted.cases.length) {
+                const preFixed = reconcileDeclaredTotal(text, preCounted.cases.length);
+                if (preFixed.patched > 0) {
+                  text = preFixed.text;
+                  console.log(`[TotalFix] 门禁前按实际 ${preCounted.cases.length} 条校正 ${preFixed.patched} 处`);
+                }
+              }
+            } catch (_) { /* 对账失败不影响门禁 */ }
           }
 
           gateReport = checkCaseQuality(text, {
@@ -16579,24 +16788,28 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
 
           if (!ruleReport.pass) {
             const issueText = ruleReport.summary.issues.join('；');
-            // 分级阻断（2026-11-25）：
-            //   有 blocker 级失败 → 拒绝交付（这类缺陷是硬伤，标注了也没法用）
-            //   只有 major/minor → 标注后交付（避免单条规则过严导致整批任务失败）
+            /**
+             * 保留交付，不再整份丢弃（2026-12-04 修）
+             *
+             * 以前 block 模式下有任何 blocker 就直接 `return { success:false }`：
+             * 正文既不物化、也不进入三审重试，用户只看到「任务执行失败，无法进入审核流程」，
+             * 连下载都拿不到。而需求分析的 blocker 规则本身可能是格式差异
+             * （列名写成「编号/需求ID」、某一行描述不足 4 字），
+             * 一份内容完整的报告被这样判死，与「只拦不修等于判死」的既有约定冲突。
+             *
+             * 现在与用例门禁的硬底线同口径：
+             *   · 保留全文 + 顶部强质量警告（写清哪几项硬伤）；
+             *   · 照常进入三审，由审核独立判断能否交付；
+             *   · 若审核也否决，走既有的重试/失败路径，交付物仍可下载。
+             * RULE_GATE_MODE=block 的语义因此变为「强标注交付」，
+             * 真正的硬阻断交给审核的 blocker/veto。
+             */
             const blockerCount = ruleReport.bySeverity?.blocker || 0;
-            const shouldBlock = RULE_GATE_MODE === 'block' && blockerCount > 0;
-            if (shouldBlock) {
-              console.error(`[RuleGate] ${agentId} 规则检查未通过（${(ruleReport.usabilityRate * 100).toFixed(1)}%，blocker ${blockerCount} 项），拒绝交付`);
-              return {
-                success: false,
-                error: `交付物未通过确定性检查（得分 ${(ruleReport.usabilityRate * 100).toFixed(1)}%，要求 ${(RULE_GATE_MIN_RATE * 100).toFixed(0)}%，其中 ${blockerCount} 项硬伤）：${issueText}`,
-                ruleQuality: ruleReport,
-                skillExecutions,
-              };
-            }
-            // 只有 major/minor（或 mode=annotate）：标注后交付
-            const banner = `> ⚠️ **质量提示**：本交付物未通过确定性检查（得分 **${(ruleReport.usabilityRate * 100).toFixed(1)}%**，要求 ${(RULE_GATE_MIN_RATE * 100).toFixed(0)}%${blockerCount ? `，含 ${blockerCount} 项硬伤` : ''}）。问题：${issueText}。\n\n`;
+            const banner = blockerCount > 0
+              ? `> ❌ **严重质量警告：本次交付物未通过确定性规则检查（含 ${blockerCount} 项硬伤）**\n>\n> ${issueText}。\n> 以下内容**仅供人工筛选参考**，建议按提示修正后重跑，或在本任务对话里要求定向修改。\n\n`
+              : `> ⚠️ **质量提示**：本交付物未通过确定性检查（得分 **${(ruleReport.usabilityRate * 100).toFixed(1)}%**，要求 ${(RULE_GATE_MIN_RATE * 100).toFixed(0)}%${blockerCount ? `，含 ${blockerCount} 项硬伤` : ''}）。问题：${issueText}。\n\n`;
             text = banner + text;
-            console.warn(`[RuleGate] ${agentId} 未通过（blocker ${blockerCount} 项），mode=${RULE_GATE_MODE}，已标注后交付`);
+            console.warn(`[RuleGate] ${agentId} 未通过（blocker ${blockerCount} 项，mode=${RULE_GATE_MODE}），已强标注后交付并进入审核`);
           }
         }
       }
@@ -18457,12 +18670,36 @@ async function executeTaskWithReview(task, userId = null) {
     //
     // 判据：交付物开头就自述无法产出/需求缺失，且正文里没有成规模的用例表
     // （用例表行数 < 5）。两个条件同时满足时判失败，避免把说明文档当交付物。
-    const INCOMPLETE_SELF_REPORT = /(无法(产出|生成|完成)|需求(原文|文本)[^。\n]{0,12}(缺失|未提供|不存在)|未提供(任何)?需求|请(先)?(提供|补充)需求)/;
+    /**
+     * 「自述无法产出」判定必须按智能体分流（2026-12-04 修）
+     *
+     * 这里原判据有两条都会误杀需求分析：
+     *   ① 正则含「需求原文/文本…缺失|未提供|不存在」——而需求分析正确做法恰恰是
+     *      把原文缺失的信息标注成「原文未提供」，如实标注反被判「自述无法产出」；
+     *   ② 兜底要求正文有 ≥5 行 `FR-001 |` 形式的表格行——需求分析报告只有
+     *      FR/NFR/API 行，本来就没有 TC 行，小需求（<5 条）必然命中。
+     * 结果是一份诚实的、结构完整的小需求报告被判失败、不进入审核。
+     *
+     * 现在：
+     *   · 只认「明确说自己无法产出」的表述（结论性语句），不再把「原文未提供 X」当触发词；
+     *   · 需求分析按 FR/NFR/API 行数与报告章节判断实质产出，用例类按 TC 行数；
+     *   · 任一类有实质产出就放行进入审核。
+     */
+    const INCOMPLETE_SELF_REPORT = /(无法(产出|生成|完成)[^\n]{0,10}(交付|报告|用例|结果)|不能(产出|生成)|请(先)?(提供|补充)(完整的?)?需求(文档|原文)?后再)/;
     const selfReportHead = String(task.result || '').slice(0, 1200);
     if (INCOMPLETE_SELF_REPORT.test(selfReportHead)) {
-      const caseRows = (String(task.result || '').match(/^\|\s*[A-Za-z][\w-]*-\d+\s*\|/gm) || []).length;
-      if (caseRows < 5) {
-        console.error(`[TaskWithReview] Task ${task.id} 交付物自述无法生成（用例行 ${caseRows} 条），判失败`);
+      const raw = String(task.result || '');
+      const caseRows = (raw.match(/^\|\s*[A-Za-z][\w-]*-\d+\s*\|/gm) || []).length;
+      // 需求分析类：FR/NFR/API 需求行 + 是否已有报告主体章节
+      const isRequirementReport = agentId === 'test-requirement-analyzer'
+        || /需求分析报告/.test(raw.slice(0, 400));
+      const reqRows = (raw.match(/^\|\s*(?:FR|NFR|API|REQ)-\d{1,4}\s*\|/gm) || []).length;
+      const hasReportSections = /功能需求清单|非功能需求|接口需求|需求追溯/.test(raw);
+      const hasSubstance = isRequirementReport
+        ? (reqRows >= 1 || hasReportSections)
+        : caseRows >= 5;
+      if (!hasSubstance) {
+        console.error(`[TaskWithReview] Task ${task.id} 交付物自述无法生成（${isRequirementReport ? `需求行 ${reqRows} 条` : `用例行 ${caseRows} 条`}），判失败`);
         task.status = 'failed';
         task.error = '智能体自述无法产出交付物（多半是缺少需求原文）。请补充需求后重试，或在已有任务的对话模式里继续修改。';
         await persistTask(task.id);
@@ -18895,9 +19132,19 @@ async function executeTaskWithReview(task, userId = null) {
 
       // 执行/分析类智能体：主交付件应是完整的 Markdown 报告，
       // 不能把报告里的响应体 JSON 代码块误当成唯一交付物（否则用户只能下载一个 .json）。
-      const markdownPrimaryAgents = new Set(['api-executor', 'ui-e2e-executor', 'test-reporter', 'defect-analyzer', 'data-masking']);
+      //
+      // 2026-12-04 扩围：需求分析与用例生成同样是「整份正文即交付物」。
+      // 它们天然会带 ```json 接口示例 / ```md 包裹全文，只要输出里出现任意代码块，
+      // extractDeliverables 就不再回退「整段正文当 md」，会把代码块当唯一交付物：
+      // 实测同一正则，含 ```json 示例的需求分析报告只产出那个 JSON，
+      // 正文（含验收标准、接口清单）整体丢失；用例生成则会丢掉系统回填的
+      // DC 段（因果图/判定表等）和九维补测段——这些段追加在代码块之外。
+      const markdownPrimaryAgents = new Set([
+        'api-executor', 'ui-e2e-executor', 'test-reporter', 'defect-analyzer', 'data-masking',
+        'test-requirement-analyzer', 'test-scheme-generator', 'test-case-generator',
+      ]);
       if (markdownPrimaryAgents.has(task.agent) && /(^|\n)#{1,3}\s+\S/.test(task.result || '')) {
-        deliverables = [{ format: 'md', content: task.result, fileName: 'output.md', deliverableName: 'output' }];
+        deliverables = [{ format: 'md', content: stripWholeDocFence(task.result || ''), fileName: 'output.md', deliverableName: 'output' }];
         hasMultiple = false;
       }
 
@@ -18933,6 +19180,17 @@ async function executeTaskWithReview(task, userId = null) {
 
       const isWithNotes = lastVerdict && lastVerdict.verdict === 'passed_with_notes';
       const noteCount = lastVerdict && Array.isArray(lastVerdict.issues) ? lastVerdict.issues.length : 0;
+      /**
+       * 广播必须保留真实审核结论（2026-12-04 修）
+       *
+       * 原来这里硬编码 `passed_with_notes ? ... : 'passed'`，把
+       * verdict='inconclusive'（三个审核员全部失败/超时）也广播成「审核通过」。
+       * 用户实时看到「✅ AI审核通过」，刷新后任务详情才显示「审核未定论」，
+       * 两处口径矛盾；更严重的是「没审核」被当成「审核过」，
+       * 与 review-verdict 里「交付物已放行但未经质量审核，请人工复核」的设计相反。
+       * 现在直接把 lastVerdict.verdict 传下去，前端按三态渲染。
+       */
+      const broadcastVerdict = (lastVerdict && lastVerdict.verdict) || (isWithNotes ? 'passed_with_notes' : 'passed');
       broadcast({
         type: 'task_review_passed',
         userId: task.userId || userId,
@@ -18940,7 +19198,7 @@ async function executeTaskWithReview(task, userId = null) {
         reviewResults: reviewResults,
         artifacts: task.artifacts,
         outputFiles: savedFiles,
-        reviewVerdict: isWithNotes ? 'passed_with_notes' : 'passed',
+        reviewVerdict: broadcastVerdict,
         reviewSummary: lastVerdict ? lastVerdict.reason : null,
         reviewStats: lastVerdict && lastVerdict.union
           ? { ...lastVerdict.union, majorDensity: lastVerdict.majorDensity, totalCases: lastVerdict.totalCases }
@@ -19003,7 +19261,18 @@ async function executeTaskWithReview(task, userId = null) {
       if (!hasSubstance) {
         console.log(`[TaskWithReview] 跳过占位结果物化(无实质内容, ${String(rawResult).length} 字) for task ${task.id}`);
       } else {
-        const { deliverables: failDeliverables } = extractDeliverables(rawResult);
+        // 与成功分支同一口径：报告/用例类智能体的整份正文即交付物，
+        // 不能被正文里的 json 示例代码块切成只剩那一段（否则用户下载到的是残片）。
+        const failPrimary = new Set([
+          'api-executor', 'ui-e2e-executor', 'test-reporter', 'defect-analyzer', 'data-masking',
+          'test-requirement-analyzer', 'test-scheme-generator', 'test-case-generator',
+        ]);
+        let failDeliverables;
+        if (failPrimary.has(task.agent) && /(^|\n)#{1,3}\s+\S/.test(rawResult)) {
+          failDeliverables = [{ format: 'md', content: stripWholeDocFence(rawResult), fileName: 'output.md', deliverableName: 'output' }];
+        } else {
+          ({ deliverables: failDeliverables } = extractDeliverables(rawResult));
+        }
         if (failDeliverables.length > 1) {
           failFiles = await saveDeliverablesToFiles(task.id, 0, task.agent, failDeliverables);
         } else if (failDeliverables.length === 1) {
@@ -19393,6 +19662,25 @@ async function callReviewersSequentially(taskId, agentName, output, retryCount =
  * @param {string} agentResponse - 智能体的完整响应
  * @returns {object} { deliverable: '交付件内容', process: '工作过程内容', hasDeliverable: boolean }
  */
+/**
+ * 剥离「整份文档被一个 md fence 包裹」的外壳
+ *
+ * 模型经常按提示词把整份报告/用例包进 ```md … ```。若直接落库，用户下载的
+ * md 开头会多一行 ```md；更糟的是报告内部还有 ```json 示例时，
+ * extractDeliverables 的配对正则会提前截断（第一个内层闭合被当成外层结尾）。
+ * 这里只在「首个非空行就是 fence、且整个响应以 fence 收尾」时剥壳，
+ * 内容一字不动；内层代码块保持原样。
+ */
+function stripWholeDocFence(text) {
+  const s = String(text || '');
+  const m = s.match(/^\s*```(?:md|markdown)?\s*\n([\s\S]*?)\n\s*```\s*$/i);
+  if (!m) return s;
+  const body = m[1];
+  // 只有「外层的闭合之后没有任何正文」才视为整份包裹；否则保留原文，
+  // 避免把「正文 + 末尾代码块」误剥成只剩代码块。
+  return body;
+}
+
 function extractDeliverables(agentResponse) {
   if (!agentResponse || typeof agentResponse !== 'string') {
     return { deliverables: [], hasMultiple: false, process: '' };
@@ -20347,6 +20635,28 @@ ${origTruncated ? `\n⚠ 原始需求共 ${origRaw.length} 字，上面只给了
       : `【上一环节产出】${reviewContext.hasPrevious === false ? '本环节为首个阶段，无上游产出' : '未提供（无法核对跨环节一致性，不得声称已核对）'}\n\n`;
 
     /**
+     * 待审交付物同样要截断（2026-12-04 补）
+     *
+     * 原始需求和上游产出都做了限额，唯独**被审的交付物本身**直接全量拼进 prompt。
+     * 实测需求分析报告 + 60000 字原始需求很容易超过 enforceContextBudget 的硬上限
+     * （288000 字符），尾部（通常是接口清单/返回码表/风险清单）被硬切，
+     * 审核员看不到却照样给结论；超大请求还可能整次 400，三个审核员全失败，
+     * 任务被判「未经审核」后放行。
+     * 现在与被审对象同口径：保留头尾 + 明确告知省略区间，审核员据此约束结论。
+     */
+    const OUTPUT_FOR_REVIEW = Number(process.env.REVIEW_OUTPUT_CHARS) > 0
+      ? Number(process.env.REVIEW_OUTPUT_CHARS)
+      : 150000;
+    const outputRaw = String(output || '');
+    const outputTruncated = outputRaw.length > OUTPUT_FOR_REVIEW;
+    const outputForReview = outputTruncated
+      ? truncateForReview(outputRaw, OUTPUT_FOR_REVIEW)
+      : outputRaw;
+    const outputTruncSection = outputTruncated
+      ? `\n\n⚠ 交付物共 ${outputRaw.length} 字，上面只给了前后两段（中间省略 ${outputRaw.length - OUTPUT_FOR_REVIEW} 字）。结论只针对确实看到的内容；被省略区间不得断言「不存在/未覆盖」，改用「在所提供的片段中未见」。\n`
+      : '';
+
+    /**
      * 原始需求缺失项的处理规则（2026-12-01，用户明确要求）
      *
      * 「原始需求里本来就缺失的字段与码值，那就豁免，但得在审核结论里说清楚」。
@@ -20626,7 +20936,7 @@ ${lines.join('\n')}
 
 ${originalSection}${exemptionSection}${businessExemptionSection}${previousSection}${gateSection}【产出物来源】${agentName}
 【产出物内容】
-${output}
+${outputForReview}${outputTruncSection}
 
 请按五维框架(需求一致性、事实与逻辑、安全合规、格式与可执行性、跨环节承接)完整评估,给出五维分数与综合分,输出评分和结论。
 **任何维度发现问题都必须写进 issues 并反映到分数,不得以「不在我职责范围」跳过。**

@@ -362,6 +362,18 @@ function lengthAwareValue(field, len, wantIllegal = false) {
  * @param {string} input
  * @returns {{ input: string, repaired: boolean, repairs: Array<{field:string,from:string,to:string}> }}
  */
+/**
+ * 「这是长度/边界场景吗」的判据
+ *
+ * 用例名里常写「长度过长」「长度过短」「maxLength+1」「31 位」。
+ * 早期只认「超长/过短」，漏了最常用的「长度过长」——于是等价类生成器
+ * 产出的「等价类-phone-长度过长」被当成普通占位串，输入被替换成有效值
+ * 13800138000，与「长度合法」那条**输入完全相同但预期相反**，
+ * 自造出「同一输入相反预期」冲突（2026-12-04 实测 DC-001/DC-003）。
+ */
+const BOUNDARY_CONTEXT_RE = /边界|min|max|超长|过[长短]|长度|位字符|位数字|\d+\s*位/i;
+const isBoundaryContext = (...texts) => texts.some((t) => BOUNDARY_CONTEXT_RE.test(String(t || '')));
+
 export function repairPlaceholderInput(input, context = '') {
   const original = String(input || '');
   if (!original.trim()) return { input: original, repaired: false, repairs: [] };
@@ -392,7 +404,7 @@ export function repairPlaceholderInput(input, context = '') {
       const lenMatch = rawValue.match(/(\d+)\s*位/);
       const len = lenMatch ? Number(lenMatch[1]) : 0;
       const semantic = fieldExample(field, wantIllegal);
-      const looksBoundary = /边界|min|max|超长|过短|\d+\s*位/i.test(part) || /边界|min|max|超长|过短|\d+\s*位/i.test(ctx);
+      const looksBoundary = isBoundaryContext(part, ctx);
       if (looksBoundary && len > 0) {
         replacement = `"${lengthAwareValue(field, len, wantIllegal)}"`;
       } else {
@@ -401,7 +413,7 @@ export function repairPlaceholderInput(input, context = '') {
     } else if (placeholder.tag === 'repeatedA') {
       const inner = rawValue.replace(/^"|"$/g, '');
       const len = Math.max(inner.length, 1);
-      const looksBoundary = /边界|min|max|超长|过短|\d+\s*位/i.test(part) || /边界|min|max|超长|过短|\d+\s*位/i.test(ctx);
+      const looksBoundary = isBoundaryContext(part, ctx);
       if (looksBoundary) {
         // 长度边界用例：必须保住原长度，否则用例名「密码31位」与输入 8 位自相矛盾
         replacement = `"${lengthAwareValue(field, len, wantIllegal)}"`;
@@ -1413,6 +1425,22 @@ export function checkDeclaredTotal(text, actualTotal, opts = {}) {
  * @param {Object} ctx { originalInput, minRatio }
  * @returns {{total:number, traced:number, ratio:number, overLimit:boolean, sample:string, skipped?:string}}
  */
+/**
+ * 系统确定性生成行的编号前缀（DC 基线 + 九维必测 + 接口补齐）
+ *
+ * 这些行由平台按 9dem 基线/必测矩阵确定性落地，不是模型写的用例。
+ * 「关联需求」列对它们只能尽力映射（resolveRequirementTrace），映射不到时
+ * 会写「未映射」/「九维必测点 U1」——若计入追溯分母，只要系统补了 4 条以上，
+ * 未追溯就必然 >3，traceabilityPass 恒为 false，交付物永远带「需求可回溯」失败项；
+ * 而外科式修复的补丁表里没有「关联需求」列，模型改不动，只能整份重生成再卡住。
+ */
+const SYSTEM_GENERATED_ID_RE = /^(?:DC|UD|DD|PD|OD|SD|PF|NW|TM|CP|IT-API)-\d/i;
+
+export function isSystemGeneratedCase(c) {
+  const id = String(c?.id || c?.caseId || '');
+  return SYSTEM_GENERATED_ID_RE.test(id);
+}
+
 export function checkTraceability(cases, ctx = {}) {
   const original = String(ctx.originalInput || '');
   const list = Array.isArray(cases) ? cases : [];
@@ -1426,15 +1454,22 @@ export function checkTraceability(cases, ctx = {}) {
 
   const realIds = new Set([...srcIds]);
   let traced = 0;
+  let judged = 0;
+  let systemRows = 0;
   const bad = [];
   for (const c of list) {
+    // 系统确定性生成的行只做尽力映射，不参与追溯率判定（见 SYSTEM_GENERATED_ID_RE）
+    if (isSystemGeneratedCase(c)) { systemRows += 1; continue; }
+    judged += 1;
     const trace = String(c.trace || c.requirement || '').trim();
     const ids = [...trace.matchAll(/\b((?:FR|NFR|API|REQ|UC)-\d{1,4})\b/gi)].map((m) => m[1].toUpperCase());
     const hit = ids.some((id) => realIds.has(id));
     if (hit) traced += 1;
     else if (bad.length < 6) bad.push(`${c.id || '?'}: ${trace.slice(0, 30) || '(空)'}`);
   }
-  const ratio = Math.round((traced / list.length) * 1000) / 1000;
+  // 全是系统行（模型一条都没写）：没有可判定的模型用例，不做追溯判定
+  if (!judged) return { ...empty, skipped: 'only-system-cases', systemRows };
+  const ratio = Math.round((traced / judged) * 1000) / 1000;
   const minRatio = Number(ctx.minRatio ?? 0.5);
   /**
    * 追溯率 + 绝对条数兜底（2026-12-01）
@@ -1444,15 +1479,16 @@ export function checkTraceability(cases, ctx = {}) {
    * 兜底：未追溯条数 > maxUntraced 时直接判超限（默认 3）。
    */
   const maxUntraced = Number(ctx.maxUntraced ?? 3);
-  const untraced = list.length - traced;
+  const untraced = judged - traced;
   return {
-    total: list.length,
+    total: judged,
     traced,
     ratio,
     untraced,
+    systemRows,
     overLimit: ratio < minRatio || untraced > maxUntraced,
     sample: ratio < minRatio
-      ? `仅 ${traced}/${list.length} 条关联到真实需求编号；样例 ${bad.slice(0, 3).join(' | ')}`
+      ? `仅 ${traced}/${judged} 条关联到真实需求编号；样例 ${bad.slice(0, 3).join(' | ')}`
       : '',
   };
 }
@@ -1891,13 +1927,24 @@ export function checkSameInputConflictingExpectation(cases) {
   if (!list.length) return { ...empty, skipped: 'no-cases' };
 
   // 结论二分：成功侧 / 失败侧
-  const SUCCESS_SIDE = /成功|正常|通过|允许|受理|103000|103001|返回\s*2\d{2}\b/;
-  const FAIL_SIDE = /拒绝|失败|错误|异常|不允许|拦截|非法|超限|超长|越界|不合法|103101|1300\d{2}|110044|105121|返回\s*[45]\d{2}\b/;
+  //
+  // 失败侧要认「HTTP 400」「HTTP 状态码为 400」这类写法（2026-12-04）：
+  // 原来只认「返回 4xx/5xx」和中文动词，实测 DC-012 写「HTTP 400」被判不出失败，
+  // 与同样输入、同样判失败的 DC-039 组成「一成功一失败」的假冲突。
+  // 但**不能**裸写 `4xx|5xx`：正确断言普遍带「不返回 5xx」「无 5xx」，
+  // 裸匹配会把它们算成失败侧，让每条用例都变成二义（实测把 3 个真冲突变成 0 冲突的假象）。
+  const SUCCESS_SIDE = /成功|正常|通过|允许|受理|103000|103001|HTTP\s*2\d{2}\b|状态码\s*(?:为)?\s*2\d{2}\b|返回\s*2\d{2}\b/;
+  const FAIL_SIDE = /拒绝|失败|错误|异常|不允许|拦截|非法|超限|超长|越界|不合法|103101|1300\d{2}|110044|105121|HTTP\s*[45]\d{2}\b|状态码\s*(?:为)?\s*[45]\d{2}\b|返回\s*[45]\d{2}\b/;
 
   const verdictOf = (expected) => {
     const e = String(expected || '');
-    // 先剔掉「不得/不返回」这类否定提及，避免「返回 103000，不得返回 103101」被判成两侧都有
-    const positive = e.replace(/(?:不得|不应|不能|不|未|非|≠|不等于|排除|而不是)[^0-9\n]{0,6}\d{3,8}/g, '');
+    // 先剔掉「不得/不返回」这类否定提及，避免「返回 103000，不得返回 103101」被判成两侧都有。
+    // 数字要同时覆盖 103000 与 2xx/4xx 两种写法（2026-12-04）：
+    // 原来只认 \d{3,8}，「不返回 2xx」剔不掉，成功侧误命中。
+    const positive = e.replace(
+      /(?:不得|不应|不能|不|未|非|≠|不等于|排除|而不是)[^0-9\n]{0,6}(?:\d{3,8}|\d{1,3}xx\b)/g,
+      '',
+    );
     const fail = FAIL_SIDE.test(positive);
     const ok = SUCCESS_SIDE.test(positive);
     if (fail && !ok) return 'fail';
@@ -1906,11 +1953,26 @@ export function checkSameInputConflictingExpectation(cases) {
     return null;
   };
 
+  /**
+   * 「输入数据」列的系统占位语义（2026-12-04）
+   *
+   * 九维用例里非字段驱动的维度统一写「无特定输入（按执行步骤构造条件）」——
+   * 这是**说明**不是输入值。以前它被当成真实的相同输入参与分组，
+   * 于是 PD-001（断言成功）与 PD-003（断言失败）被判「同一输入相反预期」。
+   * 这类语义串不参与同输入判定。
+   */
+  const NON_INPUT_SEMANTICS = /^无特定输入|按执行步骤构造条件|按前置条件准备测试数据/;
+
   const norm = (v) => String(v || '').replace(/[\s，,。；;、|"'“”（）()【】\[\]]/g, '').toLowerCase();
   const groups = new Map();
   for (const c of list) {
-    const key = norm(c.input);
-    if (key.length < 8) continue;
+    const rawInput = String(c.input || '').trim();
+    if (!rawInput || NON_INPUT_SEMANTICS.test(rawInput)) continue;
+    const key = norm(rawInput);
+    // 短输入也要判（2026-12-04）：`rank=5` 只有 6 字符，原来被长度阈值直接跳过，
+    // 同一字段同一取值一成功一失败这种典型冲突就漏检了。
+    // 但只对「确实是字段赋值」的短串放开（含 = 或 :），避免把「无」「—」这类噪声成组。
+    if (key.length < 8 && !/[=:：]/.test(rawInput)) continue;
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push({ id: String(c.id || '').trim(), verdict: verdictOf(c.expected) });
   }
@@ -3614,6 +3676,47 @@ function inferLayerFromRow(rowText) {
 }
 
 /**
+ * 确定性替换泛指账号代号（「账号 A 登录…」→ 具体手机号）
+ *
+ * 实测任务 a547493f：46 条系统生成的 DC 用例全部写「用测试账号 A 登录活动页」，
+ * 门禁判 placeholderAccount，但这些行是**系统自己补的**——模型改不了，
+ * 外科式修复也只让模型回「执行步骤+输入数据」，改完下一轮还是同一句。
+ *
+ * 判据是机械的（账号 + 单个大写字母），修复也应当是机械的：
+ * 换成一个可直接使用的手机号与状态描述。按行序轮换号码，
+ * 避免所有行共用一个号码反而制造「同输入相反预期」。
+ *
+ * 只替换「账号/用户/测试账号 + 空格 + 单个大写字母（后面紧跟中文/标点/结尾）」，
+ * 「账号A类」这类分类表述不动。
+ *
+ * @param {string} text
+ * @returns {{ text:string, replaced:number }}
+ */
+export function applyGenericAccountRepair(text) {
+  const src = String(text || '');
+  const ACCOUNTS = ['13800138000', '13900139000', '13700137000'];
+  let replaced = 0;
+  const lines = src.split('\n');
+  const out = lines.map((line, idx) => {
+    if (!GENERIC_ACCOUNT_PLACEHOLDER.test(line)) return line;
+    let changed = false;
+    // 同一行里的 A/B/C 依次映射到不同号码，保留「多条用例需要不同账号」的语义
+    const next = line.replace(
+      /(?:账号|用户|测试账号|测试用户|测试账户)(\s*)([A-Z])(?![\u4e00-\u9fa5A-Za-z0-9])/g,
+      (m, sp, letter) => {
+        const i = ((letter.charCodeAt(0) - 65) + idx) % ACCOUNTS.length;
+        changed = true;
+        return `测试账号 ${ACCOUNTS[i]}`;
+      },
+    );
+    if (!changed) return line;
+    replaced += 1;
+    return next;
+  });
+  return { text: out.join('\n'), replaced };
+}
+
+/**
  * 自动补「层级」列
  *
  * 门禁把层级列为必填（层级决定九维覆盖判定），但实测里层级缺失是最常见的结构问题：
@@ -3758,6 +3861,7 @@ export default {
   buildSurgicalRepairPrompt,
   spliceRepairedRows,
   applyInputRepairs,
+  applyGenericAccountRepair,
   applyLayerColumnRepair,
   applyDimensionMethodRepair,
 };
@@ -3816,14 +3920,22 @@ export function buildSurgicalRepairPrompt(report, options = {}) {
     const ref = c.caseRef || {};
     const needs = rowNeeds[i];
     const base = `| ${c.id} | ${ref.name || ''} | ${ref.dimension || ''} | ${ref.layer || ''} |`;
-    return anyNeedsInput
-      ? `${base} ${String(ref.input || '').replace(/\|/g, '\\|')} | ${ref.expected || ''} | ${ref.steps || ''} | ${needs.join('+')} |`
-      : `${base} ${ref.expected || ''} | ${ref.steps || ''} | ${needs.join('+')} |`;
+    const withInput = anyNeedsInput
+      ? `${base} ${String(ref.input || '').replace(/\|/g, '\\|')} |`
+      : base;
+    // 前置条件列只在本次有该类待修时输出，避免无谓拉宽补丁表
+    const withPre = targets.some((t) => t.reasons.includes('placeholderPrecondition'))
+      ? `${withInput} ${String(ref.precondition || '').replace(/\|/g, '\\|')} |`
+      : withInput;
+    return `${withPre} ${ref.expected || ''} | ${ref.steps || ''} | ${needs.join('+')} |`;
   });
 
   const needsDimension = targets.some((c) => c.reasons.some((r) => ['missingDimension', 'missingMethod'].includes(r)));
   const needsLayer = targets.some((c) => c.reasons.includes('missingLayer'));
   const needsResidueFix = targets.some((c) => c.reasons.includes('templateResidue'));
+  // 前置条件列（2026-12-04）：placeholderPrecondition 只能靠改这一列修。
+  // 以前提示词只写「执行步骤+前置条件」，但补丁表里没有这一列，模型回了也替换不上。
+  const needsPreconditionFix = targets.some((c) => c.reasons.includes('placeholderPrecondition'));
 
   // 断言规则按被测类型分流：这是 AI 应用与传统软件最核心的差异
   const assertionRule = isAiApp
@@ -3883,17 +3995,33 @@ export function buildSurgicalRepairPrompt(report, options = {}) {
     ...(needsResidueFix ? [residueRule] : []),
     ...(needsDimension ? [dimensionRule] : []),
     ...(needsLayer ? ['4. 「层级」列只能是 正常 / 边界 / 异常 三者之一。'] : []),
+    ...(needsPreconditionFix
+      ? ['4b. 「前置条件」列必须是**具体要准备什么**：点名账号/数据/环境状态与关键标识（如 `已准备 clawUid=CU6001 的绑定记录`），'
+        + '不能写「系统已部署」「已准备基线数据」这类任何用例都能套的空话。']
+      : []),
     needsInputFix
-      ? '5. **只输出一个 Markdown 表格**，表头必须是：`| 用例编号 | 维度 | 层级 | 输入数据 | 预期结果 | 执行步骤 |`，每个待修用例一行。'
-      : '5. **只输出一个 Markdown 表格**，表头必须是：`| 用例编号 | 维度 | 层级 | 预期结果 | 执行步骤 |`，每个待修用例一行。',
+      ? (needsPreconditionFix
+        ? '5. **只输出一个 Markdown 表格**，表头必须是：`| 用例编号 | 维度 | 层级 | 输入数据 | 前置条件 | 预期结果 | 执行步骤 |`，每个待修用例一行。'
+        : '5. **只输出一个 Markdown 表格**，表头必须是：`| 用例编号 | 维度 | 层级 | 输入数据 | 预期结果 | 执行步骤 |`，每个待修用例一行。')
+      : (needsPreconditionFix
+        ? '5. **只输出一个 Markdown 表格**，表头必须是：`| 用例编号 | 维度 | 层级 | 前置条件 | 预期结果 | 执行步骤 |`，每个待修用例一行。'
+        : '5. **只输出一个 Markdown 表格**，表头必须是：`| 用例编号 | 维度 | 层级 | 预期结果 | 执行步骤 |`，每个待修用例一行。'),
     '6. 不要输出解释、说明、前言或结语；不要重复未列出的用例。',
     '',
     needsInputFix
-      ? '| 用例编号 | 用例名称 | 现有维度 | 现有层级 | 现有输入数据 | 现有预期结果 | 现有执行步骤 | 需修复 |'
-      : '| 用例编号 | 用例名称 | 现有维度 | 现有层级 | 现有预期结果 | 现有执行步骤 | 需修复 |',
+      ? (needsPreconditionFix
+        ? '| 用例编号 | 用例名称 | 现有维度 | 现有层级 | 现有输入数据 | 现有前置条件 | 现有预期结果 | 现有执行步骤 | 需修复 |'
+        : '| 用例编号 | 用例名称 | 现有维度 | 现有层级 | 现有输入数据 | 现有预期结果 | 现有执行步骤 | 需修复 |')
+      : (needsPreconditionFix
+        ? '| 用例编号 | 用例名称 | 现有维度 | 现有层级 | 现有前置条件 | 现有预期结果 | 现有执行步骤 | 需修复 |'
+        : '| 用例编号 | 用例名称 | 现有维度 | 现有层级 | 现有预期结果 | 现有执行步骤 | 需修复 |'),
     needsInputFix
-      ? '| --- | --- | --- | --- | --- | --- | --- | --- |'
-      : '| --- | --- | --- | --- | --- | --- | --- |',
+      ? (needsPreconditionFix
+        ? '| --- | --- | --- | --- | --- | --- | --- | --- | --- |'
+        : '| --- | --- | --- | --- | --- | --- | --- | --- |')
+      : (needsPreconditionFix
+        ? '| --- | --- | --- | --- | --- | --- | --- | --- |'
+        : '| --- | --- | --- | --- | --- | --- | --- |'),
     ...rowLines,
     '',
     `（共 ${targets.length} 条${report.cases.length > maxItems ? `，其余 ${report.cases.length - maxItems} 条同类问题请自行按同规则整改` : ''}）`,
@@ -3942,7 +4070,7 @@ export function spliceRepairedRows(originalText, repairedMarkdown) {
     // 是 major 的两大来源，而这两类**只能通过改输入数据列修**。
     // 原来外科式只支持 维度/层级/预期结果/执行步骤 四列，
     // 待修清单里明明列了这些用例，补丁回来却替换不上 —— 修了等于没修。
-    for (const key of ['dimension', 'layer', 'expected', 'steps', 'input']) {
+    for (const key of ['dimension', 'layer', 'expected', 'steps', 'input', 'precondition']) {
       if (fix[key] && headerMap[key] !== undefined) {
         cells[headerMap[key]] = fix[key].replace(/\|/g, '\\|');
         changed = true;
@@ -3969,10 +4097,13 @@ function mapPatchHeader(cells) {
     else if (/^维度$/.test(c)) m.dimension = ci;
     else if (/^层级$/.test(c)) m.layer = ci;
     else if (/^(输入数据|输入|测试数据)$/.test(c)) m.input = ci;
+    // 前置条件列（2026-12-04）：placeholderPrecondition 只能靠改这一列修，
+    // 而补丁表以前不认它，模型回了也替换不上（实测派生前置被判套话后修不动）。
+    else if (/^(前置条件|预置条件|前提条件)$/.test(c)) m.precondition = ci;
   });
   if (m.id === undefined) return null;
   if (m.expected === undefined && m.steps === undefined && m.dimension === undefined
-    && m.layer === undefined && m.input === undefined) return null;
+    && m.layer === undefined && m.input === undefined && m.precondition === undefined) return null;
   return m;
 }
 
@@ -3998,8 +4129,9 @@ function parseRepairPatch(markdown) {
     const dimension = map.dimension !== undefined ? cells[map.dimension] || '' : '';
     const layer = map.layer !== undefined ? cells[map.layer] || '' : '';
     const input = map.input !== undefined ? cells[map.input] || '' : '';
-    if (!expected && !steps && !dimension && !layer && !input) continue;
-    out.set(id, { expected, steps, dimension, layer, input });
+    const precondition = map.precondition !== undefined ? cells[map.precondition] || '' : '';
+    if (!expected && !steps && !dimension && !layer && !input && !precondition) continue;
+    out.set(id, { expected, steps, dimension, layer, input, precondition });
   }
   return out;
 }

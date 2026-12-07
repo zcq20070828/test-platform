@@ -116,7 +116,12 @@ t('输出物下载接口也带 verdict 与建议', () => {
 });
 
 t('审核通过/失败广播都带 verdict', () => {
-  assert.ok(/reviewVerdict: isWithNotes \? 'passed_with_notes' : 'passed'/.test(SERVER), '通过广播缺少 verdict');
+  // 2026-12-04 变更：通过广播不再硬编码 passed/passed_with_notes，而是直接下发
+  // lastVerdict.verdict —— 否则 verdict='inconclusive'（三审全失败）会被广播成
+  // 「审核通过」，把「没审核」当成「审核过」。
+  assert.ok(/const broadcastVerdict = \(lastVerdict && lastVerdict\.verdict\)/.test(SERVER),
+    '通过广播必须保留真实 verdict（含 inconclusive）');
+  assert.ok(/reviewVerdict: broadcastVerdict/.test(SERVER), '通过广播缺少 verdict');
   assert.ok(/reviewVerdict: lastVerdict \? lastVerdict\.verdict : 'failed'/.test(SERVER), '失败广播缺少 verdict');
 });
 

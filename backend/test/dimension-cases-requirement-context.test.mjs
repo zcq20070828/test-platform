@@ -250,7 +250,9 @@ t('落地时的空步骤不再写「触发对应操作」', () => {
   // 会把后半段推出固定窗口，造成假失败。
   const end = server.indexOf('\nfunction buildDimensionCasesMarkdown', start);
   const body = server.slice(start, end > start ? end : start + 9000);
-  assert.ok(/callHint\(caseText, c\.endpoint\)/.test(body), `未按用例文本+接口归属生成步骤`);
+  // 2026-12-04：callHint 增加 expected 参数——步骤与断言必须同语义
+  // （UI 断言不能给「调用接口」步骤，否则系统自造「接口/UI 断言错配」）
+  assert.ok(/callHint\(caseText, c\.endpoint, c\.expected\)/.test(body), `未按用例文本+接口归属+断言语义生成步骤`);
   assert.ok(!/\n3\. 触发对应操作并观察接口响应与页面反馈/.test(body),
     '空步骤兜底仍是「触发对应操作」');
 });

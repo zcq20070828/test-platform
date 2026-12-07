@@ -649,6 +649,58 @@ function generateDimensionCases(params = {}) {
     ? fields.map((f) => `${f}=${sampleValue(f, spec[f])}`).join(', ')
     : '';
 
+  /**
+   * 按探针语义构造输入（2026-12-04 修）
+   *
+   * 原来数据/安全维所有探针共用同一份「合法值」输入（fieldInput），
+   * 而 D1 断言成功、D3/D4/D5 断言失败 —— 同一输入同时判成功和失败，
+   * 直接触发门禁的「同输入相反预期」，整份交付物卡死无法收敛
+   * （该问题不在外科式修复的补丁列里，模型改不动）。
+   *
+   * 现在按探针动作给对应形态的输入：
+   *   空值/必填缺失 → 字段留空；
+   *   类型/格式非法 → 给错误类型值；
+   *   特殊字符/注入 → 给特殊载荷；
+   *   边界 → 给出上下界值（需求未定义范围时不下硬断言）；
+   *   其余保持合法值。
+   * 拿不到字段时返回空串，由执行步骤承载构造条件（不编造字段值）。
+   */
+  const abnormalInputFor = (probe, dimKey) => {
+    if (!fields.length) return '';
+    const text = String(probe?.layer || '') + String(probe?.title || '') + String(probe?.action || '');
+    const field0 = fields[0];
+    // 安全维：探针关注的是鉴权/越权/脱敏条件，不是字段取值。
+    // 给字段值会让「同输入相反预期」继续成立（越权用例输入=合法值，但预期是失败）。
+    // 匹配顺序很关键：审计类探针标题也可能含「敏感操作」，必须先判审计再判脱敏，
+    // 否则 SD-005（审计留痕）会被脱敏分支吃掉，与 SD-003 共享同一输入。
+    if (dimKey === 'security') {
+      if (/审计|日志|痕迹/.test(text)) return `${field0}=（执行一次敏感操作以产生审计记录）`;
+      if (/越权|权限|租户|角色/.test(text)) return `${field0}=（使用低权限账号 A 的凭据访问账号 B 的资源）`;
+      if (/鉴权|token|签名|未授权/i.test(text)) return `${field0}=（不带 token / 过期 token / 篡改签名 token 三种凭据）`;
+      if (/脱敏|明文|敏感/.test(text)) return `${field0}=（含手机号/身份证等敏感值的查询条件）`;
+      if (/注入|脚本|攻击|payload/i.test(text)) return `${field0}=（在查询参数中注入 ' OR 1=1 -- 与路径穿越载荷）`;
+      return '';
+    }
+    if (/空值|缺失|为空|必填|不传|null|未填/.test(text)) {
+      return fields.map((f) => `${f}=`).join(', ');
+    }
+    if (/类型错误|格式错误|非法|不合法|不合规/.test(text)) {
+      return fields.map((f) => `${f}=非法格式值`).join(', ');
+    }
+    if (/特殊字符|注入|编码|全角|emoji|脚本/.test(text)) {
+      return `${field0}=<script>alert(1)</script>（含全角字符与单引号）`;
+    }
+    if (/边界|最小|最大|超长|过短/.test(text)) {
+      const s = spec[field0] || {};
+      const nums = [s.min, s.max].filter((v) => Number.isFinite(Number(v)));
+      if (nums.length >= 2) {
+        return `${field0}=${Number(s.min) - 1}（下界-1）, ${field0}=${Number(s.max) + 1}（上界+1）`;
+      }
+      return ''; // 需求未定义取值范围：不给边界值，避免编造
+    }
+    return fieldInput;
+  };
+
   const cases = [];
   const checklist = [];
 
@@ -694,7 +746,7 @@ function generateDimensionCases(params = {}) {
         dimension: `${dim.label} / ${method}`,
         layer,
         precondition,
-        input: useFields ? fieldInput : '无特定输入（按执行步骤构造条件）',
+        input: useFields ? abnormalInputFor(p, dim.key) : '无特定输入（按执行步骤构造条件）',
         // 断言与步骤都要过需求上下文（2026-11-26）：
         // 断言里的 code=0/200/6-32 位换成需求真值，步骤里的「触发对应操作」落到真实接口
         steps: adaptSteps(rawSteps, p, reqCtx, target),
