@@ -51,6 +51,7 @@ import {
   buildRepairPrompt as buildCaseRepairPrompt,
   applyInputRepairs as applyCaseInputRepairs,
   applyGenericAccountRepair as applyCaseGenericAccountRepair,
+  applyRepeatedTokenRepair as applyCaseRepeatedTokenRepair,
   buildSurgicalRepairPrompt,
   spliceRepairedRows,
   applyLayerColumnRepair as applyCaseLayerRepair,
@@ -16050,6 +16051,17 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
           if (acctFixed.replaced > 0) {
             text = acctFixed.text;
             console.log(`[CaseGate] ${agentId} 自动替换泛指账号 ${acctFixed.replaced} 行`);
+          }
+
+          // 折叠残缺重复串（2026-12-07）
+          //
+          // 实测 c80c0a69：模型把「点击【待领取】」+「领取奖励」拼成
+          // 「点击待领取领取奖励」，门禁判 templateResidue，99.6% 可用却不过。
+          // 这是机械书写错误，确定性折叠即可，不该消耗模型重试轮次。
+          const dupFixed = applyCaseRepeatedTokenRepair(text);
+          if (dupFixed.repaired > 0) {
+            text = dupFixed.text;
+            console.log(`[CaseGate] ${agentId} 自动折叠残缺重复串 ${dupFixed.repaired} 处`);
           }
 
           // 自动补「层级」列（2026-11-10）：层级是机械信息，靠模型补既慢又容易改错。

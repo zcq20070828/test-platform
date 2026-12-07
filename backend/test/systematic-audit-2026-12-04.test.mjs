@@ -243,6 +243,38 @@ t('正常写法的成功码仍能抽出', async () => {
   assert.equal(rc.extractSuccessCode('解密失败返回非成功码（103308）'), null, '否定用法未被排除');
 });
 
+console.log('\n=== 门禁未过项可见性（任务 c80c0a69） ===');
+
+t('checkDeliverable 返回全部 24 项 *Pass 判定', async () => {
+  const g = await import('../lib/case-quality-gate.js');
+  // 注意：单元格里不能有真实换行，否则整行被拆成两行、表格解析不出数据行
+  const row1 = '| TC-001 | M1 | 某用例 | ② 数据 / 等价类划分法 | 正常 | 前置 | a=1 | 1. 准备 2. 执行 3. 核对 | 返回 200 且 resultcode=103000 | 中 | FR-001 |';
+  const row2 = row1.replace(/TC-001/, 'TC-002');
+  const cases = [
+    '| 用例编号 | 所属模块 | 用例名称 | 维度 | 层级 | 前置条件 | 输入数据 | 执行步骤 | 预期结果 | 优先级 | 关联需求 |',
+    '|---|---|---|---|---|---|---|---|---|---|---|',
+    row1, row2,
+  ].join('\n');
+  const rep = g.checkDeliverable(cases, { originalInput: 'FR-001 某需求' });
+  assert.equal(rep.applicable, true, `最小样本未进入检查：${rep.reason}`);
+  const expected = ['usabilityPass','dimensionPass','quantityPass','inventionPass','constraintPass',
+    'declaredTotalPass','traceabilityPass','assertionPass','dbObjectPass','endpointCodePass',
+    'dataConsistencyPass','responseFieldPass','formatSelfPass','codeConsistencyPass',
+    'boundaryDistinctPass','preflightPass','templateResiduePass','fieldNamesPass',
+    'endpointExistsPass','sameInputPass','assertionKindPass','credentialsPass',
+    'signFormatPass','coverageIntegrityPass'];
+  const missing = expected.filter((k) => !(k in rep));
+  assert.equal(missing.length, 0, `判定层读不到这些项，文案只能说「门禁未通过」：${missing.join(',')}`);
+});
+
+t('残缺重复串「领取领取」可确定性折叠，合法叠用不动', async () => {
+  const g = await import('../lib/case-quality-gate.js');
+  const bad = '状态迁移-待领取→已完成(点击待领取领取奖励)';
+  assert.ok(!/领取领取/.test(g.applyRepeatedTokenRepair(bad).text), '「领取领取」未被折叠');
+  const legit = '一步一个脚印，一次一点点，一起看看';
+  assert.equal(g.applyRepeatedTokenRepair(legit).text, legit, '合法叠用被误改');
+});
+
 console.log('\n=== 入口与上下文 ===');
 
 t('前端 409 先判意图确认，不再被改写成任务锁', () => {

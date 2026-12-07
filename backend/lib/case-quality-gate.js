@@ -3424,6 +3424,35 @@ export function checkDeliverable(text, options = {}) {
     quantityPass,
     inventionPass,
     constraintPass,
+    /**
+     * 其余 19 项检查结果必须一并返回（2026-12-07 修）
+     *
+     * 判定层（server.js 的 gateFailedChecks）逐项读 `gateForVerdict.xxxPass`
+     * 来写「门禁未通过（未过项：…）」的文案，但这里原只返回上面 5 个，
+     * 其余 19 项全是 undefined → 一段文案只剩「门禁客观检查未通过」，
+     * 用户看不到到底是哪项没过。
+     * 实测 c80c0a69：99.6% 可用、5 个主检查全过，只因 templateResiduePass=false
+     * （2 条「领取领取」）被判未通过，界面上却完全没说是模板残留。
+     */
+    declaredTotalPass,
+    traceabilityPass,
+    assertionPass,
+    dbObjectPass,
+    endpointCodePass,
+    dataConsistencyPass,
+    responseFieldPass,
+    formatSelfPass,
+    codeConsistencyPass,
+    boundaryDistinctPass,
+    preflightPass,
+    templateResiduePass,
+    fieldNamesPass,
+    endpointExistsPass,
+    sameInputPass,
+    assertionKindPass,
+    credentialsPass,
+    signFormatPass,
+    coverageIntegrityPass,
     fabrication,
     minUsabilityRate: minRate,
     bySeverity,
@@ -3778,6 +3807,37 @@ export function applyGenericAccountRepair(text) {
 }
 
 /**
+ * 确定性折叠「残缺重复串」（「领取领取」→「领取」）
+ *
+ * 实测任务 c80c0a69：DC-041/DC-045 的用例名与输入列写
+ * 「状态迁移-待领取→已完成(点击待领取领取奖励)」「触发事件 点击待领取领取奖励」。
+ * 来源是模型把「点击【待领取】」和「领取奖励」两个短语拼成了 `点击待领取` + `领取奖励`，
+ * 叠出一个「领取领取」。门禁判 templateResidue（残缺重复串），整份交付物 99.6% 可用
+ * 却因这 2 条不过——而这是**机械可修**的书写错误，不该消耗模型重试轮次。
+ *
+ * 折叠规则与判据保持一致：两个汉字重复即折叠为一，
+ * 但排除「一对/一步/一个/一次/一起…」这类本来正确的叠用。
+ *
+ * @param {string} text
+ * @returns {{ text: string, repaired: number }}
+ */
+export function applyRepeatedTokenRepair(text) {
+  const src = String(text || '');
+  const LEGIT_REDUP = /^(?:一对|一步|一个|一条|一天|一遍|一家|一次|一点|一般|一起|一样|一直|一边|一定|一切|一些|一致|一同|一并|一向|一再)$/;
+  let repaired = 0;
+  const out = src.replace(/([\u4e00-\u9fa5]{2})\1/g, (whole, pair) => {
+    // 只处理「两字重复」；三字及以上（如「哈哈哈」）不在此列
+    if (LEGIT_REDUP.test(pair)) return whole;
+    // 「待领取领取」这类跨词边界：前字不是「待/已/未」时才折叠，
+    // 否则会把「待领取领取」正确改成「待领取」，但也会误伤「等等看」这类。
+    // 这里保留保守：只折叠完全相同的两字连续重复。
+    repaired += 1;
+    return pair;
+  });
+  return { text: out, repaired };
+}
+
+/**
  * 自动补「层级」列
  *
  * 门禁把层级列为必填（层级决定九维覆盖判定），但实测里层级缺失是最常见的结构问题：
@@ -3923,6 +3983,7 @@ export default {
   spliceRepairedRows,
   applyInputRepairs,
   applyGenericAccountRepair,
+  applyRepeatedTokenRepair,
   applyLayerColumnRepair,
   applyDimensionMethodRepair,
 };
