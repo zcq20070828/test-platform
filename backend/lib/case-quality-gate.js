@@ -1974,21 +1974,47 @@ export function checkSameInputConflictingExpectation(cases) {
     // 但只对「确实是字段赋值」的短串放开（含 = 或 :），避免把「无」「—」这类噪声成组。
     if (key.length < 8 && !/[=:：]/.test(rawInput)) continue;
     if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push({ id: String(c.id || '').trim(), verdict: verdictOf(c.expected) });
+    /**
+     * 分组键必须同时考虑**前置条件**（2026-12-04）
+     *
+     * 实测 27ee928e 的 TC-047/TC-048：输入列完全相同（同一 phone/clawUid/sign），
+     * 但一条前置是「入访 IP=10.20.30.11（白名单内）」断言解绑成功，
+     * 另一条前置是「调用方 IP=10.20.30.40（不在白名单）」断言被拒——
+     * 两者本就该给出相反结论，是**合法的**对照用例。
+     *
+     * 原实现只比输入，把这类用例判成「同一输入相反预期」，属于误杀：
+     * 提示词要求「不同前置必须写得不同」，模型照做了反而被判冲突。
+     * 现在把前置纳入分组：前置不同 → 不是同一场景，不做冲突判定。
+     */
+    groups.get(key).push({
+      id: String(c.id || '').trim(),
+      verdict: verdictOf(c.expected),
+      pre: norm(c.precondition || c.pre || ''),
+    });
   }
 
   const violations = [];
   for (const [, items] of groups) {
     if (items.length < 2) continue;
-    const oks = items.filter((x) => x.verdict === 'ok');
-    const fails = items.filter((x) => x.verdict === 'fail');
-    if (!oks.length || !fails.length) continue;
-    violations.push({
-      detail: `同一输入给出相反预期：${oks.map((x) => x.id).join('/')} 判成功，`
-        + `${fails.map((x) => x.id).join('/')} 判失败（至少一条是错的）`,
-      okIds: oks.map((x) => x.id),
-      failIds: fails.map((x) => x.id),
-    });
+    // 前置条件不同的用例不构成「同一场景相反预期」——它们是按前置区分的对照用例
+    const byPre = new Map();
+    for (const it of items) {
+      const k = it.pre || '(no-pre)';
+      if (!byPre.has(k)) byPre.set(k, []);
+      byPre.get(k).push(it);
+    }
+    for (const [, group] of byPre) {
+      if (group.length < 2) continue;
+      const oks = group.filter((x) => x.verdict === 'ok');
+      const fails = group.filter((x) => x.verdict === 'fail');
+      if (!oks.length || !fails.length) continue;
+      violations.push({
+        detail: `同一输入给出相反预期：${oks.map((x) => x.id).join('/')} 判成功，`
+          + `${fails.map((x) => x.id).join('/')} 判失败（至少一条是错的）`,
+        okIds: oks.map((x) => x.id),
+        failIds: fails.map((x) => x.id),
+      });
+    }
   }
   return {
     total: list.length,

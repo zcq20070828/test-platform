@@ -957,8 +957,22 @@ function genOrthogonal(input) {
      */
     const API_FACTOR_RE = /interfaceVersion|clientId|sign|timestamp|traceId|accessToken|creditToken|authToken|accessCode|appId|uuid|clawUid|skillId|devId|platformType|authType/i;
     const comboLooksApi = names.some((n, i) => API_FACTOR_RE.test(String(n)));
+    /**
+     * 兼容性维度的正交用例按接口断言，除非因子明确是「浏览器/机型渲染」
+     *
+     * 实测任务 27ee928e 的 CP-001：因子是「客户端/版本」，comboLooksApi 为假，
+     * 于是 caseHasUI 为真 → 断言写「四个客户端接口均返回 200，响应元素位置一致，
+     * 调用方日志无 JS 报错」，而系统落盘时步骤写「记录 POST /custody/preAuth 的响应体」。
+     * 一句话里既有接口返回、又有元素位置和 JS 报错，执行者不知道该看响应还是看界面，
+     * 门禁判「接口/UI 断言错配」，三轮重试都改不掉（这是系统生成的用例）。
+     *
+     * 判据：维度会落到「⑨ 兼容性」且需求里有接口 → 按接口语义断言；
+     * 只有因子明确指向浏览器渲染（browser/机型/分辨率）时才允许 UI 断言。
+     */
+    const RENDER_FACTOR_RE = /浏览器|browser|机型|分辨率|渲染|render|device|设备/i;
     const hasEndpoint = !!(input && input.fieldEndpointMap && Object.keys(input.fieldEndpointMap).length);
-    const caseHasUI = hasUI && !comboLooksApi;
+    const compatApiOnly = compatFactor && hasEndpoint && !names.some((n) => RENDER_FACTOR_RE.test(String(n)));
+    const caseHasUI = hasUI && !comboLooksApi && !compatApiOnly;
     const expectations = names.map((n, i) => expectedForLevel(n, levels[i][row[i]], {
       loggedOut, hasUI: caseHasUI, comboLooksApi, hasEndpoint,
     }));

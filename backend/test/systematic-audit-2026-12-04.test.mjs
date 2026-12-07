@@ -124,6 +124,53 @@ t('审核输入对交付物本身也做截断并告知省略区间', () => {
   assert.ok(/\$\{outputForReview\}\$\{outputTruncSection\}/.test(SERVER), '未使用截断后的交付物');
 });
 
+console.log('\n=== 前置条件区分场景（任务 27ee928e） ===');
+
+t('前置不同的对照用例不判「同一输入相反预期」', async () => {
+  const g = await import('../lib/case-quality-gate.js');
+  const cases = [
+    { id: 'TC-047', input: 'phone=8f3a6c1d9b0e4f27a5c8d1e2b3f40618、clawUid=CU6002、sign=9f8e7d6c5b4a39281706f5e4d3c2b1a0',
+      precondition: '入访 IP=10.20.30.11（白名单内）', expected: 'resultcode="103000"，解绑成功' },
+    { id: 'TC-048', input: 'phone=8f3a6c1d9b0e4f27a5c8d1e2b3f40618、clawUid=CU6002、sign=9f8e7d6c5b4a39281706f5e4d3c2b1a0',
+      precondition: '调用方 IP=10.20.30.40（不在 white_ip 白名单）', expected: 'resultcode="130059"，IP白名单校验失败' },
+  ];
+  const r = g.checkSameInputConflictingExpectation(cases);
+  assert.equal(r.violations.length, 0, `合法对照用例被判冲突：${JSON.stringify(r.violations)}`);
+});
+
+t('前置相同的真冲突仍然检出', async () => {
+  const g = await import('../lib/case-quality-gate.js');
+  const cases = [
+    { id: 'X-001', input: 'phone=13800138000, clawUid=CU1', precondition: '已登录；账号有效', expected: 'resultcode=103000 成功' },
+    { id: 'X-002', input: 'phone=13800138000, clawUid=CU1', precondition: '已登录；账号有效', expected: '返回 4xx 拒绝' },
+  ];
+  const r = g.checkSameInputConflictingExpectation(cases);
+  assert.equal(r.violations.length, 1, '真冲突被放过');
+});
+
+t('兼容性正交用例：接口因子给接口断言，浏览器因子才给 UI 断言', async () => {
+  const { createRequire } = await import('node:module');
+  const require = createRequire(import.meta.url);
+  const m = require(path.join(backendDir, '../qclaw-skills/9dem-executor/backend/design-methods.js'));
+  const api = m.genOrthogonal({
+    factors: { 客户端: ['Chrome', 'Firefox'], 版本: ['最新版', '上一版'] },
+    fieldEndpointMap: { clawUid: { method: 'POST', path: '/custody/preAuth' } },
+    hasUI: true,
+    requirementText: '有授权页，也有 /custody/preAuth 接口',
+  });
+  for (const c of api.cases) {
+    assert.ok(!/页面(?:加载|渲染)|元素可见|按钮可见|控制台无\s*JS/.test(c.expected),
+      `接口兼容性用例仍写 UI 断言：${c.expected.slice(0, 60)}`);
+  }
+  const ui = m.genOrthogonal({
+    factors: { 浏览器: ['Chrome', 'Safari'], 分辨率: ['1920x1080', '1366x768'] },
+    fieldEndpointMap: { x: { method: 'GET', path: '/a' } },
+    hasUI: true,
+    requirementText: '有页面',
+  });
+  assert.ok(/页面(?:加载|渲染)|元素可见/.test(ui.cases[0].expected), '浏览器渲染用例丢了 UI 断言');
+});
+
 console.log('\n=== 入口与上下文 ===');
 
 t('前端 409 先判意图确认，不再被改写成任务锁', () => {
