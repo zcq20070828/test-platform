@@ -14350,6 +14350,19 @@ function strengthenAssertion(expected, c, rowCtx, reqCtx = null) {
   const layer = String(c.layer || '').trim();
   const ctx = `${rowCtx || ''} ${e}`;
 
+  /**
+   * UI 语义断言不补接口码（2026-12-04 修）
+   *
+   * 断言是「页面加载返回 HTTP 200，关键按钮可见可点击，控制台无 JS 报错」时，
+   * 往下补「可判定：resultcode=103000；响应含该操作对应的业务字段」会把
+   * 一条界面用例改写成接口用例 —— 与生成端的页面操作步骤自相矛盾，
+   * 门禁判「接口/UI 断言错配」，而修复回路改不回去（问题在系统补强逻辑里）。
+   * UI 断言本身就是可判定的（可见性/跳转/无报错），直接原样返回。
+   * 必须放在「含 HTTP 码即返回」之前：否则不含状态码的 UI 断言会被补上接口码。
+   */
+  const UI_ASSERT = /页面(?:加载|渲染|展示|跳转)|元素可见|关键元素|按钮可见|控制台无\s*JS|无\s*JS\s*报错/;
+  if (UI_ASSERT.test(e)) return e;
+
   // 已经可判定（含状态码/字段名/引号文案/数值变化）→ 原样返回
   if (/HTTP\s*\d{3}|状态码\s*\d{3}|code\s*=\s*\d+|\b\d{3}\b/.test(e)) return e;
   if (/["「『'][^"」』']{2,}["」』']/.test(e)) return e;
@@ -14772,7 +14785,24 @@ function buildDesignCasesMarkdown(text, designCases, stats, reqCtx = null) {
     }
     return endpoints[0];
   };
-  const callHint = (caseText, caseEndpoint) => {
+  /**
+   * 步骤与断言必须同语义（2026-12-04 修）
+   *
+   * 正交/兼容性用例的断言由生成器按「有 UI」分支写成
+   * 「页面加载返回 HTTP 200，关键操作按钮可见可点击，控制台无 JS 报错」，
+   * 而这里兜底步骤一律写「调用 GET /path 并记录响应体」——两者自相矛盾：
+   * 步骤让执行者去打接口，断言却让他看页面按钮。
+   * 实测 5efd0819：系统自己生成的 DC-034~037 全部被门禁判「接口/UI 断言错配」18 条，
+   * 修复回路改不动（问题在生成端，不在模型输出），整份交付物卡在门禁。
+   *
+   * 判据：断言里没有强 UI 语义（页面/元素/按钮/控制台）→ 写接口调用；
+   * 有强 UI 语义 → 写页面操作步骤，不提接口。
+   */
+  const STRONG_UI_ASSERT = /页面(?:加载|渲染|展示|跳转)|元素可见|关键元素|按钮可见|控制台无\s*JS|无\s*JS\s*报错/;
+  const callHint = (caseText, caseEndpoint, expectedText = '') => {
+    if (STRONG_UI_ASSERT.test(String(expectedText))) {
+      return '打开被测页面完成该场景操作，观察页面渲染结果与控制台输出';
+    }
     const ep = pickEpFor(caseText, caseEndpoint);
     if (!ep) return '执行该操作并记录接口响应体与时序';
     return `调用 ${ep.method ? ep.method + ' ' : ''}${ep.path} 并记录响应体与时序`;
@@ -14869,10 +14899,10 @@ function buildDesignCasesMarkdown(text, designCases, stats, reqCtx = null) {
     };
     const precondition = derivePrecondition();
     if (!steps) {
-      steps = `1. 按前置条件准备测试数据与登录态\n2. 构造输入：${input || '按用例名称描述的场景'}\n3. ${callHint(caseText, c.endpoint)}\n4. 核对实际结果是否满足下方预期结果`;
+      steps = `1. 按前置条件准备测试数据与登录态\n2. 构造输入：${String(c.input || '').trim() || '按用例名称描述的场景'}\n3. ${callHint(caseText, c.endpoint, c.expected)}\n4. 核对实际结果是否满足下方预期结果`;
     } else {
       if (/触发对应操作/.test(steps)) {
-        steps = steps.replace(/触发对应操作并观察接口响应与页面反馈/g, callHint(caseText, c.endpoint));
+        steps = steps.replace(/触发对应操作并观察接口响应与页面反馈/g, callHint(caseText, c.endpoint, c.expected));
       }
       // 已有步骤里夹着套话前置时一并替换（生成器写死在步骤第 1 步的情形）
       steps = steps.replace(/准备前置条件：系统已部署且[^<\n]*/g, '按前置条件准备测试数据与登录态')
