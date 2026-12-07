@@ -171,6 +171,58 @@ t('兼容性正交用例：接口因子给接口断言，浏览器因子才给 U
   assert.ok(/页面(?:加载|渲染)|元素可见/.test(ui.cases[0].expected), '浏览器渲染用例丢了 UI 断言');
 });
 
+console.log('\n=== 文档级门禁误杀（任务 2744d2bc） ===');
+
+t('数量口径：不同单位的并列数量不判矛盾', async () => {
+  const g = await import('../lib/case-quality-gate.js');
+  assert.equal(g.checkQuantityConsistency('按 5 个并行组组织，共 126 条用例').length, 0,
+    '「5 个并行组」与「126 条用例」被当成同一总数');
+  assert.ok(g.checkQuantityConsistency('FR-017 写明 13 个返回码，实际列举 103000 至 110044 共 14 个').length >= 1,
+    '同单位的真矛盾未被检出');
+});
+
+t('覆盖表：字段并列（phone/loginName/mobile）不被当成接口路径', async () => {
+  const g = await import('../lib/case-quality-gate.js');
+  const orig = [
+    '| 需求编号 | 需求名称 | 需求描述 |',
+    '|---|---|---|',
+    '| NFR-003 | 安全 | 报文中 phone/loginName/password/mobile 均为密文 |',
+    '| NFR-004 | 签名 | 别的需求 |',
+  ].join('\n');
+  const cases = [
+    '| 用例编号 | 所属模块 | 用例名称 | 维度 | 层级 | 前置条件 | 输入数据 | 执行步骤 | 预期结果 | 优先级 | 关联需求 |',
+    '|---|---|---|---|---|---|---|---|---|---|---|',
+    '| TC-019 | M1 | 明文检查 | ⑤ 安全 / 错误推测法 | 异常 | 前置 | x=1 | 1. 以明文 loginName 调用 POST /custody/smsSend | 报文含密文 | 中 | NFR-003 |',
+    '\n### 覆盖分析\n',
+    '| 需求编号 | 覆盖用例 | 覆盖状态 |',
+    '|---|---|---|',
+    '| NFR-003 | TC-019 | 已覆盖 |',
+  ].join('\n');
+  const r = g.checkCoverageTableIntegrity(cases, orig);
+  assert.equal(r.violations.length, 0, `字段并列被误判成接口：${JSON.stringify(r.violations)}`);
+});
+
+t('覆盖表：真的漏测接口仍要检出', async () => {
+  const g = await import('../lib/case-quality-gate.js');
+  const orig = [
+    '| 需求编号 | 需求名称 | 需求描述 |',
+    '|---|---|---|',
+    '| FR-020 | 用户信息 | 调用 /custody/getUserInfo 返回用户信息 |',
+    '| FR-021 | 其他 | 别的东西 |',
+  ].join('\n');
+  const cases = [
+    '| 用例编号 | 所属模块 | 用例名称 | 维度 | 层级 | 前置条件 | 输入数据 | 执行步骤 | 预期结果 | 优先级 | 关联需求 |',
+    '|---|---|---|---|---|---|---|---|---|---|---|',
+    '| TC-001 | M1 | 某用例 | ② 数据 / 等价类划分法 | 正常 | 前置 | a=1 | 1. 调用 POST /other/path | 返回 200 | 中 | FR-020 |',
+    '\n### 覆盖分析\n',
+    '| 需求编号 | 覆盖用例 | 覆盖状态 |',
+    '|---|---|---|',
+    '| FR-020 | TC-001 | 已覆盖 |',
+  ].join('\n');
+  const r = g.checkCoverageTableIntegrity(cases, orig);
+  assert.ok(r.violations.length >= 1, '漏测接口未被检出');
+});
+
 console.log('\n=== 入口与上下文 ===');
 
 t('前端 409 先判意图确认，不再被改写成任务锁', () => {

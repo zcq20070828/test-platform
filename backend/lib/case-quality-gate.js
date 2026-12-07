@@ -907,20 +907,33 @@ export function checkQuantityConsistency(text) {
     const claims = extractQuantityClaims(line);
     if (!claims.length) continue;
 
-    // 判据 1：显式总数「共 N 个 / 共 N 项 / 总计 N 条」
+    // 判据 1：显式总数「共 N 个 / 共 N 项 / 共 N 条」
     // 同一句里既说「13 个返回码」又说「共 14 个」，本身就是硬矛盾，差 1 也要判。
     // （真实样本就是差 1：13 vs 14，早期要求「差≥2」把它漏掉了。）
-    const explicitTotals = [...line.matchAll(/共\s*(\d{1,4})\s*[个项条]/g)].map((m) => Number(m[1]));
+    //
+    // 但**必须单位相同才能比**（2026-12-04 修）：
+    // 实测任务 2744d2bc 的「按 5 个并行组组织，共 126 条用例」被判
+    // 「称 5 个并行组，但同一句给出的总数是 126」——5 是分组数、126 是用例数，
+    // 两个不同单位各自成立，不是矛盾。只比同单位总数，避免这类误杀。
+    const explicitTotals = [...line.matchAll(/共\s*(\d{1,4})\s*([个项条])/g)].map((m) => ({
+      count: Number(m[1]),
+      // 「个」后面没有单位的（共 14 个）视为通用单位，可与任意 claim 比；
+      // 「共 126 条」只与「条」类 claim 比
+      unit: m[2],
+    }));
     let reportedByTotal = false;
     if (explicitTotals.length) {
-      const total = explicitTotals[explicitTotals.length - 1];
+      const last = explicitTotals[explicitTotals.length - 1];
       for (const c of claims) {
-        if (c.count !== total) {
+        const sameUnit = last.unit === '个' || String(c.unit).includes(last.unit)
+          || String(last.unit).includes(String(c.unit).slice(0, 1));
+        if (!sameUnit) continue;
+        if (c.count !== last.count) {
           reportedByTotal = true;
           problems.push({
             claim: c.count,
             unit: c.unit,
-            detail: `称「${c.count} 个${c.unit}」，但同一句给出的总数是 ${total}`,
+            detail: `称「${c.count} 个${c.unit}」，但同一句给出的总数是 ${last.count}`,
           });
         }
       }
@@ -2267,12 +2280,34 @@ export function checkCoverageTableIntegrity(text, original) {
     const hasDescColumn = colCases > 1;
     const descInTable = hasDescColumn ? cells.slice(1, colCases).join(' ') : '';
     const desc = descInTable.trim().length > 6 ? descInTable : descOfRequirement(reqId);
-    const epMatch = sourceHasIdSystem
-      ? desc.match(/\/[A-Za-z][A-Za-z0-9_-]*(?:\/[A-Za-z0-9_{}-]+){1,4}/)
-      : null;
+    /**
+     * 接口路径必须有真实前缀（2026-12-04 修）
+     *
+     * 原来用 `/\/[A-Za-z][A-Za-z0-9_-]*(?:\/[A-Za-z0-9_{}-]+){1,4}/` 抓路径，
+     * 会把**字段并列**误认成接口：
+     *   NFR-003「报文中 phone/loginName/password/mobile 均为密文」
+     * 抓出 `/loginName/password/mobile`，然后要求用例步骤里出现这个整串——
+     * 而 TC-019 步骤写的是「以明文 loginName 调用 POST /custody/smsSend」，
+     * 字段确实覆盖了，只是没连成斜杠串，于是被判「覆盖表不可信」。
+     * 实测任务 2744d2bc 就卡在这一条上（占未过项之一）。
+     *
+     * 现在要求首段是真实 API 前缀（api/v1/custody/service/…），
+     * 且整体至少两段——与服务端 extractHardIdentifiers 的口径一致。
+     */
+    const API_PREFIX = /^\/(?:api|v[1-9]|[a-z][a-z0-9_]*_(?:api|svc|service)|custody|rest|service|gateway|openapi|oauth|auth)\//i;
+    const epCandidates = sourceHasIdSystem
+      ? [...desc.matchAll(/\/[A-Za-z][A-Za-z0-9_-]*(?:\/[A-Za-z0-9_{}.-]+){1,4}/g)].map((m) => m[0])
+      : [];
+    const epMatch = epCandidates.find((p) => API_PREFIX.test(p)) || null;
     if (epMatch && ids.length) {
-      const ep = epMatch[0];
-      const hit = ids.some((id) => String(caseText.get(id) || '').includes(ep));
+      const ep = epMatch;
+      // 路径任一末段命中也算覆盖：用例常只写到模块级路径（/custody/unbinding）
+      // 而描述里是更细的 /custody/unbinding/v2
+      const epTail = ep.split('/').filter(Boolean).pop() || '';
+      const hit = ids.some((id) => {
+        const t2 = String(caseText.get(id) || '');
+        return t2.includes(ep) || (epTail.length >= 3 && t2.includes(epTail));
+      });
       if (!hit) {
         violations.push({ detail: `覆盖分析称 ${reqId}（${ep}）由 ${ids.slice(0, 3).join('/')} 覆盖，但这些用例的步骤里都没出现 ${ep}` });
       }
