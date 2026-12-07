@@ -97,12 +97,20 @@ async function insertEvent(taskId, type, agentId, text, originalSize) {
  * MariaDB 并发下会报 `Failed to read auto-increment value from storage engine`，
  * 事件被静默丢弃（实测 12 条时间线里少了 reviewer-1/reviewer-2 的「开始审核」）。
  *
+ * 超长负载按「切片」处理，不做内容截断：
+ * payload 列是 mediumtext（16MB），绝大多数事件一条就够；一旦单条 JSON 超过
+ * MAX_PAYLOAD_CHARS，就切成多条 `type#chunk` 记录（同一 seq 连续的 chunkIndex），
+ * 读取时（getTaskTimeline）自动按 chunkIndex 拼回完整 JSON。
+ * 为什么不能像以前那样截断：task_completed 单条实测 937KB，截到 5 万字符
+ * 会把 result/skillExecutions 切掉大半，前端重放时间线和审核回溯都拿不到
+ * 完整内容——和「输入文档超长」是同一类问题，靠切片而不是靠丢弃。
+ *
  * @param {Object} input
  * @param {string} input.taskId
  * @param {string} input.type
  * @param {string} [input.agentId]
  * @param {Object} input.payload - 原始事件对象
- * @returns {Promise<number|null>} 写入的 seq，失败返回 null
+ * @returns {Promise<number|null>} 写入的 seq（首片 seq），失败返回 null
  */
 export async function appendTimelineEvent({ taskId, type, agentId = null, payload }) {
   if (!taskId || !type) return null;
@@ -112,26 +120,51 @@ export async function appendTimelineEvent({ taskId, type, agentId = null, payloa
   try {
     text = JSON.stringify(payload || {});
     originalSize = text.length;
-    if (text.length > MAX_PAYLOAD_CHARS) {
-      // 截断后仍是合法 JSON：保留结构，把超长字段换成省略标记
-      text = JSON.stringify({
-        ...payload,
-        _truncated: true,
-        _originalSize: originalSize,
-        output: typeof payload?.output === 'string'
-          ? `${payload.output.slice(0, MAX_PAYLOAD_CHARS)}…[已截断]`
-          : payload?.output,
-      });
-    }
   } catch (_) {
     return null;
   }
 
-  return enqueue(taskId, () => insertEvent(taskId, type, agentId, text, originalSize));
+  // 单条不超限：原样一条落盘（最常见路径）
+  if (text.length <= MAX_PAYLOAD_CHARS) {
+    return enqueue(taskId, () => insertEvent(taskId, type, agentId, text, originalSize));
+  }
+
+  // 超长：切片。切成 N 段，每段作为一条 type#chunk<i> 事件连续写入，
+  // 段内是原始 JSON 的字符串片段（整体仍可被 JSON.parse 还原）。
+  const chunks = [];
+  for (let i = 0; i < text.length; i += MAX_PAYLOAD_CHARS) {
+    chunks.push(text.slice(i, i + MAX_PAYLOAD_CHARS));
+  }
+  console.log(`[Timeline] 事件 ${type}/${taskId} 单条 ${text.length} 字符，切片为 ${chunks.length} 段落盘`);
+  return enqueue(taskId, async () => {
+    let firstSeq = null;
+    for (let i = 0; i < chunks.length; i++) {
+      const chunkPayload = JSON.stringify({
+        _chunk: true,
+        _chunkIndex: i,
+        _chunkTotal: chunks.length,
+        _originalType: type,
+        data: chunks[i],
+      });
+      const seq = await insertEvent(
+        taskId,
+        `${type}#chunk${i}`,
+        agentId,
+        chunkPayload,
+        i === 0 ? originalSize : null,
+      );
+      if (i === 0) firstSeq = seq;
+    }
+    return firstSeq;
+  });
 }
 
 /**
  * 读取任务时间线
+ *
+ * 超长事件是切片落盘的（type#chunk0/1/…），这里按 chunkTotal 自动拼回原文
+ * 再 JSON.parse，所以调用方看到的仍是「一条完整事件」，与切片前完全一致。
+ *
  * @param {string} taskId
  * @param {Object} [options]
  * @param {number} [options.limit=200]
@@ -150,17 +183,56 @@ export async function getTaskTimeline(taskId, { limit = 200, afterSeq = 0 } = {}
         LIMIT ?`,
       [taskId, Number(afterSeq) || 0, max],
     );
-    return rows.map((r) => {
-      let payload = {};
+    // 先解析每条，把切片段暂存起来，遇到最后一片再合并成完整事件
+    const events = [];
+    const pendingChunks = new Map(); // originalType -> { parts: [], meta }
+    for (const r of rows) {
+      let payload = null;
       try { payload = r.payload ? JSON.parse(r.payload) : {}; } catch (_) { payload = { _raw: true }; }
-      return {
+
+      if (payload && payload._chunk === true && typeof payload.data === 'string') {
+        const origType = payload._originalType || String(r.type).replace(/#chunk\d+$/, '');
+        const bucket = pendingChunks.get(origType) || { parts: [], first: r };
+        bucket.parts[Number(payload._chunkIndex) || 0] = payload.data;
+        // 记下首片 seq/createdAt（与写入顺序一致）
+        if ((Number(payload._chunkIndex) || 0) === 0) bucket.first = r;
+        pendingChunks.set(origType, bucket);
+        if (bucket.parts.length === Number(payload._chunkTotal)) {
+          let merged = {};
+          try { merged = JSON.parse(bucket.parts.join('')); } catch (_) { merged = { _raw: true, _chunkJoinFailed: true }; }
+          events.push({
+            seq: Number(bucket.first.seq),
+            type: origType,
+            agentId: bucket.first.agent_id,
+            payload: merged,
+            createdAt: bucket.first.created_at,
+          });
+          pendingChunks.delete(origType);
+        }
+        continue;
+      }
+
+      // 兼容老数据：旧版截断留下了 _truncated 标记，原样返回
+      events.push({
         seq: Number(r.seq),
         type: r.type,
         agentId: r.agent_id,
         payload,
         createdAt: r.created_at,
-      };
-    });
+      });
+    }
+    // 不完整的切片组（查询窗口恰好切断）也返回首片摘要，避免静默丢失
+    for (const [origType, bucket] of pendingChunks) {
+      events.push({
+        seq: Number(bucket.first.seq),
+        type: origType,
+        agentId: bucket.first.agent_id,
+        payload: { _incompleteChunk: true, _chunkGot: bucket.parts.length },
+        createdAt: bucket.first.created_at,
+      });
+    }
+    events.sort((a, b) => a.seq - b.seq);
+    return events;
   } catch (e) {
     console.warn(`[Timeline] 读取失败 ${taskId}: ${e.message}`);
     return [];

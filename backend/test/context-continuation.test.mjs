@@ -121,30 +121,33 @@ t('注入内容包含上一份任务的需求原文与任务号', () => {
 // ---------------- 断点3：自述无法生成的交付物 ----------------
 t('识别「自述无法生成」的交付物并判失败', () => {
   assert.ok(/INCOMPLETE_SELF_REPORT/.test(SERVER), '缺少自述防护正则');
-  assert.ok(/caseRows < 5/.test(SERVER), '缺少用例行数判据');
+  // 2026-12-04：判据按智能体分流——需求分析看 FR/NFR/API 行，
+  // 用例类看 TC 行（原来只认 caseRows < 5，需求分析报告天然没有 TC 行，必然误杀）
+  assert.ok(/caseRows >= 5/.test(SERVER), '缺少用例类行数判据');
+  assert.ok(/reqRows >= 1 \|\| hasReportSections/.test(SERVER), '缺少需求分析类实质产出判据');
 });
 
 t('自述防护只看开头（避免正文里偶然提到就误判）', () => {
   assert.ok(/slice\(0, 1200\)/.test(SERVER), '应只检查交付物开头');
 });
 
-t('自述防护要同时满足「自述 + 无成规模用例表」', () => {
-  assert.ok(/INCOMPLETE_SELF_REPORT\.test\(selfReportHead\)[\s\S]{0,200}caseRows < 5/.test(SERVER),
+t('自述防护要同时满足「自述 + 无实质产出」', () => {
+  assert.ok(/INCOMPLETE_SELF_REPORT\.test\(selfReportHead\)[\s\S]{0,1400}hasSubstance/.test(SERVER),
     '两个条件必须同时满足');
 });
 
 // 规则自测
 t('防护规则不误伤正常交付物', () => {
-  const RE = /(无法(产出|生成|完成)|需求(原文|文本)[^。\n]{0,12}(缺失|未提供|不存在)|未提供(任何)?需求|请(先)?(提供|补充)需求)/;
-  const judge = (head, rows) => RE.test(head) && rows < 5;
-  // 命中：自述无法生成 + 无用例表
-  assert.strictEqual(judge('## 结论：需求原文缺失导致本轮无法产出', 3), true);
-  // 不命中：正常交付物（即使正文后面提到「未提供」）
-  assert.strictEqual(judge('# 测试用例集\n## 项目信息', 120), false);
-  // 命中：自述 + 少量用例
-  assert.strictEqual(judge('本轮无法生成完整用例，因为需求文本未提供', 4), true);
-  // 不命中：有正常用例规模
-  assert.strictEqual(judge('需求原文缺失但已用推断字段生成', 48), false);
+  // 与 server.js 保持同一正则（2026-12-04 收敛：不再把「原文未提供 X」当触发词）
+  const RE = /(无法(产出|生成|完成)[^\n]{0,10}(交付|报告|用例|结果)|不能(产出|生成)|请(先)?(提供|补充)(完整的?)?需求(文档|原文)?后再)/;
+  // 命中：明确自述无法产出
+  assert.strictEqual(RE.test('## 结论：缺少输入，本轮无法产出交付报告'), true);
+  // 不命中：诚实标注原文缺失（这是需求分析的正确做法，不能判失败）
+  assert.strictEqual(RE.test('# 需求分析报告\n- 错误码表：原文未提供，待确认 CL-003'), false);
+  // 不命中：正常交付物开头
+  assert.strictEqual(RE.test('# 测试用例集\n## 项目信息'), false);
+  // 不命中：正文后面提到「请求补充需求后再…」不在开头 1200 字内也会被单独处理
+  assert.strictEqual(RE.test('已按要求生成 200 条用例，覆盖九个维度'), false);
 });
 
 // ---------------- 前端提示 ----------------

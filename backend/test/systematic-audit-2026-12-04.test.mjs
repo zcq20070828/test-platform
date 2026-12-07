@@ -1,0 +1,172 @@
+/**
+ * 2026-12-04 系统性梳理后的回归测试
+ *
+ * 覆盖本轮修复的、会导致「交付物错误 / 用户看不到结果 / 门禁误杀」的缺陷：
+ *   1. 交付物物化被正文里的代码块切碎（报告只剩一个 json 片段）
+ *   2. 系统生成的 DC/九维行把追溯率拉成永久不达标
+ *   3. 九维数据/安全探针共用同一份输入 → 同输入相反预期
+ *   4. 系统派生前置条件被判占位、且补丁表没有前置条件列
+ *   5. 规则门禁 blocker 直接丢弃整份报告
+ *   6. 自述缺失误杀小需求报告
+ *   7. inconclusive 被广播成 passed
+ *   8. 前端 409 把意图确认当任务锁
+ *   9. 上游注入硬切 / 只筛 completed 不筛审核结论
+ */
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const backendDir = path.resolve(__dirname, '..');
+const SERVER = fs.readFileSync(path.join(backendDir, 'server.js'), 'utf8');
+const GATE = fs.readFileSync(path.join(backendDir, 'lib/case-quality-gate.js'), 'utf8');
+const RULES = fs.readFileSync(path.join(backendDir, 'lib/quality-rules.js'), 'utf8');
+const TIMELINE = fs.readFileSync(path.join(backendDir, 'database/task-timeline-dao.js'), 'utf8');
+const MAIN_TS = fs.readFileSync(path.join(backendDir, '../frontend/src/stores/main.ts'), 'utf8');
+const DIM_CASES = fs.readFileSync(path.join(backendDir, '../qclaw-skills/9dem-executor/backend/dimension-cases.js'), 'utf8');
+
+let pass = 0, fail = 0;
+function t(name, fn) {
+  try { fn(); pass++; console.log(`  ✅ ${name}`); }
+  catch (e) { fail++; console.log(`  ❌ ${name} :: ${e.message}`); }
+}
+
+console.log('\n=== 交付物物化 ===');
+
+t('报告/用例类智能体走「整份正文即交付物」', () => {
+  const setDecl = SERVER.match(/const markdownPrimaryAgents = new Set\(\[([\s\S]*?)\]\)/);
+  assert.ok(setDecl, '缺少 markdownPrimaryAgents');
+  for (const a of ['test-requirement-analyzer', 'test-case-generator', 'test-scheme-generator']) {
+    assert.ok(setDecl[1].includes(`'${a}'`), `白名单缺少 ${a}`);
+  }
+});
+
+t('整份 md fence 包裹会被剥壳（避免内层 json 提前闭合）', () => {
+  assert.ok(/function stripWholeDocFence/.test(SERVER), '缺少 stripWholeDocFence');
+  assert.ok(/stripWholeDocFence\(task\.result/.test(SERVER), '成功分支未剥壳');
+  assert.ok(/stripWholeDocFence\(rawResult\)/.test(SERVER), '失败分支未剥壳');
+});
+
+console.log('\n=== 追溯率 / 九维 ===');
+
+t('系统生成行不参与追溯率分母', () => {
+  assert.ok(/SYSTEM_GENERATED_ID_RE/.test(GATE), '缺少系统行识别');
+  assert.ok(/isSystemGeneratedCase\(c\)/.test(GATE), '追溯检查未排除系统行');
+  assert.ok(/only-system-cases/.test(GATE), '缺「全是系统行」的跳过分支');
+});
+
+t('九维探针输入按维度/语义区分（不再共用合法值）', () => {
+  assert.ok(/abnormalInputFor/.test(DIM_CASES), '缺少按探针构造输入');
+  assert.ok(/abnormalInputFor\(p, dim\.key\)/.test(DIM_CASES), '调用时未传维度');
+  // 安全维必须在前、且先判审计再判脱敏（否则 SD-005 与 SD-003 输入撞车）
+  const secBlock = DIM_CASES.slice(DIM_CASES.indexOf("if (dimKey === 'security')"));
+  const auditIdx = secBlock.indexOf('/审计|日志|痕迹/');
+  const maskIdx = secBlock.indexOf('/脱敏|明文|敏感/');
+  assert.ok(auditIdx > 0 && maskIdx > auditIdx, '安全维匹配顺序错误（审计必须在脱敏之前）');
+});
+
+t('九维必测点缺口可被确定性补齐（不只补缺层级）', () => {
+  assert.ok(/missingProbesByMark/.test(SERVER), '缺少 missingProbes 索引');
+  assert.ok(/missProbes\.has\(String\(probeKey\)\)/.test(SERVER), '补齐未使用必测点缺口');
+});
+
+console.log('\n=== 前置条件 ===');
+
+t('派生前置条件带具体取值，不再写「已准备 X 基线数据」', () => {
+  assert.ok(/pickFieldExample/.test(SERVER), '缺少字段示例值');
+  assert.ok(/已准备 \$\{f\}=\$\{sample\} 的有效测试数据/.test(SERVER), '前置未落到具体值');
+  assert.ok(!/已准备 \$\{f\} 的合法基线数据/.test(SERVER), '仍在用被判占位的写法');
+});
+
+t('外科修复支持前置条件列', () => {
+  assert.ok(/'precondition'\]/.test(GATE), 'splice 未包含 precondition');
+  assert.ok(/m\.precondition = ci/.test(GATE), 'mapPatchHeader 未识别前置条件列');
+  assert.ok(/needsPreconditionFix/.test(GATE), '外科提示词未处理前置条件');
+});
+
+console.log('\n=== 门禁与审核 ===');
+
+t('规则门禁 blocker 不再丢弃整份交付物', () => {
+  assert.ok(!/return \{\s*success: false,\s*error: `交付物未通过确定性检查/.test(SERVER),
+    '仍在 blocker 时 return success:false');
+  assert.ok(/已强标注后交付并进入审核/.test(SERVER), '缺少强标注交付路径');
+});
+
+t('需求编号列名同义容忍（需求ID/编号/需求标识）', () => {
+  assert.ok(/'需求ID'/.test(RULES) && /'需求标识'/.test(RULES), '列名仍只认「需求编号」');
+});
+
+t('总数校正提前到门禁检查之前', () => {
+  const firstGate = SERVER.indexOf('gateReport = checkCaseQuality(text, {');
+  const preFix = SERVER.indexOf('门禁前按实际');
+  assert.ok(preFix > 0 && preFix < firstGate, '总数校正仍晚于门禁检查');
+});
+
+t('自述缺失按智能体分流，不误杀需求分析', () => {
+  assert.ok(/reqRows >= 1 \|\| hasReportSections/.test(SERVER), '需求分析类缺实质判据');
+  assert.ok(/hasSubstance/.test(SERVER), '缺统一实质产出判定');
+});
+
+t('inconclusive 不再被广播成 passed', () => {
+  assert.ok(/const broadcastVerdict = \(lastVerdict && lastVerdict\.verdict\)/.test(SERVER), '广播仍硬编码 passed');
+  assert.ok(/inconclusive/.test(MAIN_TS), '前端未识别 inconclusive');
+  assert.ok(/t\.reviewPassed = false|task\.reviewPassed = !inconclusive/.test(MAIN_TS), '前端未把 inconclusive 标记为未审核');
+});
+
+t('审核输入对交付物本身也做截断并告知省略区间', () => {
+  assert.ok(/OUTPUT_FOR_REVIEW/.test(SERVER), '缺少交付物审核上限');
+  // 模板里是字面 `${outputForReview}${outputTruncSection}`，正则需转义 $ 与 {
+  assert.ok(/\$\{outputForReview\}\$\{outputTruncSection\}/.test(SERVER), '未使用截断后的交付物');
+});
+
+console.log('\n=== 入口与上下文 ===');
+
+t('前端 409 先判意图确认，不再被改写成任务锁', () => {
+  const catchIdx = MAIN_TS.indexOf("code: 'TASK_CONFLICT', message: errMsg, status: 409");
+  assert.ok(catchIdx > 0);
+  const before = MAIN_TS.slice(Math.max(0, catchIdx - 500), catchIdx);
+  assert.ok(/error\?\.code === 'INTENT_CONFIRM_REQUIRED'[\s\S]{0,40}throw error/.test(before),
+    '意图确认未在任务锁之前原样抛出');
+});
+
+t('上游注入不硬切前 60000 字，改为结构压缩', () => {
+  assert.ok(!/const budget = 60000;\s*const body = report\.length > budget/.test(SERVER), '仍是字符硬切');
+  assert.ok(/compactToBudget\(report, \{ maxTokens: Math\.floor\(budgetChars \/ 1\.5\) \}\)/.test(SERVER),
+    '未走结构压缩');
+});
+
+t('审核未通过的上游报告不作为基准注入', () => {
+  assert.ok(/t\.reviewPassed === false && \(t\.reviewVerdict === 'failed' \|\| t\.reviewVerdict === 'veto'\)/.test(SERVER),
+    '未排除审核失败的上游报告');
+});
+
+t('「继续优化」的需求原文不再先 slice 再判超长', () => {
+  assert.ok(!/const prevRequirement = String\(prev\.input \|\| ''\)\.slice\(0, 20000\)/.test(SERVER),
+    'prevRequirement 仍在先切片（压缩分支恒为死代码）');
+  assert.ok(/prevRequirementForPrompt/.test(SERVER), '缺按预算压缩后的注入变量');
+});
+
+console.log('\n=== SSE / 时间线 ===');
+t('广播剔除前端不读的超大字段（keeps input/result）', () => {
+  assert.ok(/BROADCAST_TASK_OMIT = new Set\(\['skillExecutions', 'originalInput', 'chat_history'\]\)/.test(SERVER),
+    '剥离清单不正确（input/result 必须保留）');
+  assert.ok(/message = \{ \.\.\.message, task: toBroadcastTask\(message\.task\) \}/.test(SERVER), '广播未应用瘦身');
+  // task_created 会被前端 unshift 进任务列表，input 不能剥
+  assert.ok(!/BROADCAST_TASK_OMIT[\s\S]{0,80}'input'/.test(SERVER), 'input 被误剥（任务列表会丢输入）');
+});
+
+t('时间线超长事件切片落盘并可拼回', () => {
+  assert.ok(/_chunkIndex/.test(TIMELINE) && /_chunkTotal/.test(TIMELINE), '缺少切片元数据');
+  assert.ok(/pendingChunks/.test(TIMELINE), '读取端未拼回切片');
+  assert.ok(/#chunk\$\{i\}/.test(TIMELINE), '切片未按 type#chunk 落盘');
+});
+
+t('前端对超大完成事件有兜底（出错也要出交付物提示）', () => {
+  assert.ok(/ensureTaskDeliverable\(fallbackId/.test(MAIN_TS), 'onmessage 出错未兜底拉交付物');
+  assert.ok(/轮询上限用尽，任务/.test(MAIN_TS), '轮询耗尽无可见提示');
+  assert.ok(/maxAttempts = 960/.test(MAIN_TS), '轮询上限仍不足 40 分钟');
+});
+
+console.log(`\n回归测试：${pass} 通过 / ${fail} 失败`);
+process.exit(fail === 0 ? 0 : 1);

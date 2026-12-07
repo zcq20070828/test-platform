@@ -179,7 +179,12 @@ const RULES = {
       severity: 'blocker',
       weight: 25,
       desc: '缺少「功能需求清单」或需求表格',
-      check: (t) => hasTableWithColumns(t, ['需求编号']) && tableRowsWithColumns(t, ['需求编号']) >= 1,
+      // 列名同义容忍（2026-12-04）：以前只认字面「需求编号」，
+      // 模型写成「需求ID」「编号」「需求标识」时整份报告被判 blocker 直接拒交付。
+      // 这属于格式差异，不是缺内容；真正的缺失（压根没有需求表）仍判 blocker。
+      check: (t) => ['需求编号', '需求ID', '需求 ID', '编号', '需求标识'].some(
+        (col) => tableRowsWithColumns(t, [col]) >= 1,
+      ),
     },
     {
       id: 'hasNonFunctional',

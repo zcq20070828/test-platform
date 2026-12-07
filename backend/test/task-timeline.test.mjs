@@ -49,10 +49,15 @@ t('流式 chunk 不进白名单（高频，会撑爆表）', () => {
   assert.ok(!DAO.includes("'agent_stream_chunk'"), 'agent_stream_chunk 不应落盘');
 });
 
-t('单条负载有上限且截断后仍是合法 JSON', () => {
+t('超长负载切片落盘，不截断内容', () => {
+  // 约定变更（2026-12-04）：以前是「截断到 20 万字符」，实测 task_completed 单条
+  // 937KB，截断会把 result/skillExecutions 切掉大半；且原实现只裁 payload.output
+  // （该字段根本不存在），上限等于没生效。现在改成切片：拆成 type#chunk<i> 多条
+  // 连续记录，getTaskTimeline 读回时按 _chunkIndex 拼回逐字节一致的完整 JSON。
   assert.ok(/MAX_PAYLOAD_CHARS/.test(DAO), '缺少负载上限常量');
-  assert.ok(/_truncated: true/.test(DAO), '截断时应标注 _truncated');
-  assert.ok(/_originalSize/.test(DAO), '截断时应保留原始长度');
+  assert.ok(/_chunkIndex/.test(DAO), '切片必须记录段序号');
+  assert.ok(/_chunkTotal/.test(DAO), '切片必须记录总段数');
+  // 往返正确性由 test/timeline-chunking.test.mjs 用真库验证（逐字节比对）
 });
 
 t('写失败只 warn 不抛（时间线是附属能力）', () => {

@@ -637,10 +637,14 @@ export const useMainStore = defineStore('main', () => {
 
   // SSE 断线兜底：提交任务后轮询任务状态，完成后从 GET /api/tasks/:id 拉取 artifacts，
   // 确保聊天面板必现交付物（即使 task_completed 的 SSE 事件被丢也不会漏）。
-  // 轮询上限按「任务真实耗时」定：需求分析 + 三审 + 定向修复实测 8~20 分钟，
-  // 原来 240 次 × 2.5s = 10 分钟，长任务会在拿到 artifacts 之前就结束轮询，
-  // 结果就是「任务完成了但面板里没有交付物」。改为 480 次 = 20 分钟。
-  async function ensureTaskDeliverable(taskId: string, agentId: string, maxAttempts = 480) {
+  //
+  // 轮询上限必须覆盖「任务真实耗时 + 审核 + 定向修复」：
+  //   最初 240 次 × 2.5s = 10 分钟 → 长任务在拿到 artifacts 前就放弃；
+  //   后来 480 次 = 20 分钟 → 实测任务 45afdd3e 跑了 23 分钟（含两轮审核），
+  //   轮询在完成前 3 分钟退出，恰好和「SSE 大帧到不了」撞在一起，
+  //   表现就是任务在后台跑完了、面板里一点动静都没有。
+  // 现在给到 40 分钟（960 次），并在放弃时留下可见提示，不再无声退出。
+  async function ensureTaskDeliverable(taskId: string, agentId: string, maxAttempts = 960) {
     let artifactWait = 0
     for (let i = 0; i < maxAttempts; i++) {
       await new Promise((r) => setTimeout(r, 2500))
@@ -693,6 +697,20 @@ export const useMainStore = defineStore('main', () => {
         }
         break
       }
+    }
+    // 轮询用尽仍没拿到终态：必须留下可见提示（2026-12-04）
+    //
+    // 以前这里是静默 return —— 用户只知道「等了很久没动静」，不知道是任务还在跑
+    // 还是前端放弃了。留下一条提示，至少能引导去任务列表看真实状态。
+    if (!messages.value.some((m) => m.id === `task-output-${taskId}`)) {
+      console.warn(`[EnsureDeliverable] 轮询上限用尽，任务 ${taskId} 仍无终态`)
+      messages.value.push({
+        id: `task-pending-${taskId}`,
+        role: 'system',
+        type: 'system',
+        content: `任务 ${taskId} 耗时超过前端等待上限，尚未收到完成事件。可到「任务」页查看最新状态，或刷新页面重新加载。`,
+        timestamp: new Date().toISOString(),
+      })
     }
   }
 
@@ -1153,6 +1171,16 @@ export const useMainStore = defineStore('main', () => {
       }
     } catch (error: any) {
       console.error('[Store] createTask error:', error)
+      // 意图待确认必须先判，再判任务锁冲突（2026-12-04 修）
+      //
+      // 上面抛出的 INTENT_CONFIRM_REQUIRED 自带 status=409，
+      // 原来的「409 一律改写成 TASK_CONFLICT」把它吃掉了 ——
+      // DashboardView 里 `err.code === 'INTENT_CONFIRM_REQUIRED'` 的候选弹窗分支
+      // 永远不执行，用户看到的是「同一用户同一时间只能执行一个任务」这种误导文案，
+      // 输入与附件还被清空。这里先把意图确认原样抛出。
+      if (error?.code === 'INTENT_CONFIRM_REQUIRED') {
+        throw error
+      }
       // 如果是后端返回的 409 冲突错误，抛出自定义错误供调用方处理
       if (error?.status === 409 || error?.code === 'TASK_CONFLICT') {
         const errMsg = error?.error || error?.message || '同一用户同一时间只能执行一个任务'
@@ -1256,8 +1284,9 @@ export const useMainStore = defineStore('main', () => {
     }
 
     eventSource.onmessage = (e) => {
+      let data: any = null
       try {
-        const data = JSON.parse(e.data)
+        data = JSON.parse(e.data)
         // agent_stream_chunk 流式块太多，只输出到控制台作为日志，不刷屏
         if (data.type !== 'agent_stream_chunk') {
           console.log('[SSE] Received event:', data.type, data, 'lastEventId=', e.lastEventId)
@@ -1265,6 +1294,19 @@ export const useMainStore = defineStore('main', () => {
         handleRealtimeEvent(data)
       } catch (err) {
         console.error('[SSE] Parse error:', err)
+        // 单条事件处理失败不能静默丢弃（2026-12-04）
+        //
+        // 以前这里只打一条 console.error 就结束：任务完成事件一旦在这一步抛错，
+        // 界面上不会有任何提示，用户看到的就是「跑完了但一点动静都没有」
+        // （实测任务 45afdd3e：后端 [SSE-WRITE] MATCH ✅ 写成功、DB 里结果和
+        //  3 个交付物齐全，前端却没有任何完成信息）。
+        // 收尾事件必须留下可见痕迹，并按任务 id 主动兜底拉一次交付物。
+        if (data && (data.type === 'task_completed' || data.type === 'task_review_passed')) {
+          const fallbackId = data.task?.id || data.taskId
+          if (fallbackId) {
+            ensureTaskDeliverable(fallbackId, data.agentId || data.task?.agent || 'test-case-generator').catch(() => {})
+          }
+        }
       }
     }
 
@@ -2032,20 +2074,27 @@ export const useMainStore = defineStore('main', () => {
         // 2026-11-17 三态化：passed / passed_with_notes
         // passed_with_notes = 门禁客观达标、无 blocker，但审核有改进建议；
         // 交付物可用性与 passed 相同，界面必须写「已交付·附建议」而不是含糊的「通过」。
+        //
+        // 2026-12-04 补第三态：inconclusive = 三个审核员全部失败/超时，
+        // 交付物已放行但**未经质量审核**。后端不再把它广播成 passed，
+        // 这里也不能显示「审核通过」——否则「没审核」会被当成「审核过」。
         {
+          const inconclusive = data.reviewVerdict === 'inconclusive'
           const withNotes = data.reviewVerdict === 'passed_with_notes'
           const noteCount = Number(data.improvedSuggestions) || 0
-          message = withNotes
-            ? `AI 审核已交付（附 ${noteCount} 条改进建议）！评分：${data.reviewResults?.map((r: any) => r.score).join(', ') || ''}`
-            : `AI审核通过！评分：${data.reviewResults?.map((r: any) => r.score).join(', ') || ''}`
-          status = withNotes ? 'warning' : 'success'
+          message = inconclusive
+            ? `交付物已生成，但审核未执行（审核服务异常）。评分：${data.reviewResults?.map((r: any) => r.score).join(', ') || '无'}`
+            : withNotes
+              ? `AI 审核已交付（附 ${noteCount} 条改进建议）！评分：${data.reviewResults?.map((r: any) => r.score).join(', ') || ''}`
+              : `AI审核通过！评分：${data.reviewResults?.map((r: any) => r.score).join(', ') || ''}`
+          status = inconclusive ? 'warning' : (withNotes ? 'warning' : 'success')
           if (data.taskId) {
             const idx = tasks.value.findIndex(t => t.id === data.taskId)
             if (idx >= 0) {
               const task = tasks.value[idx]!
               task.reviewResults = data.reviewResults
-              task.reviewPassed = true
-              task.reviewVerdict = withNotes ? 'passed_with_notes' : 'passed'
+              task.reviewPassed = !inconclusive
+              task.reviewVerdict = inconclusive ? 'inconclusive' : (withNotes ? 'passed_with_notes' : 'passed')
               task.reviewSummary = data.reviewSummary || null
               task.reviewing = false
               // 如果有 artifacts，同步到任务对象
