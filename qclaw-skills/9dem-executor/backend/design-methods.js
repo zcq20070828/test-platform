@@ -474,22 +474,38 @@ function genBoundary(input) {
     if (info.type === 'number' || info.type === 'integer') {
       // 没有范围就没有边界点，硬造 min-1/max+1 就是编造取值域
       if (!info.hasNumericBounds) continue;
+      // 边界层级必须按**取值本身**判，不能按标签判（2026-12-04 修）。
+      //
+      // 定长/单点区间（min==max，如固定长度编码）时标签会自相矛盾：
+      // min+1 与 max+1 落到同一个值，一个标正常、一个标异常，
+      // 生成两条「同一输入相反预期」的用例。实测任务 13be1250 的
+      // DC-022/DC-023 正是这么被判冲突的，而且是系统自己生成的，
+      // 模型与外科式修复都改不动。
+      const layerOf = (v) => {
+        if (v < info.min || v > info.max) return '异常';
+        if (v === info.min || v === info.max) return '边界';
+        return '正常';
+      };
       const points = [
-        { v: info.min - 1, tag: 'min-1', layer: '异常' },
-        { v: info.min, tag: 'min', layer: '边界' },
-        { v: info.min + 1, tag: 'min+1', layer: '正常' },
-        { v: Math.floor((info.min + info.max) / 2), tag: '内点', layer: '正常' },
-        { v: info.max - 1, tag: 'max-1', layer: '正常' },
-        { v: info.max, tag: 'max', layer: '边界' },
-        { v: info.max + 1, tag: 'max+1', layer: '异常' },
+        { v: info.min - 1, tag: 'min-1' },
+        { v: info.min, tag: 'min' },
+        { v: info.min + 1, tag: 'min+1' },
+        { v: Math.floor((info.min + info.max) / 2), tag: '内点' },
+        { v: info.max - 1, tag: 'max-1' },
+        { v: info.max, tag: 'max' },
+        { v: info.max + 1, tag: 'max+1' },
       ];
       if (info.type === 'integer') points.forEach((p) => { p.v = Math.round(p.v); });
+      const seenV = new Set();
       for (const p of points) {
+        if (seenV.has(p.v)) continue;   // 同值只留一条，杜绝相反预期
+        seenV.add(p.v);
+        const layer = layerOf(p.v);
         cases.push(makeCase('boundary', {
           name: `边界值-${field}-${p.tag}(${p.v})`,
-          layer: p.layer,
+          layer,
           input: `${field}=${p.v}`,
-          expected: p.layer === '异常'
+          expected: layer === '异常'
             ? '拒绝越界值并返回参数错误，不产生脏数据'
             : '按边界规则正确处理，结果与需求一致',
           priority: p.tag === 'min' || p.tag === 'max' ? '高' : '中',
@@ -501,20 +517,31 @@ function genBoundary(input) {
       // 过去 maxLength 兜底 255，会生成 maxLength=255/maxLength+1=256 这类
       // 需求里根本不存在的边界值，等于把行业默认值写进交付物。
       if (!info.hasLengthBounds) continue;
+      // 与数值型同一修法：定长字段（min==max，如手机号 11 位、MD5 32 位）
+      // 按标签判层级会让同一长度出现「正常/异常」两种预期（2026-12-04）。
+      const layerOfLen = (n) => {
+        if (n < info.minLength || n > info.maxLength) return '异常';
+        if (n === info.minLength || n === info.maxLength) return '边界';
+        return '正常';
+      };
       const points = [
-        { n: info.minLength - 1, tag: 'minLength-1', layer: '异常' },
-        { n: info.minLength, tag: 'minLength', layer: '边界' },
-        { n: info.minLength + 1, tag: 'minLength+1', layer: '正常' },
-        { n: info.maxLength - 1, tag: 'maxLength-1', layer: '正常' },
-        { n: info.maxLength, tag: 'maxLength', layer: '边界' },
-        { n: info.maxLength + 1, tag: 'maxLength+1', layer: '异常' },
+        { n: info.minLength - 1, tag: 'minLength-1' },
+        { n: info.minLength, tag: 'minLength' },
+        { n: info.minLength + 1, tag: 'minLength+1' },
+        { n: info.maxLength - 1, tag: 'maxLength-1' },
+        { n: info.maxLength, tag: 'maxLength' },
+        { n: info.maxLength + 1, tag: 'maxLength+1' },
       ].filter((p) => p.n >= 0);
+      const seenN = new Set();
       for (const p of points) {
+        if (seenN.has(p.n)) continue;   // 同长度只留一条
+        seenN.add(p.n);
+        const layer = layerOfLen(p.n);
         cases.push(makeCase('boundary', {
           name: `边界值-${field}-${p.tag}(${p.n}字符)`,
-          layer: p.layer,
+          layer,
           input: `${field}="${'A'.repeat(Math.min(p.n, 600))}"`,
-          expected: p.layer === '异常'
+          expected: layer === '异常'
             ? '拒绝超长/过短输入并给出明确提示'
             : '按长度边界规则正常处理',
           priority: '中',
