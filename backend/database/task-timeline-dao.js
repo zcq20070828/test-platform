@@ -18,6 +18,11 @@ import { query } from './db.js';
 /** 需要落盘的事件类型（任务级过程信息，刷新后要能复原的那部分） */
 export const RECORD_EVENT_TYPES = new Set([
   'task_started',
+  // 阶段进度（2026-12-08）：前端现在会把「正在分析任务 / 正在加载 Skills /
+  // 已按审核意见局部改写」这类可读文案写进面板。既然实时能看到，
+  // 刷新后也必须能复原，否则「实时有、刷新没」会让用户以为信息丢了。
+  // 只落有 message 的（appendTimelineEvent 的调用点在 broadcast 里统一过滤高频 chunk）。
+  'task_progress',
   'agent_started',
   'agent_completed',
   'agent_rejected',

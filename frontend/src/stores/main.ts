@@ -121,6 +121,7 @@ function getExtension(lang: string): string {
 import { defineStore } from 'pinia'
 import { summarizeReviewOutput, describeToolCall, summarizeToolResult, skillLabel, summarizeTaskOutput } from '@/utils/tool-summary'
 import { formatFailure } from '@/utils/failure-message'
+import { parseServerTime } from '@/utils/time'
 import { ref, computed, nextTick, watch } from 'vue'
 import type { Agent, Task, ChatMessage, KnowledgeDoc } from '@/types'
 import { agentApi, taskApi, knowledgeApi, getAuthHeaders } from '@/api'
@@ -730,6 +731,30 @@ export const useMainStore = defineStore('main', () => {
     const base = { timestamp: ts, role: 'assistant' as const, type: 'agent' as const }
 
     switch (evt?.type) {
+      /**
+       * 阶段事件的重放（2026-12-08）
+       *
+       * task_started / task_progress 现在实时会写进面板，但重放时原来没有对应
+       * 分支 → 刷新后这两类消息全部消失，用户看到「实时有、刷新没」，
+       * 会以为系统丢信息。这里保持与 handleRealtimeEvent 同一口径。
+       */
+      case 'task_started':
+        return {
+          ...base,
+          id: `tl-task-started-${evt.seq}`,
+          type: 'system' as const,
+          content: `▶ 任务开始执行${p.agentName ? `（${p.agentName}）` : ''}`,
+        }
+      case 'task_progress': {
+        const text = String(p.message || '').trim()
+        if (!text) return null
+        return {
+          ...base,
+          id: `tl-task-progress-${evt.seq}`,
+          type: 'system' as const,
+          content: text,
+        }
+      }
       case 'reviewer_started': {
         const attemptNo = Number(p.attempt ?? 0) + 1
         const roundTag = attemptNo > 1 ? `（第 ${attemptNo} 轮）` : ''
@@ -898,9 +923,21 @@ export const useMainStore = defineStore('main', () => {
    */
   function insertMessagesByTime(incoming: ChatMessage[]) {
     if (!incoming || !incoming.length) return
+    /**
+     * 排序时间必须走 parseServerTime，不能直接 new Date()（2026-12-08）
+     *
+     * 消息时间戳有两种来源：
+     *   · 实时事件：后端广播补的 ISO（带 Z）—— new Date 能正确解析；
+     *   · 历史重放：timeline 的 createdAt 是 MySQL wall-clock
+     *     `2026-12-08 09:49:10`（北京时区、无时区标记）——
+     *     new Date 会按**浏览器本地时区**解释，在 UTC 机器上整体偏 8 小时。
+     * 混在一起排序时，历史消息会被排到实时消息的错误位置，
+     * 表现就是「刚刷新完，旧消息插到了最新的上面」。
+     * parseServerTime 对这种无时区串显式补 +08:00，是项目里已有的正确口径。
+     */
     const toTime = (m: any) => {
-      const t = m?.timestamp ? new Date(m.timestamp).getTime() : NaN
-      return Number.isFinite(t) ? t : NaN
+      const d = parseServerTime(m?.timestamp)
+      return d ? d.getTime() : NaN
     }
     for (const msg of incoming) {
       const t = toTime(msg)
@@ -1327,6 +1364,20 @@ export const useMainStore = defineStore('main', () => {
   // 处理实时事件
   function handleRealtimeEvent(data: any) {
     const timestamp = new Date().toISOString()
+    /**
+     * 消息时间戳必须用**事件真实发生时间**，不是前端收到的时间（2026-12-08）
+     *
+     * 原来 25 个分支全部写 `timestamp: new Date().toISOString()`，即「浏览器解析
+     * 这条 SSE 帧的时刻」。这在三种情况下会明显错位：
+     *   ① 长任务里事件在浏览器主线程排队（流式 chunk 刷屏时），队列解压后
+     *      一批消息的时间戳会挤在同一秒；
+     *   ② 断线重连时后端按 Last-Event-ID 重放历史事件，全部显示成「刚刚」；
+     *   ③ 打开历史任务重放时间线，实时消息时间与重放消息时间口径不一致，
+     *      排序就会错乱（insertMessagesByTime 依据这个字段）。
+     * 后端每条事件都带 `timestamp`（broadcast 时打的 ISO），优先用它；
+     * 没有则退回 data.createdAt，最后才用接收时间。
+     */
+    const eventTime = data?.timestamp || data?.createdAt || timestamp
     let message = ''
     let status: RealtimeEvent['status'] = 'info'
 
@@ -1452,7 +1503,7 @@ export const useMainStore = defineStore('main', () => {
         role: 'assistant',
         type: 'system',
         content,
-        timestamp: new Date().toISOString(),
+        timestamp: eventTime,
         artifacts,
         workflowId: data.workflowId,
       }
@@ -1504,7 +1555,7 @@ export const useMainStore = defineStore('main', () => {
         role: 'assistant',
         type: 'system',
         content,
-        timestamp: new Date().toISOString(),
+        timestamp: eventTime,
         artifacts,
         workflowId: data.workflowId,
       })
@@ -1565,7 +1616,7 @@ export const useMainStore = defineStore('main', () => {
               role: 'assistant',
               type: 'agent',
               content: data.fullContent || '',
-              timestamp: new Date().toISOString(),
+              timestamp: eventTime,
               agentId: data.agentId,
               thinking: [],
               isStreaming: false,
@@ -1601,7 +1652,7 @@ export const useMainStore = defineStore('main', () => {
           type: 'agent',
           agentName: '用例质量门禁',
           content: `${message}${data.summary ? `\n\n${data.summary}` : ''}`,
-          timestamp: new Date().toISOString(),
+          timestamp: eventTime,
         })
         realtimeCaseQuality.value = data
         break
@@ -1618,7 +1669,7 @@ export const useMainStore = defineStore('main', () => {
           type: 'agent',
           agentName: '用例质量门禁',
           content: message,
-          timestamp: new Date().toISOString(),
+          timestamp: eventTime,
         })
         break
 
@@ -1632,7 +1683,7 @@ export const useMainStore = defineStore('main', () => {
           type: 'agent',
           agentName: '交付物质量检查',
           content: `${message}${Array.isArray(data.issues) && data.issues.length ? `\n\n问题：${data.issues.join('；')}` : ''}`,
-          timestamp: new Date().toISOString(),
+          timestamp: eventTime,
         })
         break
 
@@ -1646,7 +1697,7 @@ export const useMainStore = defineStore('main', () => {
           type: 'agent',
           agentName: 'AI质量审核',
           content: message,
-          timestamp: new Date().toISOString(),
+          timestamp: eventTime,
         })
         break
 
@@ -1665,7 +1716,7 @@ export const useMainStore = defineStore('main', () => {
               type: 'agent',
               agentName: `${skillLabel(skillId)} · 执行结果`,
               content: summaryText,
-              timestamp: new Date().toISOString(),
+              timestamp: eventTime,
             })
           }
         }
@@ -1686,17 +1737,37 @@ export const useMainStore = defineStore('main', () => {
           role: 'system',
           type: 'system',
           content: `智能体 [${data.agentId || '未知'}] 拒绝执行：${data.reason || data.message || '输入物不足'}\n${data.description ? `\n补充建议：${data.description}` : ''}\n\n请在下方输入补充信息后重新提交。`,
-          timestamp: new Date().toISOString(),
+          timestamp: eventTime,
         })
         break
 
-      case 'task_started':
+      /**
+       * 任务开始 / 进行中必须写进面板（2026-12-08）
+       *
+       * 这两个分支原来只给局部变量 message 赋值，而 message 的唯一消费方是
+       * realtimeLogs —— 那个数组在整个前端**没有任何组件渲染**（grep 零命中）。
+       * 结果：后端明明发了「正在分析任务」「正在加载专业Skills」「已按审核意见
+       * 局部改写，N 条用例」，Dashboard 面板上一条都看不到。
+       * 用户点的任务从创建到出结果之间界面完全静止，只能靠流式文本判断——
+       * 这就是「实时信息输出有问题」的主要体感来源。
+       *
+       * 现在写入面板，并用 eventMsgId 保证同一次事件不会因 id 撞车而丢更新。
+       */
+      case 'task_started': {
         message = `任务开始执行: ${data.taskId}`
         status = 'info'
+        writeMsg({
+          id: eventMsgId('task-started', data.taskId),
+          role: 'assistant',
+          type: 'system',
+          content: `▶ 任务开始执行${data.agentName ? `（${data.agentName}）` : ''}`,
+          timestamp: data.timestamp || timestamp,
+        })
         break
+      }
 
-      case 'task_progress':
-        message = `进度更新: ${data.message || data.taskId} (${data.progress || 0}%)`
+      case 'task_progress': {
+        message = `进度更新: ${data.message || data.taskId}`
         status = 'info'
         // 更新任务列表中的进度
         if (data.taskId) {
@@ -1706,7 +1777,19 @@ export const useMainStore = defineStore('main', () => {
             task.progress = data.progress
           }
         }
+        // 有可读文案就写进面板；纯进度百分比（如 chunk 计数）不刷屏
+        const progressText = String(data.message || '').trim()
+        if (progressText) {
+          writeMsg({
+            id: eventMsgId('task-progress', data.taskId),
+            role: 'assistant',
+            type: 'system',
+            content: progressText,
+            timestamp: data.timestamp || timestamp,
+          })
+        }
         break
+      }
 
       /**
        * 本机运行状态（2026-12-01）
@@ -1743,7 +1826,7 @@ export const useMainStore = defineStore('main', () => {
             content: data.status === 'queued'
               ? `任务已提交到本机，等待 Runner 领取（运行 ${data.runId}）。`
               : `执行中断：${data.message || '本机未在租约时间内续租'}。可在「本机运行」重新发起。`,
-            timestamp: new Date().toISOString(),
+            timestamp: eventTime,
           })
         }
         break
@@ -1770,7 +1853,7 @@ export const useMainStore = defineStore('main', () => {
             type: 'agent',
             agentName: data.reviewerName || data.reviewerId,
             content: message,
-            timestamp: new Date().toISOString(),
+            timestamp: eventTime,
           })
         }
         break
@@ -1791,7 +1874,7 @@ export const useMainStore = defineStore('main', () => {
             type: 'agent',
             agentName: data.reviewerName || data.reviewerId,
             content: hbContent,
-            timestamp: new Date().toISOString(),
+            timestamp: eventTime,
             isStreaming: true,
           })
         }
@@ -1812,7 +1895,7 @@ export const useMainStore = defineStore('main', () => {
             type: 'agent',
             agentName: '用例质量门禁',
             content: pContent,
-            timestamp: new Date().toISOString(),
+            timestamp: eventTime,
             isStreaming: true,
           })
         }
@@ -1964,7 +2047,7 @@ export const useMainStore = defineStore('main', () => {
               role: 'assistant',
               type: 'agent',
               content: `${completionHeader}\n\n${summarizeTaskOutput(taskOutput)}${artifactMsgs}`,
-              timestamp: new Date().toISOString(),
+              timestamp: eventTime,
               agentId: taskData.agentId || taskData.agent,
               artifacts: taskArtifacts.length > 0 ? taskArtifacts : undefined,
             });
@@ -1983,7 +2066,7 @@ export const useMainStore = defineStore('main', () => {
           role: 'system',
           type: 'system',
           content: `任务 ${data.taskId} 审核未通过：${exhaustedReason}\n\n请检查输入内容是否充分或调整需求后重新提交。`,
-          timestamp: new Date().toISOString(),
+          timestamp: eventTime,
         })
         if (data.taskId) {
           const idx = tasks.value.findIndex(t => t.id === data.taskId)
@@ -2011,7 +2094,7 @@ export const useMainStore = defineStore('main', () => {
               role: 'assistant',
               type: 'agent',
  content: ` AI 审核未通过,但已保留生成的脚本交付物(${exhaustedArtifacts.length}个): ${exhaustedArtifacts.map((a: any) => a.name || a.title || 'unnamed').join(', ')}`,
-              timestamp: new Date().toISOString(),
+              timestamp: eventTime,
               artifacts: exhaustedArtifacts,
             })
           }
@@ -2037,7 +2120,7 @@ export const useMainStore = defineStore('main', () => {
             role: 'system',
             type: 'system',
             content: `${message}${scoresText ? `\n\n本轮评分：${scoresText}` : ''}${data.reason ? `\n原因：${data.reason}` : ''}`,
-            timestamp: new Date().toISOString(),
+            timestamp: eventTime,
           })
           if (data.taskId) {
             const idx = tasks.value.findIndex(t => t.id === data.taskId)
@@ -2059,7 +2142,7 @@ export const useMainStore = defineStore('main', () => {
           type: 'agent',
           agentName: 'AI质量审核',
           content: message,
-          timestamp: new Date().toISOString(),
+          timestamp: eventTime,
         })
         if (data.taskId) {
           const idx = tasks.value.findIndex(t => t.id === data.taskId)
@@ -2120,7 +2203,7 @@ export const useMainStore = defineStore('main', () => {
                 role: 'assistant',
                 type: 'agent',
                 content: `${message}${artifactMsgs}`,
-                timestamp: new Date().toISOString(),
+                timestamp: eventTime,
                 agentId: data.agentId,
                 artifacts: taskArtifacts,
               })
@@ -2142,7 +2225,7 @@ export const useMainStore = defineStore('main', () => {
             role: 'system',
             type: 'system',
             content: `${message}${data.feedback ? `\n\n本轮需修正：\n${String(data.feedback).slice(0, 1500)}` : ''}`,
-            timestamp: new Date().toISOString(),
+            timestamp: eventTime,
           })
           if (data.taskId) {
             const idx = tasks.value.findIndex(t => t.id === data.taskId)
@@ -2162,7 +2245,7 @@ export const useMainStore = defineStore('main', () => {
           role: 'system',
           type: 'system',
           content: formatFailure(data.failure, data.error || data.message),
-          timestamp: new Date().toISOString(),
+          timestamp: eventTime,
         })
         if (data.task) {
           const idx = tasks.value.findIndex(t => t.id === data.task.id)
@@ -2175,20 +2258,60 @@ export const useMainStore = defineStore('main', () => {
         }
         break
 
-      case 'workflow_started':
- message = ` 工作流启动: ${data.workflowId}`
+      /**
+       * 工作流阶段事件同样要进面板（2026-12-08）
+       *
+       * 与 task_started/task_progress 同一问题：只给局部 message 赋值，
+       * 而 message 唯一的消费方 realtimeLogs 没有 UI 渲染。
+       * 工作流跑起来后用户同样看不到「启动 → 阶段 → 步骤」的推进。
+       */
+      case 'workflow_started': {
+        message = `工作流启动: ${data.workflowId}`
         status = 'info'
+        writeMsg({
+          id: eventMsgId('wf-started', data.workflowId),
+          role: 'assistant',
+          type: 'system',
+          content: `▶ 工作流启动${data.workflowId ? `：${data.workflowId}` : ''}`,
+          timestamp: eventTime,
+          workflowId: data.workflowId,
+        })
         break
+      }
 
-      case 'workflow_phase':
- message = ` 工作流阶段: ${data.phase || data.phaseName}`
+      case 'workflow_phase': {
+        const phaseName = data.phase || data.phaseName || ''
+        message = `工作流阶段: ${phaseName}`
         status = 'info'
+        if (phaseName) {
+          writeMsg({
+            id: eventMsgId('wf-phase', data.workflowId),
+            role: 'assistant',
+            type: 'system',
+            content: `阶段：${phaseName}`,
+            timestamp: eventTime,
+            workflowId: data.workflowId,
+          })
+        }
         break
+      }
 
-      case 'workflow_step':
- message = ` 工作流步骤: ${data.stepName || data.step}`
+      case 'workflow_step': {
+        const stepName = data.stepName || data.step || ''
+        message = `工作流步骤: ${stepName}`
         status = 'info'
+        if (stepName) {
+          writeMsg({
+            id: eventMsgId('wf-step', data.workflowId),
+            role: 'assistant',
+            type: 'system',
+            content: `步骤：${stepName}`,
+            timestamp: eventTime,
+            workflowId: data.workflowId,
+          })
+        }
         break
+      }
 
       case 'workflow_completed':
         {
@@ -2242,7 +2365,7 @@ export const useMainStore = defineStore('main', () => {
             role: 'assistant',
             type: 'system',
  content: ` 工作流执行完成\n\n**任务ID**: ${data.workflowId}\n**状态**: 已完成\n**完成时间**: ${new Date().toLocaleString()}`,
-            timestamp: new Date().toISOString(),
+            timestamp: eventTime,
             workflowId: data.workflowId
           })
           break
@@ -2271,7 +2394,7 @@ export const useMainStore = defineStore('main', () => {
             role: 'assistant',
             type: 'system',
  content: ` 工作流执行失败\n\n**任务ID**: ${data.workflowId}\n**错误**: ${data.error || '未知错误'}`,
-            timestamp: new Date().toISOString(),
+            timestamp: eventTime,
             workflowId: data.workflowId
           })
           break
@@ -2438,7 +2561,7 @@ export const useMainStore = defineStore('main', () => {
             role: 'assistant',
             type: 'agent',
             content: '',
-            timestamp: new Date().toISOString(),
+            timestamp: eventTime,
             agentName: data.agentName || (data.agentId ? (data.agentId.replace('test-', '').replace(/-/g, ' ')) : '智能体'),
             agentIcon: getAgentEmoji(data.agentId || 'unknown'),
             agentId: data.agentId,
@@ -2488,7 +2611,7 @@ export const useMainStore = defineStore('main', () => {
                   id: `tool-${Date.now()}`,
                   type: 'tool_call',
                   content: displayArgs,
-                  timestamp: new Date().toISOString(),
+                  timestamp: eventTime,
                   toolName
                 })
               }

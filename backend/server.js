@@ -11340,6 +11340,18 @@ function broadcast(message) {
   if (message.task) {
     message = { ...message, task: toBroadcastTask(message.task) };
   }
+  /**
+   * 统一补事件时间戳（2026-12-08）
+   *
+   * 前端原来给消息时间戳用「浏览器收到这条帧的时刻」，在流式 chunk 刷屏导致
+   * 主线程排队、断线重连重放、历史时间线重放这三种情况下都会错位；
+   * 而时间戳又是 insertMessagesByTime 的排序依据，错位会让消息顺序也乱。
+   * 只有 53 处调用点手动写了 timestamp，其余事件前端拿不到真实时间。
+   * 这里在广播出口统一兜底：调用方已写的不覆盖。
+   */
+  if (!message.timestamp) {
+    message = { ...message, timestamp: new Date().toISOString() };
+  }
   // 任意文档完成向量化后:① 立即把 docId 加入缓存(列表秒级反映「已解析」)；② 后台刷新缓存保持一致
   if (message && message.type === 'kb_vectorized') {
     if (message.docId) vectorizedIds.add(message.docId);

@@ -52,7 +52,35 @@ function loadInserter() {
     .replace(/\(m: any\)/g, '(m)')
     .replace(/ as any/g, '');
   const bucket = { value: [] };
-  const fn = new Function('messages', `${src}; return insertMessagesByTime;`)(bucket);
+  /**
+   * 必须把 parseServerTime 注进去（2026-12-08）
+   *
+   * insertMessagesByTime 现在用 parseServerTime 解析时间戳而不是裸 new Date()：
+   * 历史重放的 createdAt 是 MySQL 北京墙钟（无时区），裸 new Date 在 UTC 机器上
+   * 会整体偏 8 小时，把旧消息排到最新消息上面。
+   * new Function 的作用域是隔离的，store 里的 import 不会带进来，
+   * 这里按与 src/utils/time.ts 相同的口径注入一个等价实现。
+   */
+  const parseServerTime = (input) => {
+    if (input == null || input === '') return null
+    if (input instanceof Date) return Number.isNaN(input.getTime()) ? null : input
+    const text = String(input).trim()
+    if (!text) return null
+    if (/^\d{10}$/.test(text)) return new Date(Number(text) * 1000)
+    if (/^\d{13}$/.test(text)) return new Date(Number(text))
+    if (/\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$/.test(text)) {
+      const d = new Date(text)
+      return Number.isNaN(d.getTime()) ? null : d
+    }
+    const naive = text.match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?)$/)
+    if (naive) {
+      const d = new Date(`${naive[1]}T${naive[2]}+08:00`)
+      return Number.isNaN(d.getTime()) ? null : d
+    }
+    const d = new Date(text)
+    return Number.isNaN(d.getTime()) ? null : d
+  }
+  const fn = new Function('messages', 'parseServerTime', `${src}; return insertMessagesByTime;`)(bucket, parseServerTime);
   return { insert: fn, bucket };
 }
 
