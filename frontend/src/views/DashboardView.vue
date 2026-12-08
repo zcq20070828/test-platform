@@ -513,7 +513,29 @@ async function handleSendTask(files?: AttachmentFile[], inputOverride?: string) 
     taskInput.value = ''
     try {
       const res = await taskApi.sendChat(taskId, taskInputValue, chatFiles)
-      if (!res.success) ElMessage.error(res.error || '对话发送失败')
+      if (!res.success) {
+        /**
+         * 409 必须说清「为什么发不出去、该怎么办」（2026-12-08）
+         *
+         * 实测 5ae639b9：任务 09:49 就 completed 了，但用户锁在内存侧还没释放，
+         * 09:50 的「继续对话」被后端 409 拒绝。原来这里只弹一句
+         * 「对话发送失败」，几秒后消失，界面上看起来就是「停住不动」——
+         * 用户分不清是上一个任务还在收尾、还是系统坏了。
+         */
+        const code = (res as any).code
+        if (code === 'TASK_CONFLICT' || code === 'CHAT_BUSY') {
+          ElMessage.warning({
+            message: code === 'CHAT_BUSY'
+              ? '该任务的上一轮对话还在进行，请等它结束再发送'
+              : '上一个任务还在收尾（审核/落盘），请等 10~20 秒再发送，或先到「任务」页确认它已完成',
+            duration: 8000,
+          })
+          // 把刚发的消息放回输入框，避免重打
+          taskInput.value = chatDisplay
+        } else {
+          ElMessage.error(res.error || '对话发送失败')
+        }
+      }
       // 后端可能只返回变更计划而不执行——那种情况下会通过 SSE 推来
       // chat_message(type=change_plan) 卡片，用户确认后才真正执行。
       // 接口本身无法预知（要不要规划在异步里判定），所以这里不做提示，
