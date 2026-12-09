@@ -176,3 +176,27 @@ test('用例生成提示词补充三类约束（成功码/接口路径/占位输
   assert.match(block, /接口路径只能取自原文的「接口地址」/, '缺少接口路径约束');
   assert.match(block, /禁止 AAAA…、abcdefghij…/, '缺少占位输入约束');
 });
+
+test('9dem 边界/等价类生成器不再用 AAAA 占位（长度保持不变）', () => {
+  const dm = require(path.join(ROOT, 'qclaw-skills', '9dem-executor', 'backend', 'design-methods.js'));
+  const spec = {
+    inputSpec: {
+      clientId: { type: 'string', minLength: 6, maxLength: 32 },
+      sign: { type: 'string', minLength: 32, maxLength: 32 },
+    },
+  };
+  const eq = dm.genEquivalence(spec);
+  const bd = dm.genBoundary(spec);
+  const cases = [...(eq.cases || []), ...(bd.cases || [])];
+  assert.ok(cases.length > 0, '生成器没有产出用例');
+  for (const c of cases) {
+    assert.equal(/A{4,}/.test(String(c.input || '')), false, `仍是 AAAA 占位：${c.name} / ${c.input}`);
+  }
+  // 长度必须保住（边界用例的判据）
+  const lenCase = cases.find((c) => /32字符/.test(String(c.name)) && /sign/.test(String(c.name)));
+  if (lenCase) {
+    const m = String(lenCase.input).match(/sign="([^"]*)"/);
+    assert.ok(m && m[1].length === 32, `长度没保住：${lenCase.input}`);
+    assert.match(m[1], /^[0-9a-f]+$/, `sign 应为十六进制样例：${m[1]}`);
+  }
+});
