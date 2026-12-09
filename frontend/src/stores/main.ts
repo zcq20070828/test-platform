@@ -2589,35 +2589,10 @@ export const useMainStore = defineStore('main', () => {
           const chunkType = data.chunkType || 'content'
           const chunkText = data.chunkText || data.content || ''
           if (chunkType === 'tool_call') {
-            // 工具调用前先落盘已缓冲的 thinking/content，保证顺序
-            flushStreamBuffer(target.id)
-            // 后端每个 delta 都会回传「截至当前的完整 arguments」；这里必须【替换】而不是追加，
-            // 否则一次 5KB 的工具调用会产生 MB 级文本（平方级增长），直接卡死渲染。
-            try {
-              const toolInfo = JSON.parse(chunkText)
-              if (!target.thinking) target.thinking = []
-              const toolName = toolInfo.name || toolInfo.tool || 'unknown'
-              // 工具调用参数转自然语言（2026-11-19）：原来直接把 JSON 参数摊开，
-              // 9dem_executor 的参数可达数 KB，用户看到一屏花括号。现在只列关键入参。
-              const rawArgs = typeof toolInfo.arguments === 'string'
-                ? toolInfo.arguments
-                : (toolInfo.arguments ?? toolInfo)
-              const displayArgs = describeToolCall(toolName, rawArgs)
-              const lastToolStep = [...target.thinking].reverse().find(s => s.type === 'tool_call' && s.toolName === toolName)
-              if (lastToolStep) {
-                lastToolStep.content = displayArgs
-              } else {
-                target.thinking.push({
-                  id: `tool-${Date.now()}`,
-                  type: 'tool_call',
-                  content: displayArgs,
-                  timestamp: eventTime,
-                  toolName
-                })
-              }
-            } catch {
-              scheduleStreamUpdate(target.id, 'content', chunkText, data.fullContent)
-            }
+            // 后端每个 delta 都会回传「截至当前的完整 arguments」。这里不能逐帧
+            // 解析渲染（实测 45 秒 2391 帧 / 19MB，主线程占满），只把最新快照
+            // 交给 150ms 缓冲，由 flushStreamBuffer 替换同名工具的最后一步。
+            scheduleStreamUpdate(target.id, 'tool_call', chunkText, undefined, eventTime)
           } else if (chunkType === 'thinking') {
             scheduleStreamUpdate(target.id, 'thinking', chunkText)
           } else {
@@ -2732,12 +2707,19 @@ export const useMainStore = defineStore('main', () => {
   // ==================== 流式更新节流 ====================
   // 后端按 token 推送 chunk；若每个 token 都触发 Vue 更新，长报告+思考过程会把主线程拖死
   // （实测 13KB 需求文档任务在流式 5-10 秒后页面无响应）。
-  // 这里把 thinking/content 合并到 150ms 一次刷新；tool_call 仍即时处理。
+  // 这里把 thinking/content/tool_call 统一合并到 150ms 一次刷新。
+  //
+  // tool_call 原来逐帧即时处理：后端每个参数 delta 都回传「截至当前的完整
+  // arguments」，实测任务 27f33982 45 秒发来 2391 个 tool_call 帧、单帧最大
+  // 16KB（合计 19MB）。每帧都要 JSON.parse + describeToolCall + 遍历 thinking
+  // 数组，主线程被占满，界面表现为「停在某一行不动、没有实时信息」。
+  // 现在只保留最新快照，随缓冲一起落盘（快照本来就是「替换」语义）。
   const STREAM_FLUSH_MS = 150
   const streamUpdateBuffers = new Map<string, {
     thinking: string
     content: string
     contentMode: 'full' | 'delta' | null
+    toolCall: { text: string; ts: string } | null
     timer: ReturnType<typeof setTimeout> | null
   }>()
 
@@ -2765,6 +2747,40 @@ export const useMainStore = defineStore('main', () => {
     }
   }
 
+  /**
+   * 应用一次工具调用快照（替换语义）
+   *
+   * chunkText 形如 {"name":"9dem_executor","arguments":"{...累计参数...}"}，
+   * 后端每个 delta 都会回传截至当前的完整参数，所以同名工具只更新最后一步，
+   * 不能再 push 新步骤，否则一次调用会生成几百个重复条目。
+   */
+  function applyToolCallChunk(target: any, chunkText: string, ts: string) {
+    try {
+      const toolInfo = JSON.parse(chunkText)
+      if (!target.thinking) target.thinking = []
+      const toolName = toolInfo.name || toolInfo.tool || 'unknown'
+      const rawArgs = typeof toolInfo.arguments === 'string'
+        ? toolInfo.arguments
+        : (toolInfo.arguments ?? toolInfo)
+      const displayArgs = describeToolCall(toolName, rawArgs)
+      const lastToolStep = [...target.thinking].reverse().find((s: any) => s.type === 'tool_call' && s.toolName === toolName)
+      if (lastToolStep) {
+        lastToolStep.content = displayArgs
+      } else {
+        target.thinking.push({
+          id: `tool-${Date.now()}`,
+          type: 'tool_call',
+          content: displayArgs,
+          timestamp: ts,
+          toolName
+        })
+      }
+    } catch {
+      // 参数不是合法 JSON（被截断的中间态）：先落到正文，等下一个完整快照覆盖
+      target.content = (target.content || '') + chunkText
+    }
+  }
+
   function flushStreamBuffer(key: string) {
     const buf = streamUpdateBuffers.get(key)
     if (!buf) return
@@ -2778,16 +2794,21 @@ export const useMainStore = defineStore('main', () => {
       if (buf.contentMode === 'full') target.content = buf.content
       else target.content = (target.content || '') + buf.content
     }
+    // 工具调用放最后：与原来「先 flush 思考/正文，再落工具步骤」的顺序一致
+    if (buf.toolCall) applyToolCallChunk(target, buf.toolCall.text, buf.toolCall.ts)
   }
 
-  function scheduleStreamUpdate(key: string, chunkType: string, chunkText: string, fullContent?: string) {
+  function scheduleStreamUpdate(key: string, chunkType: string, chunkText: string, fullContent?: string, ts?: string) {
     let buf = streamUpdateBuffers.get(key)
     if (!buf) {
-      buf = { thinking: '', content: '', contentMode: null, timer: null }
+      buf = { thinking: '', content: '', contentMode: null, toolCall: null, timer: null }
       streamUpdateBuffers.set(key, buf)
     }
     if (chunkType === 'thinking') {
       buf.thinking += chunkText
+    } else if (chunkType === 'tool_call') {
+      // 快照替换语义：只保留最新一次，避免重复解析与重复渲染
+      buf.toolCall = { text: chunkText, ts: ts || new Date().toISOString() }
     } else if (typeof fullContent === 'string') {
       buf.content = fullContent
       buf.contentMode = 'full'

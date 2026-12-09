@@ -18066,6 +18066,9 @@ async function callOpenClawAPI(agentId, taskInput, streamCallback, messagesOverr
     // clearInterval 从来不会执行 → 请求 abort 后心跳继续每 30 秒空转，
     // 实测同一个 reviewer-2 的 idle 从 14:06 一路涨到 24 分钟。
     let streamHeartbeatInterval = null;
+    // 流式合并缓冲的 flush 定时器，同样要提到函数作用域：abort/异常时
+    // catch 里必须能清掉它，否则任务结束后还会多空转一次 cb 调用。
+    let streamFlushTimer = null;
     // 空闲看门狗掐断的标记（2026-12-01）：AbortError 本身分不清「总超时」和
     // 「空闲掐断」，靠这个变量把意图传到 catch。
     let idleAbortReason = null;
@@ -18276,6 +18279,16 @@ async function callOpenClawAPI(agentId, taskInput, streamCallback, messagesOverr
         // 可全局覆盖。
         let lastChunkTime = Date.now();
         /**
+         * 静默期可见心跳（2026-12-09）
+         *
+         * 实测任务 27f33982：09:25:51 模型流静默，直到 20 分钟空闲看门狗才动作。
+         * 这段时间后端不发任何事件，前端就是「停在某一行不动」，用户无法区分
+         * 「模型在长考」和「已经死了」。这里每 2 分钟发一条 task_progress，
+         * 明确告知仍在处理、已静默多久。只在真正静默时发，不打扰正常流。
+         */
+        let lastSilenceNoticeMin = 0;
+        const agentInfo = AGENTS[agentId] || {};
+        /**
          * 重活智能体：流式静默预算放宽到 20 分钟（2026-12-04 补审核员）
          *
          * 实测任务 ba013b7e：交付物 19 万字，三个审核员全部触发
@@ -18296,6 +18309,19 @@ async function callOpenClawAPI(agentId, taskInput, streamCallback, messagesOverr
           : (STREAM_IDLE_HEAVY_AGENTS.has(agentId) ? 1200000 : 300000);
         streamHeartbeatInterval = setInterval(() => {
           const idle = Date.now() - lastChunkTime;
+          const idleMin = Math.floor(idle / 60000);
+          // 每 2 分钟（从第 2 分钟起）给前端一条可见的静默心跳
+          if (idleMin >= 2 && idleMin - lastSilenceNoticeMin >= 2) {
+            lastSilenceNoticeMin = idleMin;
+            cb({
+              type: 'task_progress',
+              agentId,
+              agentName: agentInfo.name || agentId,
+              message: `⏳ ${agentInfo.name || agentId} 仍在处理中：已 ${idleMin} 分钟没有新输出（连接正常，未超时）`,
+              stillRunning: true,
+              progress: 0,
+            });
+          }
           if (idle > streamIdleTimeoutMs) {
             console.warn(`[GatewayAPI] Stream idle timeout for ${agentId} (${idle}ms, 阈值 ${streamIdleTimeoutMs}ms)`);
             // 标记成「空闲掐断」而不是总超时：上层据此决定要不要重试
@@ -18308,7 +18334,54 @@ async function callOpenClawAPI(agentId, taskInput, streamCallback, messagesOverr
           }
         }, 30000); // 每 30 秒检查一次
 
-        const agentInfo = AGENTS[agentId] || {};
+        /**
+         * 流式块合并发送（2026-12-09）
+         *
+         * 原来每个 delta 都立刻 cb 一帧。实测任务 27f33982：45 秒内发出
+         * 7663 个 chunk 帧、共 19.45MB —— 其中 2391 个是 tool_call，每个都
+         * 携带「截至当前的完整参数」（p90 10KB / p99 16KB）。浏览器 EventSource
+         * 单线程解析这 19MB，同时为每个 tool_call 帧重渲染一个 16KB 的工具块，
+         * 主线程被占满，页面表现就是「停在某一行不动、没有实时信息」；
+         * 后端事件循环也被反复 JSON 序列化拖慢，下一个流的 agent_stream_start
+         * 晚了 29 秒才发出。
+         *
+         * 合并策略：thinking/content 按文本累积；tool_call 每个 index 只留最新
+         * 快照（前端本来就是「替换」语义）；每 AGENT_STREAM_FLUSH_MS（默认
+         * 150ms）最多发三帧。发送顺序固定 thinking → tool_call → content：
+         * 前端收到 tool_call 会先 flushStreamBuffer，保证思考落在工具调用之前。
+         */
+        const STREAM_FLUSH_MS = Number(process.env.AGENT_STREAM_FLUSH_MS) > 0
+          ? Number(process.env.AGENT_STREAM_FLUSH_MS)
+          : 150;
+        let pendingThinking = '';
+        let pendingContent = '';
+        const pendingToolSnapshots = new Map(); // idx -> 最新快照 JSON 串
+        const sentToolSnapshots = new Map();    // idx -> 上一次已发快照
+        const flushStreamChunks = () => {
+          if (streamFlushTimer) {
+            clearTimeout(streamFlushTimer);
+            streamFlushTimer = null;
+          }
+          const ts = () => new Date().toISOString();
+          if (pendingThinking) {
+            cb({ type: 'agent_stream_chunk', agentId, agentName: agentInfo.name || agentId, streamMsgId, chunkType: 'thinking', chunkText: pendingThinking, content: pendingThinking, timestamp: ts() });
+            pendingThinking = '';
+          }
+          for (const [toolIdx, snapshot] of pendingToolSnapshots) {
+            if (sentToolSnapshots.get(toolIdx) === snapshot) continue;
+            cb({ type: 'agent_stream_chunk', agentId, agentName: agentInfo.name || agentId, streamMsgId, chunkType: 'tool_call', chunkText: snapshot, content: snapshot, timestamp: ts() });
+            sentToolSnapshots.set(toolIdx, snapshot);
+          }
+          pendingToolSnapshots.clear();
+          if (pendingContent) {
+            cb({ type: 'agent_stream_chunk', agentId, agentName: agentInfo.name || agentId, streamMsgId, chunkType: 'content', chunkText: pendingContent, content: pendingContent, timestamp: ts() });
+            pendingContent = '';
+          }
+        };
+        const scheduleStreamFlush = () => {
+          if (streamFlushTimer) return;
+          streamFlushTimer = setTimeout(flushStreamChunks, STREAM_FLUSH_MS);
+        };
                 cb({ type: 'agent_stream_start', agentId, agentName: agentInfo.name || agentId, streamMsgId, timestamp: new Date().toISOString() });
 
         while (true) {
@@ -18337,7 +18410,8 @@ async function callOpenClawAPI(agentId, taskInput, streamCallback, messagesOverr
                 const thinkingText = delta.reasoning || delta.reasoning_content || null;
                 if (thinkingText) {
                   reasoningChars += String(thinkingText).length;
-                  cb({ type: 'agent_stream_chunk', agentId, agentName: agentInfo.name || agentId, streamMsgId, chunkType: 'thinking', chunkText: thinkingText, content: thinkingText, timestamp: new Date().toISOString() });
+                  pendingThinking += thinkingText;
+                  scheduleStreamFlush();
                 }
 
                 if (delta.tool_calls && delta.tool_calls.length > 0) {
@@ -18357,7 +18431,9 @@ async function callOpenClawAPI(agentId, taskInput, streamCallback, messagesOverr
                     const idx = tc.index != null ? tc.index : 0;
                     if (tc.function && (tc.function.name || tc.function.arguments)) {
                       const fullTc = currentToolCalls[idx];
-                      cb({ type: 'agent_stream_chunk', agentId, agentName: agentInfo.name || agentId, streamMsgId, chunkType: 'tool_call', chunkText: JSON.stringify({ name: fullTc.function.name, arguments: fullTc.function.arguments }), content: JSON.stringify(fullTc), timestamp: new Date().toISOString() });
+                      // 只登记最新快照，由 flushStreamChunks 按 150ms 合并发送
+                      pendingToolSnapshots.set(idx, JSON.stringify({ name: fullTc.function.name, arguments: fullTc.function.arguments }));
+                      scheduleStreamFlush();
                     }
                   }
                 }
@@ -18371,7 +18447,9 @@ async function callOpenClawAPI(agentId, taskInput, streamCallback, messagesOverr
                   // 表现就是「实时信息输出有问题、只显示一半、进度不刷新」。
                   // 前端 scheduleStreamUpdate 的 delta 分支本来就是增量拼接，
                   // agent_stream_end 还会用完整内容覆盖一次，所以增量完全够用。
-                  cb({ type: 'agent_stream_chunk', agentId, agentName: agentInfo.name || agentId, streamMsgId, chunkType: 'content', chunkText: delta.content, content: delta.content, timestamp: new Date().toISOString() });
+                  // 2026-12-09：正文同样进 150ms 合并缓冲，减少 EventSource 帧数。
+                  pendingContent += delta.content;
+                  scheduleStreamFlush();
                 }
               } catch (e) {
                 // 忽略解析错误
@@ -18379,6 +18457,10 @@ async function callOpenClawAPI(agentId, taskInput, streamCallback, messagesOverr
             }
           }
         }
+
+        // 收尾前必须把最后不足 150ms 的缓冲发出去，否则 agent_stream_end
+        // 虽然带着完整正文覆盖，思考/工具调用尾部会丢
+        flushStreamChunks();
 
         const endPayload = { type: 'agent_stream_end', agentId, agentName: agentInfo.name || agentId, streamMsgId, content: fullContent, timestamp: new Date().toISOString() };
         if (currentToolCalls.length > 0) {
@@ -18448,6 +18530,10 @@ async function callOpenClawAPI(agentId, taskInput, streamCallback, messagesOverr
       if (streamHeartbeatInterval) {
         clearInterval(streamHeartbeatInterval);
         streamHeartbeatInterval = null;
+      }
+      if (streamFlushTimer) {
+        clearTimeout(streamFlushTimer);
+        streamFlushTimer = null;
       }
       lastError = err;
 
