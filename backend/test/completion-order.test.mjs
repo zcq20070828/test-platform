@@ -33,6 +33,61 @@ function caseBody(name) {
   return storeSrc.slice(start, start + 10 + (next > 0 ? next : rest.length));
 }
 
+/** 从 store 里抠出 completionHeadline（纯函数，去类型后可直接执行） */
+function loadCompletionHeadline() {
+  const start = storeSrc.indexOf('function completionHeadline')
+  assert.ok(start > 0, '找不到 completionHeadline')
+  let depth = 0
+  let end = -1
+  for (let i = storeSrc.indexOf('{', start); i < storeSrc.length; i += 1) {
+    if (storeSrc[i] === '{') depth += 1
+    else if (storeSrc[i] === '}') { depth -= 1; if (depth === 0) { end = i + 1; break } }
+  }
+  assert.ok(end > start, 'completionHeadline 解析失败')
+  const code = storeSrc.slice(start, end)
+    .replace(/:\s*any/g, '')
+    .replace(/\)\s*:\s*string\s*\{/, ') {')
+  return new Function(`${code}; return completionHeadline;`)()
+}
+
+/**
+ * 生产任务 5fc4d268（2026-12-09）：审核 4 轮全失败，任务状态 completed（交付物保留），
+ * 面板最后一条仍是「任务 xxx 完成」，用户读成「审核通过」。
+ */
+test('完成文案按审核结论区分：failed / veto / inconclusive / 执行失败', () => {
+  const headline = loadCompletionHeadline()
+  const failed = headline({ id: 'CE-1', status: 'completed', reviewVerdict: 'failed' })
+  assert.match(failed, /AI 审核未通过/, `审核失败仍写完成：${failed}`)
+  assert.ok(!/完成/.test(failed), `不该出现「完成」：${failed}`)
+
+  const veto = headline({ id: 'CE-2', status: 'completed', reviewVerdict: 'veto' })
+  assert.match(veto, /一票否决/, `否决没体现：${veto}`)
+
+  const inconclusive = headline({ id: 'CE-3', status: 'completed', reviewVerdict: 'inconclusive' })
+  assert.match(inconclusive, /未经 AI 审核|人工复核/, `未审核没体现：${inconclusive}`)
+
+  const execFailed = headline({ id: 'CE-4', status: 'failed', error: 'boom' })
+  assert.match(execFailed, /执行失败/, `执行失败没体现：${execFailed}`)
+
+  const passed = headline({ id: 'CE-5', status: 'completed', reviewVerdict: 'passed' })
+  assert.match(passed, /完成/, `通过的任务应显示完成：${passed}`)
+
+  // 老任务没有 verdict、reviewPassed=false 时按未通过处理
+  const legacy = headline({ id: 'CE-6', status: 'completed', reviewPassed: false })
+  assert.match(legacy, /AI 审核未通过/, `老任务未通过没识别：${legacy}`)
+})
+
+test('三条收尾链路都用 completionHeadline（不再硬编码「任务 xxx 完成」）', () => {
+  const body = caseBody('task_completed')
+  assert.match(body, /const completionHeader = completionHeadline\(taskData\)/)
+  // 轮询兜底
+  const start = storeSrc.indexOf('async function ensureTaskDeliverable')
+  const end = storeSrc.indexOf('/**\n   * 时间线事件 → 聊天消息', start)
+  assert.match(storeSrc.slice(start, end), /const header = completionHeadline\(\{/)
+  // 历史恢复
+  assert.match(storeSrc, /content: `\$\{completionHeadline\(\{ \.\.\.task, id: taskId \}\)\}/)
+})
+
 test('task_completed：流式消息只放正文，不再加「任务完成」前缀', () => {
   const body = caseBody('task_completed');
   // 必须用完整正文覆盖
