@@ -3,9 +3,16 @@
  *
  * 验证：超长事件切片落盘后，getTaskTimeline 能拼回逐字节一致的原 JSON。
  * 这是「不截断内容」的硬约束——截断会让审核回溯/时间线重放拿到残缺数据。
+ *
+ * ⚠️ 必须在 import db.js 之前定库名：db.js 的兜底是生产库 `test_platform`，
+ * 而本测试会写入事件行，绝不能落到生产库。动态 import 保证赋值先于连接池创建。
  */
-import { query } from '../database/db.js';
-import { appendTimelineEvent, getTaskTimeline } from '../database/task-timeline-dao.js';
+if (!process.env.DB_NAME) process.env.DB_NAME = 'test_platform_dev';
+if (!/^test_platform_dev/.test(process.env.DB_NAME)) {
+  throw new Error(`拒绝在非 dev 库上运行时间线写入测试：DB_NAME=${process.env.DB_NAME}`);
+}
+const { query } = await import('../database/db.js');
+const { appendTimelineEvent, getTaskTimeline } = await import('../database/task-timeline-dao.js');
 
 const taskId = `timeline-chunk-test-${Date.now()}`;
 let pass = 0, fail = 0;
