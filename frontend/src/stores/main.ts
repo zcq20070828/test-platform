@@ -636,6 +636,31 @@ export const useMainStore = defineStore('main', () => {
     return (Array.isArray(artifacts) ? artifacts : []).filter((a: any) => a && a.type !== 'evidence')
   }
 
+  /**
+   * 完成提示必须带上审核结论（2026-12-09）
+   *
+   * 实测生产任务 5fc4d268：审核 4 轮全失败（review_verdict=failed，中位数 58/80，
+   * 门禁 8 项未过），但任务状态按设计仍是 completed（交付物保留供下载）。
+   * task_completed 事件随后才到，面板最后一条只写「任务 xxx 完成」——
+   * 用户读到最后一行，以为审核通过了。
+   *
+   * 这里按审核结论改写收尾文案：执行失败 > 一票否决 > 审核未通过 > 未经审核 > 完成。
+   * 与 TasksView / QualityCard 的三态口径保持一致（passed / passed_with_notes
+   * 仍显示「完成」，结论与建议由审核结论那条消息承载）。
+   */
+  function completionHeadline(task: any): string {
+    const id = String(task?.id || task?.taskId || '')
+    const verdict = task?.reviewVerdict
+      || (task?.reviewPassed === true ? 'passed' : task?.reviewPassed === false ? 'failed' : null)
+    if (task?.status === 'failed' || task?.status === 'error' || task?.error) {
+      return `任务 ${id} 执行失败`
+    }
+    if (verdict === 'veto') return `任务 ${id} 已结束（AI 审核一票否决，交付物仅供参考）`
+    if (verdict === 'failed') return `任务 ${id} 已结束（AI 审核未通过，交付物仅供参考）`
+    if (verdict === 'inconclusive') return `任务 ${id} 已结束（未经 AI 审核，请人工复核）`
+    return `任务 ${id} 完成`
+  }
+
   // SSE 断线兜底：提交任务后轮询任务状态，完成后从 GET /api/tasks/:id 拉取 artifacts，
   // 确保聊天面板必现交付物（即使 task_completed 的 SSE 事件被丢也不会漏）。
   //
@@ -675,7 +700,14 @@ export const useMainStore = defineStore('main', () => {
                 .join(', ')}`
             : ''
         const failed = task.status === 'failed' || task.status === 'error'
-        const header = failed ? `任务 ${taskId} 执行失败` : `任务 ${taskId} 完成`
+        // 收尾文案按审核结论改写：审核未通过但已交付的任务不能写「任务完成」
+        const header = completionHeadline({
+          id: taskId,
+          status: task.status,
+          error: task.error,
+          reviewVerdict: task.reviewVerdict,
+          reviewPassed: task.reviewPassed,
+        })
         // 安全扫描等链路把 JSON 直接当 output 落库，面板里会是一屏花括号；
         // 这里转成自然语言（Markdown 报告原样返回）。
         // 「任务完成」不进这条正文（2026-12-09）：这条消息可能早于审核结论插入，
@@ -1120,8 +1152,9 @@ export const useMainStore = defineStore('main', () => {
         // 清理旧数据：早期版本会在流式消息上挂“只有 md”的占位交付物；
         // 统一交给 task-output-<taskId> 后，这些重复卡片应移除。
         for (const m of messages.value) {
-          if (m.id !== `task-output-${taskId}` && m.id !== `loaded-task-${taskId}` &&
-              typeof m.content === 'string' && m.content.includes(`任务 ${taskId} 完成`)) {
+          const isCompletionNote = typeof m.content === 'string'
+            && new RegExp(`任务\\s*${taskId}\\s*(?:完成|已结束|执行失败)`).test(m.content)
+          if (m.id !== `task-output-${taskId}` && m.id !== `loaded-task-${taskId}` && isCompletionNote) {
             m.artifacts = undefined
           }
         }
@@ -1156,7 +1189,7 @@ export const useMainStore = defineStore('main', () => {
           id: `loaded-task-${taskId}`,
           role: 'assistant',
           type: 'agent',
-          content: `任务 ${taskId} 完成\n\n${summarizeTaskOutput(taskOutput)}`,
+          content: `${completionHeadline({ ...task, id: taskId })}\n\n${summarizeTaskOutput(taskOutput)}`,
           timestamp: task.completedAt || task.updatedAt || task.createdAt || new Date().toISOString(),
           agentId,
           agentName: task.agentName || agentId,
@@ -1980,6 +2013,10 @@ export const useMainStore = defineStore('main', () => {
           agent: data.agentId || data.agent,
           agentName: data.agentName,
           artifacts: data.artifacts,
+          // 平铺结构也要带上审核结论，否则收尾文案会误写成「完成」
+          reviewVerdict: data.reviewVerdict,
+          reviewPassed: data.reviewPassed,
+          reviewStats: data.reviewStats,
         } : null)
         if (taskData) {
           const idx = tasks.value.findIndex(t => t.id === taskData.id)
@@ -2020,9 +2057,9 @@ export const useMainStore = defineStore('main', () => {
           const reportArtifacts = extractArtifacts(taskOutput).filter((a: any) => a.type === 'report')
           const taskArtifacts = baseArtifacts.length > 0 ? baseArtifacts : reportArtifacts
           const taskFailed = taskData.status === 'failed' || taskData.status === 'error' || !!taskData.error
-          const completionHeader = taskFailed
-            ? `任务 ${taskData.id} 执行失败`
-            : `任务 ${taskData.id} 完成`
+          // 收尾文案必须带审核结论：审核未通过但已交付的任务（status=completed）
+          // 如果只写「任务 xxx 完成」，用户会以为审核也过了（实测 5fc4d268）
+          const completionHeader = completionHeadline(taskData)
 
           // 【Bug修复】覆盖已有的 agent 流式消息（agent_stream_start 创建的，content 只是流式累积的片段）：
           // 当流式中断、部分 chunk 丢失或 agent 未输出实际内容时，agent 消息只显示片段
