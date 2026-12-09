@@ -678,12 +678,15 @@ export const useMainStore = defineStore('main', () => {
         const header = failed ? `任务 ${taskId} 执行失败` : `任务 ${taskId} 完成`
         // 安全扫描等链路把 JSON 直接当 output 落库，面板里会是一屏花括号；
         // 这里转成自然语言（Markdown 报告原样返回）。
-        const content = `${header}\n\n${summarizeTaskOutput(taskOutput)}${artifactMsgs}`
+        // 「任务完成」不进这条正文（2026-12-09）：这条消息可能早于审核结论插入，
+        // 写在这里会让人以为审核发生在完成之后。完成提示单独一条，见下方。
+        const content = `${summarizeTaskOutput(taskOutput)}${artifactMsgs}`
         const existing = messages.value.find((m) => m.id === `task-output-${taskId}`)
         if (existing) {
-          // SSE 已推送过，仅刷新 artifacts（防止 SSE 携带的数据不完整）
+          // SSE 已推送过，仅刷新 artifacts（防止 SSE 携带的数据不完整）。
+          // 正文可能是「AI审核通过」结论，不能被覆盖。
           existing.artifacts = taskArtifacts.length > 0 ? taskArtifacts : undefined
-          existing.content = content
+          if (!String(existing.content || '').trim()) existing.content = content
         } else if (taskOutput || taskArtifacts.length > 0) {
           // SSE 漏推，主动补一条带交付物的消息
           messages.value.push({
@@ -694,6 +697,18 @@ export const useMainStore = defineStore('main', () => {
             timestamp: new Date().toISOString(),
             agentId,
             artifacts: taskArtifacts.length > 0 ? taskArtifacts : undefined,
+          })
+        }
+        const completionMsgId = `task-completed-${taskId}`
+        if (!messages.value.some((m) => m.id === completionMsgId)) {
+          messages.value.push({
+            id: completionMsgId,
+            role: 'assistant',
+            type: 'agent',
+            agentName: '任务',
+            content: `${header}${failed && task.error ? `\n\n${String(task.error).slice(0, 800)}` : ''}`,
+            timestamp: new Date().toISOString(),
+            agentId,
           })
         }
         break
@@ -1125,8 +1140,12 @@ export const useMainStore = defineStore('main', () => {
         if (existing) {
           if (taskArtifacts.length > 0) {
             existing.artifacts = taskArtifacts
-            const artifactMsgs = `\n\n输出物（${taskArtifacts.length}个）: ${taskArtifacts.map((a: any) => a.name || a.title || 'unnamed').join(', ')}`
-            existing.content = `任务 ${taskId} 完成\n\n${summarizeTaskOutput(taskOutput)}${artifactMsgs}`
+            // 只在正文为空时补摘要：实时链路写过的正文（可能是「AI审核通过」结论）
+            // 不能被这里的「任务完成 + 摘要」覆盖，否则完成提示又跑到审核结论前面
+            if (!String(existing.content || '').trim()) {
+              const artifactMsgs = `\n\n输出物（${taskArtifacts.length}个）: ${taskArtifacts.map((a: any) => a.name || a.title || 'unnamed').join(', ')}`
+              existing.content = `${summarizeTaskOutput(taskOutput)}${artifactMsgs}`
+            }
           }
           continue
         }
@@ -2021,36 +2040,65 @@ export const useMainStore = defineStore('main', () => {
             m.agentId === (taskData.agentId || taskData.agent) &&
             m.id !== `task-output-${taskData.id}`
           )
+          // 【顺序修复 2026-12-09】「任务完成」必须排在审核结论之后
+          //
+          // 原来把 completionHeader 写进流式消息与交付物消息的正文头部。
+          // 流式消息是 agent_stream_start 时创建的，位置在
+          // 「审核开始 / 审核完成×3 / 审核通过」之前 —— 面板读起来就是
+          // 「任务完成 → 审核结果」，用户以为审核发生在完成之后。
+          // 现在：流式消息与交付物消息只承载正文和卡片，完成提示单独一条、
+          // 在 task_review_passed 之后最后写入。
+          const completionMsgId = `task-completed-${taskData.id}`
+
+          // 流式消息：只覆盖为完整正文，不加完成前缀
           if (streamAgentMsg && taskOutput) {
-            // 【修复】覆盖流式片段为完整报告，并追加明确的“任务完成”标记，避免用户看不到完成信号
-            streamAgentMsg.content = `${completionHeader}\n\n${summarizeTaskOutput(taskOutput)}`
+            streamAgentMsg.content = summarizeTaskOutput(taskOutput)
             // 交付物卡片只挂在 task-output-<taskId> 上，避免同一份 md/docx/xlsx 出现两遍
             streamAgentMsg.artifacts = undefined
             if (streamAgentMsg.isStreaming) streamAgentMsg.isStreaming = false
           }
 
-          // 【修复重复输出】ensureTaskDeliverable 轮询兜底已在任务完成前插入了消息，
-          // 这里检查是否已存在，避免 SSE 事件重复推送导致同一个交付物出现两条
           const existingMsgId = `task-output-${taskData.id}`
-          const alreadyExists = messages.value.some(m => m.id === existingMsgId)
-          if (alreadyExists) {
-            // 已由轮询兜底插入，仅更新 artifacts 和 content（确保内容最新）
-            const existingMsg = messages.value.find(m => m.id === existingMsgId)!
-            existingMsg.content = `${completionHeader}\n\n${summarizeTaskOutput(taskOutput)}${taskArtifacts.length > 0 ? `\n\n输出物（${taskArtifacts.length}个）: ${taskArtifacts.map((a: any) => a.name || a.title || 'unnamed').join(', ')}` : ''}`
-            existingMsg.artifacts = taskArtifacts.length > 0 ? taskArtifacts : undefined
+          const existingMsg = messages.value.find(m => m.id === existingMsgId)
+          const artifactMsgs = taskArtifacts.length > 0
+            ? `\n\n输出物（${taskArtifacts.length}个）: ${taskArtifacts.map((a: any) => a.name || a.title || 'unnamed').join(', ')}`
+            : ''
+          if (existingMsg) {
+            // 这条可能是 task_review_passed 先建的（正文是「AI审核通过」），
+            // 也可能是轮询兜底建的。审核结论绝不能被覆盖成「任务完成」；
+            // 只有正文为空时才补摘要。
+            existingMsg.artifacts = taskArtifacts.length > 0 ? taskArtifacts : existingMsg.artifacts
+            if (!String(existingMsg.content || '').trim()) {
+              existingMsg.content = `${summarizeTaskOutput(taskOutput)}${artifactMsgs}`
+            }
           } else if (taskOutput || taskArtifacts.length > 0) {
-            const artifactMsgs = taskArtifacts.length > 0
-              ? `\n\n输出物（${taskArtifacts.length}个）: ${taskArtifacts.map((a: any) => a.name || a.title || 'unnamed').join(', ')}`
-              : '';
             writeMsg({
               id: existingMsgId,
               role: 'assistant',
               type: 'agent',
-              content: `${completionHeader}\n\n${summarizeTaskOutput(taskOutput)}${artifactMsgs}`,
+              content: `${summarizeTaskOutput(taskOutput)}${artifactMsgs}`,
               timestamp: eventTime,
               agentId: taskData.agentId || taskData.agent,
               artifacts: taskArtifacts.length > 0 ? taskArtifacts : undefined,
             });
+          }
+
+          // 收尾提示：最后一条，确保排在审核结论之后
+          const completionContent = `${completionHeader}${taskFailed && taskData.error ? `\n\n${String(taskData.error).slice(0, 800)}` : ''}`
+          const existingCompletion = messages.value.find(m => m.id === completionMsgId)
+          if (existingCompletion) {
+            existingCompletion.content = completionContent
+            existingCompletion.timestamp = eventTime
+          } else {
+            writeMsg({
+              id: completionMsgId,
+              role: 'assistant',
+              type: 'agent',
+              agentName: taskData.agentName || '任务',
+              content: completionContent,
+              timestamp: eventTime,
+              agentId: taskData.agentId || taskData.agent,
+            })
           }
 
         }
@@ -2186,23 +2234,39 @@ export const useMainStore = defineStore('main', () => {
               }
             }
           }
-          // 将审核通过和输出物同步到 messages，供聊天面板显示
-          // 统一使用 task-output-<taskId> 作为唯一的交付物消息，避免
-          // task-review-output / task-output 两份相同交付件在面板里重复出现。
+          // 审核结论单独成条、必定写入（2026-12-09）
+          //
+          // 原来只有「带了 artifacts」才写消息，且正文与交付物卡片同挂一条：
+          //   · 没有交付物时，面板上看不到最终结论，只有 3 条 reviewer_completed；
+          //   · 有交付物时，这条消息后面会被 task_completed 覆盖成「任务完成」，
+          //     「AI审核通过 + 评分」反而消失。
+          // 现在结论固定一条，交付物卡片交给 task-output-<taskId>，顺序为
+          // 审核结论 → 交付物 → 任务完成。
+          {
+            const verdictMsgId = eventMsgId('review-verdict', data.attempt ?? 0)
+            writeMsg({
+              id: verdictMsgId,
+              role: 'assistant',
+              type: 'agent',
+              agentName: 'AI质量审核',
+              content: message,
+              timestamp: eventTime,
+            })
+          }
           const taskArtifacts = userFacingArtifacts(data.artifacts)
           if (taskArtifacts.length > 0) {
-            const artifactMsgs = `\n\n输出物（${taskArtifacts.length}个）: ${taskArtifacts.map((a: any) => a.name || a.title || 'unnamed').join(', ')}`
+            const artifactMsgs = `输出物（${taskArtifacts.length}个）: ${taskArtifacts.map((a: any) => a.name || a.title || 'unnamed').join(', ')}`
             const outId = `task-output-${data.taskId}`
             const existingOut = messages.value.find(m => m.id === outId)
             if (existingOut) {
               existingOut.artifacts = taskArtifacts
- if (!existingOut.content.includes('')) existingOut.content += artifactMsgs
+              if (!String(existingOut.content || '').trim()) existingOut.content = artifactMsgs
             } else {
               writeMsg({
                 id: outId,
                 role: 'assistant',
                 type: 'agent',
-                content: `${message}${artifactMsgs}`,
+                content: artifactMsgs,
                 timestamp: eventTime,
                 agentId: data.agentId,
                 artifacts: taskArtifacts,
