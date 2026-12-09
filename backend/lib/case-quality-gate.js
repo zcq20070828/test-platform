@@ -159,11 +159,46 @@ export function inspectAssertion(expected) {
 const PLACEHOLDER_PATTERNS = [
   { re: /"{2,}|'{2,}/, tag: 'emptyQuotes' },
   { re: /A{4,}/, tag: 'repeatedA' },
+  // 字母表顺延串：`abcdefghijklmnopqrstuvwxyz012345`（2026-12-09）
+  // 生产任务 5fc4d268 的 clientId 输入就是这串，审核判「abcdefghij… 占位，不可执行」
+  { re: /abcdefghij/i, tag: 'alphaRun' },
   { re: /__ILLEGAL__|ILLEGAL_VALUE|INVALID_VALUE/, tag: 'illegalToken' },
   { re: /\d+\s*位(?:字符|数字|号码)|（\d+位）|\(\d+位\)/, tag: 'lengthWords' },
   { re: /^(?:xxx+|XXX+|abc123|test123|test123456|123456789)$/i, tag: 'dummyToken' },
   { re: /\.{4,}|…{2,}/, tag: 'ellipsis' },
 ];
+
+/**
+ * 「成功码」口径里引用的业务码（2026-12-09）
+ *
+ * 生产任务 5fc4d268：92 条用例写「业务成功码 resultcode=103101」，
+ * 而原文码表 103101 = 「错误的请求签名」——成功断言用了错误码。
+ * 这也是三审给出的最重一条 major（logic/fact）。
+ */
+const SUCCESS_CODE_MENTION = /(?:成功码|业务成功码|成功返回码|成功时返回码)[^0-9\n]{0,14}(\d{3,8})/g;
+
+/** 码表描述是否表示失败 */
+const CODE_DESC_FAILS = /错误|失败|非法|不合法|不能为空|不存在|失效|超时|拒绝|异常|未通过|无权限|越权/;
+
+/**
+ * 前置/步骤里出现的接口路径
+ *
+ * 只认形如 `/a/b`（至少两段）的 token；`http://…` 里的路径不在此列。
+ */
+const PATH_TOKEN_RE = /(?:^|[\s（(、,；;：:"'“”])(\/[A-Za-z0-9_\-]+(?:\/[A-Za-z0-9_\-]+)+)/g;
+
+/** 纯数字段路径（`/130/145/147/153/155`）：任何系统都不会这么定义接口 */
+const NUMERIC_PATH_RE = /^\/\d+(?:\/\d+)+$/;
+
+function collectPathTokens(text) {
+  const out = new Set();
+  for (const m of String(text || '').matchAll(PATH_TOKEN_RE)) out.add(m[1]);
+  return [...out];
+}
+
+function isKnownPath(token, knownPaths) {
+  return knownPaths.some((p) => token === p || token.startsWith(p + '/') || p.startsWith(token + '/'));
+}
 
 /**
  * 「字段 = 单字母/单字符」的占位写法（2026-12-03）
@@ -309,7 +344,10 @@ function fieldExample(fieldName, wantIllegal = false) {
 
 /** 生成指定长度的可读字符串（避免全是 A） */
 function readableString(len) {
-  const base = 'abcdefghijklmnopqrstuvwxyz0123456789';
+  // 不能用字母表顺序（abcdefghij…）：那本身就是占位写法，
+  // 修复动作会把「AAAA」换成「abcdefghij」，下一轮又被判占位
+  // （生产任务 5fc4d268 的 clientId 输入正是这种串）。
+  const base = 'k7m3x9q2v5t8w4z6n1r0b';
   let out = '';
   for (let i = 0; i < len; i += 1) out += base[i % base.length];
   return out;
@@ -410,7 +448,9 @@ export function repairPlaceholderInput(input, context = '') {
       } else {
         replacement = /^\d+$/.test(semantic) ? semantic : `"${semantic}"`;
       }
-    } else if (placeholder.tag === 'repeatedA') {
+    } else if (placeholder.tag === 'repeatedA' || placeholder.tag === 'alphaRun') {
+      // 字母表顺延串（abcdefghij…）与连续 A 同处理：
+      // 边界用例按原长度生成，非边界用例换成字段语义值
       const inner = rawValue.replace(/^"|"$/g, '');
       const len = Math.max(inner.length, 1);
       const looksBoundary = isBoundaryContext(part, ctx);
@@ -724,6 +764,57 @@ export function inspectCase(c, ctx = {}) {
     details.push(
       `用例名称称 ${lenMismatch.declared} 字符，输入实际 ${lenMismatch.actual} 字符（差 ${Math.abs(lenMismatch.declared - lenMismatch.actual)}）`,
     );
+  }
+
+  // 4c) 成功断言引用了原文定义为失败的码（2026-12-09）
+  //
+  // 生产任务 5fc4d268：92 条写「业务成功码 resultcode=103101」，
+  // 原文码表 103101 = 错误的请求签名。三审把它列为最重的 major（logic/fact）。
+  // 判据只认「成功码 … 数字」这种明确口径，负向用例里「不等于成功码 N」同样适用
+  // ——因为被引用的那个「成功码」本身必须是成功码。
+  const codeTable = (ctx.codeTable && typeof ctx.codeTable === 'object') ? ctx.codeTable : {};
+  if (Object.keys(codeTable).length) {
+    const framed = [];
+    for (const m of String(c.expected || '').matchAll(SUCCESS_CODE_MENTION)) framed.push(m[1]);
+    const successCode = String(ctx.successCode || '');
+    const bad = [...new Set(framed)].filter((code) => {
+      const desc = codeTable[code];
+      return !!desc && CODE_DESC_FAILS.test(String(desc)) && (!successCode || code !== successCode);
+    });
+    if (bad.length) {
+      reasons.push('miscodedSuccess');
+      details.push(`成功断言引用了原文定义为失败的码：${bad.map((x) => `${x}=${codeTable[x]}`).join('、')}`);
+    }
+  }
+
+  // 4d) 引用原文不存在的接口路径（2026-12-09）
+  //
+  // 生产任务 5fc4d268：8 条前置写「接口 /130/145/147/153/155 已部署且可访问」，
+  // 原文只有 /custody/preAuth 等 4 个路径。这类模板残留会让执行者去找不存在的接口。
+  // 判据：① 纯数字段路径一律判；② 前置里「接口 <path> 已部署」且 path 不在原文接口表里。
+  const knownPaths = Array.isArray(ctx.endpoints)
+    ? ctx.endpoints.map((e) => (typeof e === 'string' ? e : (e && e.path))).filter(Boolean)
+    : [];
+  const preconditionText = String(c.precondition || '');
+  const phantomPaths = [];
+  for (const token of collectPathTokens(`${preconditionText} ${c.steps || ''}`)) {
+    if (NUMERIC_PATH_RE.test(token)) { phantomPaths.push(token); continue; }
+    if (!knownPaths.length || isKnownPath(token, knownPaths)) continue;
+    const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (new RegExp(`接口\\s*${escaped}\\s*已部署`).test(preconditionText)) phantomPaths.push(token);
+  }
+  if (phantomPaths.length) {
+    reasons.push('phantomEndpoint');
+    details.push(`引用了原文不存在的接口路径：${[...new Set(phantomPaths)].join('、')}`);
+  }
+
+  // 4e) 步骤里用 AAAA…/abcdefghij… 占位构造数据（2026-12-09）
+  // 输入列已有占位判定，但模型常把占位写进步骤（「creditToken64="AAAA…"（共64个A）」），
+  // 执行者照做同样构造不出有效数据。
+  // 注意 A{4,} 必须区分大小写：`'a'.repeat(128)` 是合法的长度边界值，不能误杀。
+  if (/(?:A{4,}|abcdefghij)/.test(String(c.steps || ''))) {
+    reasons.push('placeholderInput');
+    details.push('执行步骤用 AAAA…/abcdefghij… 占位构造数据，执行者无法照做');
   }
 
   // 5) 步骤可执行性
@@ -3064,8 +3155,19 @@ export function checkDeliverable(text, options = {}) {
 
   const seenKeys = new Map();
   // inputHasRequirementIds：输入没有编号体系时，inspectCase 里跳过孤儿判定
-  // （编号是模型自造的，判「不存在」只会系统性误杀整份交付物）
-  const ctx = { requirementIds, seenKeys, requireDimension, targetKind, inputHasRequirementIds };
+  // （编号是模型自造的，判它「不存在」只会系统性误杀整份交付物）
+  const reqCtx = options.reqContext || {};
+  const ctx = {
+    requirementIds,
+    seenKeys,
+    requireDimension,
+    targetKind,
+    inputHasRequirementIds,
+    // 需求码表 / 接口表：判「成功断言用了错误码」「引用了不存在的接口」（2026-12-09）
+    codeTable: reqCtx.codeTable || {},
+    endpoints: reqCtx.endpoints || [],
+    successCode: reqCtx.successCode && reqCtx.successCode.code ? reqCtx.successCode.code : '',
+  };
   const results = cases.map((c) => ({ ...inspectCase(c, ctx), caseRef: c }));
 
   const usable = results.filter((r) => r.usable).length;
@@ -3490,6 +3592,9 @@ const REASON_LABELS = {
   missingDimension: '维度未标注',
   missingMethod: '设计方法未标注',
   missingLayer: '层级未标注',
+  // 2026-12-09：生产 5fc4d268 的两类硬伤
+  miscodedSuccess: '成功码用了错误码',
+  phantomEndpoint: '引用了不存在的接口',
 };
 
 function buildSummary({ total, usable, usabilityRate, byReason, minRate, dimensions, uncoveredProbes, targetKind, fabrication }) {
@@ -3756,9 +3861,79 @@ export function applyInputRepairs(text) {
   return { text: out.join('\n'), applied };
 }
 
+/**
+ * 确定性修正「成功断言用了原文定义为失败的码」（2026-12-09）
+ *
+ * 生产任务 5fc4d268：92 条「业务成功码 resultcode=103101」，原文 103101=错误的请求签名。
+ * 只改用例表格行里**成功码口径**引用的那个码：
+ *   · `业务成功码 resultcode=103101` → `业务成功码 resultcode=103000`
+ *   · `resultcode 不等于成功码 103101` → `… 103000`（「不等于」保留，语义仍成立）
+ * 没有可信成功码时不改（宁可不改也不编）。
+ */
+export function applySuccessCodeRepair(text, reqContext = {}) {
+  const codeTable = (reqContext && reqContext.codeTable) || {};
+  const success = reqContext && reqContext.successCode && reqContext.successCode.code;
+  if (!success || !Object.keys(codeTable).length) return { text: String(text || ''), applied: 0 };
+  let applied = 0;
+  const out = String(text || '').split('\n').map((line) => {
+    if (!/^\s*\|/.test(line)) return line;
+    if (!/(?:成功码|业务成功码|成功返回码)/.test(line)) return line;
+    return line.replace(SUCCESS_CODE_MENTION, (whole, code) => {
+      if (code === success) return whole;
+      const desc = codeTable[code];
+      if (!desc || !CODE_DESC_FAILS.test(String(desc))) return whole;
+      applied += 1;
+      return whole.replace(code, success);
+    });
+  });
+  return { text: out.join('\n'), applied };
+}
+
+/**
+ * 确定性修正「引用了原文不存在的接口路径」（2026-12-09）
+ *
+ * 生产任务 5fc4d268：8 条前置写「接口 /130/145/147/153/155 已部署且可访问」。
+ * 修法：按同一行步骤里出现的真实接口（known paths）替换；
+ * 整行没有真实接口时，用原文第一个接口兜底；一个都没有就删掉该短语。
+ */
+export function applyPhantomEndpointRepair(text, endpoints = []) {
+  const knownPaths = (Array.isArray(endpoints) ? endpoints : [])
+    .map((e) => (typeof e === 'string' ? e : (e && e.path)))
+    .filter(Boolean);
+  if (!knownPaths.length) return { text: String(text || ''), applied: 0 };
+  let applied = 0;
+  const out = String(text || '').split('\n').map((line) => {
+    if (!/^\s*\|/.test(line)) return line;
+    const tokens = collectPathTokens(line);
+    if (!tokens.length) return line;
+    const numeric = tokens.filter((t) => NUMERIC_PATH_RE.test(t));
+    // 非数字的未知路径只在「接口 <path> 已部署」这种前置写法里才替换，
+    // 避免把步骤里引用的外部地址（其它系统的 /openapi/xxx）误改成本系统的接口
+    const unknown = tokens.filter((t) => {
+      if (NUMERIC_PATH_RE.test(t) || isKnownPath(t, knownPaths)) return false;
+      const escaped = t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp(`接口\\s*${escaped}\\s*已部署`).test(line);
+    });
+    const bad = [...new Set([...numeric, ...unknown])];
+    if (!bad.length) return line;
+    // 同一行里已经出现的真实接口（步骤里那个）优先，否则用第一个
+    const own = tokens.find((t) => isKnownPath(t, knownPaths)) || knownPaths[0];
+    let next = line;
+    for (const b of bad) {
+      const escaped = b.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      // 前置里的「接口 <bad> 已部署且可访问；」整句换成真实接口
+      next = next.replace(new RegExp(`接口\\s*${escaped}\\s*已部署且可访问[；;]?`, 'g'), `接口 ${own} 已部署且可访问；`);
+      // 其余位置只替换 token 本身
+      next = next.split(b).join(own);
+    }
+    if (next !== line) applied += 1;
+    return next;
+  });
+  return { text: out.join('\n'), applied };
+}
+
 /** 从整行文字推断层级（确定性，不猜业务语义） */
-function inferLayerFromRow(rowText) {
-  const t = String(rowText || '');
+function inferLayerFromRow(rowText) {  const t = String(rowText || '');
   // 异常优先：负向词最多，先判它避免「异常流程正常返回」这类被算成正常
   if (/异常|非法|失败|拒绝|越权|超时|断网|重复提交|幂等|错误|无效|不合法|缺省|乱序|被拦截/.test(t)) return '异常';
   if (/边界|临界|最大|最小|超长|过短|上限|下限|max|min|极限|\d+\s*位/.test(t)) return '边界';
@@ -3982,6 +4157,8 @@ export default {
   buildSurgicalRepairPrompt,
   spliceRepairedRows,
   applyInputRepairs,
+  applySuccessCodeRepair,
+  applyPhantomEndpointRepair,
   applyGenericAccountRepair,
   applyRepeatedTokenRepair,
   applyLayerColumnRepair,
@@ -4033,6 +4210,9 @@ export function buildSurgicalRepairPrompt(report, options = {}) {
     // 排版占位行（全为「—」）没法靠改字段修，只能删；
     // 由上层的确定性删除处理，标记出来让日志可追溯。
     if (c.reasons.includes('placeholderRow')) needs.push('删除该行');
+    // 2026-12-09：成功码用了错误码（改预期结果）/ 引用了不存在的接口（改前置+步骤）
+    if (c.reasons.includes('miscodedSuccess')) needs.push('预期结果');
+    if (c.reasons.includes('phantomEndpoint')) needs.push('执行步骤+前置条件');
     return needs;
   });
   // 只要有任一待修用例需要改「输入数据」，补丁表就带上该列
