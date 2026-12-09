@@ -51,6 +51,37 @@ function toArray(v) {
   return Array.isArray(v) ? v : [v];
 }
 
+/**
+ * 按字段语义生成「长度正确、内容像真实数据」的边界值（2026-12-09）
+ *
+ * 原来边界/等价类一律用 `'A'.repeat(n)`。生产任务 5fc4d268 的交付物里
+ * 大量 clientId="AAAAAAAA…"、creditToken="AAAA…"，审核判「占位输入，不可执行」，
+ * 是这轮低分最重的一类 major。
+ * 边界用例的判据是**长度**，长度必须保持；内容换成符合字段语义的值：
+ *   clientId/appId → CID+数字   sign/token/hash → 十六进制
+ *   phone/mobile → 数字         uid/traceId → 十六进制
+ *   其它 → 无规律字母数字串（不能用字母表顺序，否则又成了占位串）
+ */
+function realisticValue(field, len) {
+  const n = Math.max(0, Math.min(Number(len) || 0, 600));
+  if (n === 0) return '';
+  const f = String(field || '').toLowerCase();
+  const digits = '0123456789';
+  const hex = '0123456789abcdef';
+  const mixed = 'k7m3x9q2v5t8w4z6n1r0b';
+  const fill = (alphabet) => {
+    let out = '';
+    for (let i = 0; i < n; i += 1) out += alphabet[i % alphabet.length];
+    return out;
+  };
+  if (/phone|mobile|tel/.test(f)) return fill(digits);
+  if (/sign|token|secret|hash|sha|md5/.test(f)) return fill(hex);
+  if (/uid|uuid|traceid|devid|orderid/.test(f)) return fill(hex);
+  if (/clientid|appid|skillid|skillkey/.test(f)) return ('CID' + fill(digits)).slice(0, n);
+  if (/name|title/.test(f)) return ('AutoTest' + fill(mixed)).slice(0, n);
+  return fill(mixed);
+}
+
 function normLabel(item, idx) {
   if (item == null) return `#${idx + 1}`;
   if (typeof item === 'string') return item;
@@ -406,7 +437,7 @@ function genEquivalence(input) {
         cases.push(makeCase('equivalence', {
           name: `等价类-${field}-有效取值`,
           layer: '正常',
-          input: `${field}="A"`,
+          input: `${field}="${realisticValue(field, 8)}"`,
           expected: '正常接受并处理',
           trace: `有效等价类 ${field} 取非空值（长度上限需求未定义，不设边界用例）`,
         }));
@@ -416,7 +447,7 @@ function genEquivalence(input) {
       cases.push(makeCase('equivalence', {
         name: `等价类-${field}-长度合法`,
         layer: '正常',
-        input: `${field}="${'A'.repeat(Math.max(1, Math.min(mid, 32)))}"`,
+        input: `${field}="${realisticValue(field, Math.max(1, Math.min(mid, 32)))}"`,
         expected: '正常接受并处理',
         trace: `有效等价类 ${info.minLength}<=len(${field})<=${info.maxLength}`,
       }));
@@ -424,7 +455,7 @@ function genEquivalence(input) {
         cases.push(makeCase('equivalence', {
           name: `等价类-${field}-长度过短`,
           layer: '异常',
-          input: `${field}="${'A'.repeat(Math.max(0, info.minLength - 1))}"`,
+          input: `${field}="${realisticValue(field, Math.max(0, info.minLength - 1))}"`,
           expected: '拒绝并提示长度不足',
           priority: '中',
           trace: `无效等价类 len(${field})<${info.minLength}`,
@@ -433,7 +464,7 @@ function genEquivalence(input) {
       cases.push(makeCase('equivalence', {
         name: `等价类-${field}-长度过长`,
         layer: '异常',
-        input: `${field}="${'A'.repeat(Math.min(info.maxLength + 1, 600))}"`,
+        input: `${field}="${realisticValue(field, Math.min(info.maxLength + 1, 600))}"`,
         expected: '拒绝并提示长度超限，不截断入库、不返回 5xx',
         priority: '中',
         trace: `无效等价类 len(${field})>${info.maxLength}`,
@@ -540,7 +571,7 @@ function genBoundary(input) {
         cases.push(makeCase('boundary', {
           name: `边界值-${field}-${p.tag}(${p.n}字符)`,
           layer,
-          input: `${field}="${'A'.repeat(Math.min(p.n, 600))}"`,
+          input: `${field}="${realisticValue(field, Math.min(p.n, 600))}"`,
           expected: layer === '异常'
             ? '拒绝超长/过短输入并给出明确提示'
             : '按长度边界规则正常处理',
@@ -1003,7 +1034,7 @@ const HEURISTIC_PAYLOADS = [
     tag: '超长输入',
     build: (f, info) => {
       const base = Number.isFinite(info.maxLength) && info.maxLength > 0 ? info.maxLength + 50 : 600;
-      return `${f}="${'A'.repeat(Math.min(base, 600))}"`;
+      return `${f}="${realisticValue(f, Math.min(base, 600))}"`;
     },
     expected: '拒绝超长输入，不截断入库、不返回 5xx',
   },

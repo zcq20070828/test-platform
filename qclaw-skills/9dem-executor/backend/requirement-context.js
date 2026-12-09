@@ -21,6 +21,43 @@
 const HTTP_CODES = [200, 201, 202, 204, 400, 401, 403, 404, 405, 409, 422, 429, 500, 502, 503, 504];
 
 /**
+ * 解析需求里的「返回码表」：`| 103000 | 成功 |` → { '103000': '成功', ... }
+ *
+ * 2026-12-09：生产任务 5fc4d268 把 103101（错误的请求签名）当成业务成功码，
+ * 92 条用例断言「业务成功码 resultcode=103101」。原文码表其实写得很清楚：
+ *   103000 成功 / 103001 返回授权页信息 / 103101 错误的请求签名 / …
+ * 但 extractSuccessCode 只认「成功码」字样和 `resultcode=NNN` 赋值，
+ * 码表这种「码 + 描述」的写法完全读不到 → 返回 null → 调用方无值可用，
+ * 模型就自己挑了一个（第一个/第三个码）。
+ * 这里把码表读出来，供成功码推导和门禁判断「是不是把错误码当成功码」。
+ */
+function extractCodeTable(text) {
+  const src = String(text || '');
+  const table = {};
+  // 只认纯码表行：两个单元格、第一格是数字
+  for (const m of src.matchAll(/^\|\s*(\d{3,8})\s*\|\s*([^|\n]{1,60})\s*\|\s*$/gm)) {
+    const code = m[1];
+    const desc = m[2].trim();
+    if (!table[code]) table[code] = desc;
+  }
+  return table;
+}
+
+/** 从码表里挑成功码：优先描述恰为「成功」，其次含成功/正常且不含失败词 */
+function successCodeFromTable(text) {
+  const table = extractCodeTable(text);
+  const entries = Object.entries(table);
+  if (!entries.length) return null;
+  const failWord = /错误|失败|非法|不合法|不能为空|不存在|失效|超时|拒绝|异常|未通过|无权限|越权/;
+  const exact = entries.find(([, d]) => /^成功$/.test(String(d).trim()));
+  const field = /\bresult_?code\b/i.test(text) ? 'resultcode' : '业务成功码';
+  if (exact) return { code: exact[0], field };
+  const okDesc = entries.find(([, d]) => !failWord.test(d) && /成功|正常|通过|^ok$/i.test(String(d)));
+  if (okDesc) return { code: okDesc[0], field };
+  return null;
+}
+
+/**
  * 从需求文本里提取业务成功码
  *
  * 实测形态：
@@ -29,6 +66,7 @@ const HTTP_CODES = [200, 201, 202, 204, 400, 401, 403, 404, 405, 409, 422, 429, 
  *   · `resultcode=103000`
  *   · `成功码 103000` / `成功码为 103000`
  *   · `原文 resultcode=“103000”、resultDesc=“成功”`
+ *   · 返回码表 `| 103000 | 成功 |`（2026-12-09 补，见 extractCodeTable）
  *
  * @returns {{ code:string, field:string }|null} 找不到返回 null，调用方必须走降级
  */
@@ -68,7 +106,9 @@ function extractSuccessCode(text) {
     if (HTTP_CODES.includes(v)) continue;
     candidates.push({ code: m[1], raw: m[0] });
   }
-  if (!candidates.length) return null;
+  // 文档只有「码 + 描述」的返回码表、没有任何赋值/标注写法时，
+  // 从码表里取（2026-12-09，生产 5fc4d268：码表 103000=成功，模型却挑了 103101）
+  if (!candidates.length) return successCodeFromTable(src);
 
   /**
    * 选成功码：按**上下文语义**打分，不能只看频次（2026-12-01）
@@ -106,8 +146,8 @@ function extractSuccessCode(text) {
     .sort((a, b) => (b.score - a.score) || (b.count - a.count));
   const top = ranked[0];
   if (!top || top.score <= 0) {
-    // 分不出成功/失败 → 不编一个，交给调用方降级
-    return null;
+    // 分不出成功/失败 → 先看码表；码表也没有就交给调用方降级
+    return successCodeFromTable(src);
   }
 
   // 只有 1 个候选且只出现 1 次时也接受：需求只定义了一个码
@@ -702,6 +742,8 @@ function deriveRequirementContext(requirementText) {
     errorCodes: extractErrorCodes(text),
     httpCodes: extractHttpCodes(text),
     endpoints,
+    // 返回码表（code → 描述）：门禁据此判「成功断言用了错误码」
+    codeTable: extractCodeTable(text),
     fieldEndpointMap: extractFieldEndpointMap(text),
     // 接口级返回码：不同接口/分支的成功码可以不同（preAuth 未绑定是 103001）
     endpointCodes: extractEndpointCodes(text),
@@ -734,6 +776,7 @@ module.exports = {
   deriveRequirementContext,
   detectHasUI,
   extractSuccessCode,
+  extractCodeTable,
   extractErrorCodes,
   extractHttpCodes,
   extractEndpoints,
