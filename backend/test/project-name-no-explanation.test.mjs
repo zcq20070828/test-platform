@@ -143,6 +143,34 @@ t('规则对需求分析等其它交付物同样生效', () => {
   assert.strictEqual(rule.check('| 项目名称 | 托管系统 —— 来源：x |'), false, '未拦住');
 });
 
+/**
+ * 生产任务 ce23ef92（2026-12-09）：门禁当时没拦住
+ *
+ * 交付物项目名称一栏写着：
+ *   中国移动云盘_算力大作战_活动（取自输入文档标题与文件名，原样引用；
+ *   原文「活动名称」字段为空，活动ID为_NationalTokenPK_全网算力大作战）
+ * 原判据只认「来源/出处」，这条以「取自」开头、括号 57 字，两条都没命中，
+ * 于是带着 77 字的「项目名」通过了审核。
+ */
+t('门禁拦住「取自…原文…为空」这类说明（生产 ce23ef92）', () => {
+  const rule = getRulesFor('test-requirement-analyzer').find((r) => r.id === 'projectNameNoExplanation');
+  assert.ok(rule, '缺少 projectNameNoExplanation 规则');
+  const text = '| 项目名称 | 中国移动云盘_算力大作战_活动（取自输入文档标题与文件名，原样引用；原文「活动名称」字段为空，活动ID为_NationalTokenPK_全网算力大作战） |';
+  assert.strictEqual(rule.check(text), false, '门禁没识别出解释性项目名');
+  // 合法短括号补充仍放行
+  assert.strictEqual(
+    rule.check('| 项目名称 | 中国移动云盘"算力大作战"活动（活动ID: National_TokenPK） |'),
+    true,
+    '误杀合法括号补充',
+  );
+});
+
+t('门禁拦住超长括号说明（>40 字）', () => {
+  const rule = getRulesFor('test-requirement-analyzer').find((r) => r.id === 'projectNameNoExplanation');
+  const text = '| 项目名称 | 某活动（' + '这是一段很长的补充说明'.repeat(4) + '） |';
+  assert.strictEqual(rule.check(text), false, '超长括号说明没被拦');
+});
+
 t('陌生 agentId 仍返回 null（不破坏「未配置规则」语义）', () => {
   assert.strictEqual(getRulesFor('nonexistent-agent'), null);
 });

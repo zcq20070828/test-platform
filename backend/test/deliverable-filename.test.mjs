@@ -50,7 +50,7 @@ function loadNamer() {
   // 沙箱里必须补上，否则 buildDeliverableBaseName 引用不到。
   const factory = new Function(
     `const UNKNOWN_PROJECT_NAME = ${JSON.stringify('不知名项目')};\n${code}; `
-    + 'return { extractReportProjectName, extractProjectInfo, buildDeliverableBaseName };',
+    + 'return { stripProjectNameExplanation, extractReportProjectName, extractProjectInfo, buildDeliverableBaseName };',
   );
   return factory();
 }
@@ -207,6 +207,41 @@ t('带括号说明的真实项目名不被误杀（不回归）', () => {
     + '| 项目名称 | 中国移动云盘"算力大作战"活动（活动ID: National_TokenPK） |',
   );
   assert.ok(/算力大作战/.test(info.projectName), `真实项目名被误杀：${info.projectName}`);
+});
+
+/**
+ * 生产任务 ce23ef92（2026-12-09）
+ *
+ * 交付物实际叫：
+ *   中国移动云盘_算力大作战_活动（取自输入文档标题与文件名，原样引用；原文「活动名称」
+ *   字段为空，活动ID为_NationalTokenPK_全网算力大作战）V1.0.0需求分析报告.xlsx
+ *
+ * 模型把「这个名字从哪来」的解释写进了项目名称栏。原 stripProjectNameExplanation
+ * 只认「来源/出处」，这条以「取自」开头、括号内容 57 字又没超 80 字上限，
+ * 于是整串被当成项目名。
+ */
+t('★★ 模型自加的「取自…原文…为空」说明必须剥离（生产 ce23ef92）', () => {
+  const n = loadNamer();
+  const content = [
+    '# 需求分析报告',
+    '',
+    '### 项目信息',
+    '- 项目名称：中国移动云盘_算力大作战_活动（取自输入文档标题与文件名，原样引用；原文「活动名称」字段为空，活动ID为_NationalTokenPK_全网算力大作战）',
+    '- 版本号：V1.0.0',
+  ].join('\n');
+  const base = n.buildDeliverableBaseName(content, '需求分析报告');
+  assert.ok(!/取自|原样引用|字段为空|NationalTokenPK/.test(base), `文件名仍带说明：${base}`);
+  assert.ok(base.includes('算力大作战'), `项目名丢了：${base}`);
+  assert.ok(/V1\.0\.0/.test(base), `版本号丢了：${base}`);
+  assert.ok(base.endsWith('需求分析报告'), `交付件类型丢了：${base}`);
+});
+
+t('★ 长括号补充（>40 字）视为解释性内容，短补充保留', () => {
+  const n = loadNamer();
+  const long = n.stripProjectNameExplanation('某活动（' + '补充说明'.repeat(10) + '）');
+  assert.strictEqual(long, '某活动', `长括号没剥离：${long}`);
+  const short = n.stripProjectNameExplanation('某活动（内部代号：飞鹰）');
+  assert.ok(/内部代号/.test(short), `短括号被误删：${short}`);
 });
 
 console.log(`\n结果：${pass} 通过 / ${fail} 失败`);
