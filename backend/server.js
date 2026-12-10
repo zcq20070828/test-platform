@@ -2313,6 +2313,110 @@ app.get('/api/auth/me', authenticate, (req, res) => {
     role: req.user.role,
     authSource: req.user.authSource || req.authSource || 'local',
     sso_uid: req.user.sso_uid || undefined,
+    // 能不能自助改密码（2026-12-10）：SSO 用户的密码由身份提供方管理，
+    // 前端据此把密码输入框置灰并说明原因，而不是等提交后报错
+    canChangePassword: (req.user.authSource || req.authSource || 'local') !== 'keycloak',
+  });
+});
+
+/**
+ * 普通用户自助修改「姓名 / 密码」（2026-12-10）
+ *
+ * 在此之前只能走 PUT /api/users/:id，而那个接口带 requireAdmin ——
+ * 普通用户点「保存」必然 403。前端 ProfileView 早就做好了页面，
+ * 却因为接口权限不对，非管理员根本保存不了。
+ *
+ * 安全边界（这是个「只改自己」的接口，必须把能改的字段钉死）：
+ *   · 只能改自己的 name / password，**不接受** id / username / role
+ *     （role 由管理员改；username 是登录身份，改了会导致历史归属错乱）；
+ *   · 改密码必须提供 currentPassword 并校验通过 —— 否则拿到 token
+ *     的人可以直接改掉密码锁死账号；
+ *   · SSO（keycloak）用户不允许改本地密码：其密码在 Keycloak 侧，
+ *     本地库里的 password_hash 是 null，改了也不会生效，只会让人误以为成功；
+ *   · 姓名做长度与空白校验，不接受空串（空姓名会让审核/日志里出现无名用户）。
+ */
+app.put('/api/auth/me', authenticate, async (req, res) => {
+  const body = req.body || {};
+  const nameRaw = body.name;
+  const newPassword = body.newPassword;
+  const currentPassword = body.currentPassword;
+
+  // 明确拒绝越权字段，避免「传了 role 以为能提权」的误解被静默忽略
+  if (body.role !== undefined || body.id !== undefined || body.username !== undefined) {
+    return res.status(400).json({
+      error: '只能修改姓名与密码；角色与用户名请联系管理员',
+    });
+  }
+
+  const authSource = req.user.authSource || req.authSource || 'local';
+  const isSso = authSource === 'keycloak';
+
+  const updates = {};
+  const nextUser = { ...req.user };
+
+  if (nameRaw !== undefined) {
+    const name = String(nameRaw).trim();
+    if (!name) return res.status(400).json({ error: '姓名不能为空' });
+    if (name.length < 2 || name.length > 20) {
+      return res.status(400).json({ error: '姓名长度为 2-20 个字符' });
+    }
+    updates.name = name;
+    nextUser.name = name;
+  }
+
+  if (newPassword) {
+    if (isSso) {
+      return res.status(400).json({
+        error: '当前账号使用统一身份认证（SSO）登录，密码请在身份平台修改',
+      });
+    }
+    const pwd = String(newPassword);
+    if (pwd.length < 6) {
+      return res.status(400).json({ error: '密码长度至少 6 位' });
+    }
+    if (pwd.length > 128) {
+      return res.status(400).json({ error: '密码长度不能超过 128 位' });
+    }
+    // 必须有旧密码：只有持有 token 不足以改密码
+    if (!currentPassword) {
+      return res.status(400).json({ error: '修改密码需要提供当前密码' });
+    }
+    let verified = null;
+    try {
+      verified = await userDAO.verifyCredentials(req.user.username, String(currentPassword));
+    } catch (e) {
+      return res.status(500).json({ error: '校验当前密码失败，请稍后重试' });
+    }
+    if (!verified) {
+      return res.status(400).json({ error: '当前密码不正确' });
+    }
+    updates.passwordHash = hashPassword(pwd);
+  }
+
+  if (!Object.keys(updates).length) {
+    return res.status(400).json({ error: '没有需要修改的内容' });
+  }
+
+  try {
+    await userDAO.updateUser(req.user.id, updates);
+  } catch (e) {
+    return res.status(500).json({ error: '数据库更新失败: ' + e.message });
+  }
+
+  // 同步内存 Map（authenticate 优先读它，不同步会让改名后仍显示旧姓名）
+  if (users.has(req.user.id)) {
+    const mapUser = users.get(req.user.id);
+    if (updates.name) mapUser.name = updates.name;
+  }
+
+  console.log(`[Profile] 用户 ${req.user.username} 自助更新：${Object.keys(updates).map((k) => (k === 'passwordHash' ? 'password' : k)).join(',')}`);
+  res.json({
+    success: true,
+    id: req.user.id,
+    username: req.user.username,
+    name: nextUser.name,
+    role: req.user.role,
+    // 不返回任何密码相关字段
   });
 });
 

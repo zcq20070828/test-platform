@@ -222,6 +222,25 @@ export const authApi = {
         role: data.role
       }
     }
+  },
+
+  /**
+   * 自助修改自己的姓名 / 密码
+   *
+   * 不能复用 userApi.update —— 那个打的是 PUT /api/users/:id，带管理员权限校验，
+   * 普通用户保存会 403。这是独立的「改自己」接口（PUT /api/auth/me）。
+   */
+  async updateProfile(data: {
+    name?: string
+    newPassword?: string
+    currentPassword?: string
+  }): Promise<{ success?: boolean; name?: string; error?: string }> {
+    const res = await request<{ name: string }>('/api/auth/me', {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    })
+    if (res.success) return { success: true, name: res.data?.name }
+    return { success: false, error: res.error || '保存失败' }
   }
 }
 
