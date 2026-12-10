@@ -211,7 +211,21 @@ t('★ 重启时保留仍在排队的本机任务', () => {
 });
 
 t('清理更新带状态条件，不会覆盖已结束的任务', () => {
-  assert.ok(/AND status IN \('running','pending','reviewing'\)/.test(SERVER.replace(/\s+/g, ' ')));
+  /**
+   * 2026-12-10 拆分后要检查两条 UPDATE 都带状态条件。
+   *
+   * 原来只有一条 UPDATE（running/pending/reviewing 一起判「执行中断」），
+   * 现在 reviewing 语义独立成「审核中断」（交付物完整、只差结论），
+   * 所以改成两条独立更新。两条都必须带状态条件 ——
+   * 缺了就可能在并发下覆盖掉已经被别处写成终态的任务。
+   */
+  const flat = SERVER.replace(/\s+/g, ' ');
+  // 执行中断：只覆盖 running/pending
+  assert.ok(/WHERE id IN \(.*?\) AND status IN \('running','pending'\)/.test(flat),
+    '执行中断的 UPDATE 缺状态条件');
+  // 审核中断：覆盖 reviewing/completed
+  assert.ok(/AND status IN \('reviewing','completed'\) AND review_passed IS NULL/.test(flat),
+    '审核中断的 UPDATE 缺状态条件或审核未完成判据');
 });
 
 // ---------------- F) 接线与协议路径 ----------------
