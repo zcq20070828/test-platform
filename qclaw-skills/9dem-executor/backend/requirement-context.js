@@ -434,16 +434,22 @@ function detectHasUI(text) {
 }
 
 /**
- * 提取「接口 → 该接口定义的返回码」映射（2026-12-01）
+ * 提取「接口 → 该接口定义的返回码」映射（2026-12-01，2026-12-10 改为分段）
  *
  * 实测审核意见：「preAuth 首次未绑定期望 resultcode=103000，FR-001 应为 103001」
  * —— 全局只有一个成功码（103000）是不够的：同一个系统里不同接口、
  * 不同分支的成功码可以不同（preAuth 未绑定返回授权页是 103001，
  * 已绑定返回令牌才是 103000）。
  *
- * 判据：需求的功能需求表每行既有接口路径、又有 resultcode 取值，
- * 取该行的码值计入这个接口的「允许码集合」。
- * 同一路径出现多行（不同分支）时集合取并集 —— 两个都算对。
+ * **2026-12-10 改分段匹配**：第一版按「同一行既有路径又有 resultcode」取，
+ * 真实需求里接口地址在第 106 行、返回结果示例的 `"resultCode": "103000"` 在第 162 行，
+ * 相隔 50 多行，逐行匹配永远拿不到 → endpointCodes 恒为 {}。
+ * 后果不只是「接口级码值」失效：checkEndpointSuccessCodes 直接 skipped='no-endpoint-codes'，
+ * 生产任务 5fc4d268 的「同接口出现 103000/103001/103101 三套成功码」只能靠
+ * codeConsistency 兜底，而「断言了别的接口的专属码」这条完全没判。
+ *
+ * 新判据：按 `接口地址：<path>` 切段，每段到下一个接口地址为止；
+ * 段内出现的 resultcode 取值都算这个接口的（并集，不同分支都算对）。
  *
  * @param {string} text 需求原文
  * @returns {Object} { '/custody/preAuth': ['103001','103000'], ... }
@@ -452,14 +458,29 @@ function extractEndpointCodes(text) {
   const src = String(text || '');
   const map = {};
   if (!src) return map;
-  for (const line of src.split(/\r?\n/)) {
-    // 只看「含接口路径」的行（表格行或需求条目）
-    const paths = [...line.matchAll(/(\/custody\/[\w\-./]+|\/(?:api|v[1-9])\/[\w\-./]+)/g)].map((m) => m[1]);
-    if (!paths.length) continue;
-    // 该行出现的业务码：resultcode=103000 / resultCode="103001"
-    const codes = [...line.matchAll(/result_?code\s*[=:：]\s*["“']?(\d{4,8})["”']?/gi)].map((m) => m[1]);
+  const lines = src.split(/\r?\n/);
+  const PATH_IN_LINE = /(\/custody\/[\w\-./]+|\/(?:api|v[1-9])\/[\w\-./]+)/g;
+  // JSON 形态是 `"resultCode": "103000"` —— 键名后的引号在冒号之前，
+  // 原来的 `result_?code\s*[=:：]` 在 JSON 上一处也匹配不到，
+  // 这也是 endpointCodes 恒为 {} 的第二个原因（2026-12-10）。
+  const CODE_RE = /result_?code["”']?\s*[=:：]\s*["“']?(\d{4,8})["”']?/gi;
+
+  let currentPaths = [];
+  for (const line of lines) {
+    // 「接口地址：/xxx」开启新接口段；也支持一行里直接给出路径而无「接口地址」标注
+    const addr = /接口地址\s*[:：]\s*(\/[^\s，。；,;]+)/.exec(line);
+    if (addr) {
+      currentPaths = [addr[1].replace(/[）)]$/, '')];
+    } else {
+      const paths = [...line.matchAll(PATH_IN_LINE)].map((m) => m[1]);
+      // 只有「这一行本身像接口章节标题/条目」时才切换当前段，
+      // 避免步骤正文里顺带提到的路径把码值记到错误的接口名下
+      if (paths.length && /接口名称|接口说明|接口描述/.test(line)) currentPaths = paths;
+    }
+    if (!currentPaths.length) continue;
+    const codes = [...line.matchAll(CODE_RE)].map((m) => m[1]);
     if (!codes.length) continue;
-    for (const p of paths) {
+    for (const p of currentPaths) {
       if (!map[p]) map[p] = [];
       for (const c of codes) if (!map[p].includes(c)) map[p].push(c);
     }

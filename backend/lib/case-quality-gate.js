@@ -92,7 +92,7 @@ const WEAK_PATTERNS = [
  * @param {string} expected
  * @returns {{ verifiable: boolean, assertionType: string|null, reason: string }}
  */
-export function inspectAssertion(expected) {
+export function inspectAssertion(expected, ctx = {}) {
   const text = String(expected || '').trim();
   if (!text) return { verifiable: false, assertionType: null, reason: '预期结果为空' };
 
@@ -110,8 +110,11 @@ export function inspectAssertion(expected) {
    *
    * 所以：先把二义片段从文本里剔掉，再看剩下的还有没有强证据。
    * 只有二义判据、没有其它客观判据 → 判弱断言。
+   *
+   * ctx 必须透传（2026-12-10）：6xx/4xx 区间在「原文有业务码体系」时也不是有效判据，
+   * 而那一条判据要用 successCode/errorCodes，不透传就永远不生效。
    */
-  const ambiguityIssues = inspectAssertionAmbiguity(text).issues;
+  const ambiguityIssues = inspectAssertionAmbiguity(text, ctx).issues;
   if (ambiguityIssues.length) {
     return {
       verifiable: false,
@@ -711,7 +714,16 @@ export function inspectCase(c, ctx = {}) {
   //   AI 输出是自然语言，必须说清**怎么判**——评测集比对 / 评分细则 / 不变性检查。
   // 若沿用传统规则，正确的 AI 用例（「20 条标注集准确率 ≥90%」）会被判弱断言，
   // 反而「返回 200」这种对 AI 无意义的断言会被放行。
-  const assertion = isAiApp ? inspectAiAssertion(c.expected) : inspectAssertion(c.expected);
+  //
+  // ctx 透传（2026-12-10）：码表/成功码要能进到 inspectAssertionAmbiguity，
+  // 否则「原文有业务码体系却断言 4xx 区间」这条判据永远不生效。
+  const assertionCtx = {
+    successCode: typeof ctx.successCode === 'string'
+      ? ctx.successCode
+      : (ctx.successCode && ctx.successCode.code) || '',
+    errorCodes: Array.isArray(ctx.errorCodes) ? ctx.errorCodes : [],
+  };
+  const assertion = isAiApp ? inspectAiAssertion(c.expected) : inspectAssertion(c.expected, assertionCtx);
   if (!assertion.verifiable) {
     reasons.push('weakAssertion');
     details.push(assertion.reason);
@@ -1618,6 +1630,71 @@ export function inspectAssertionAmbiguity(expected, ctx = {}) {
 
   const successCode = String(ctx.successCode || '');
   const errorCodes = Array.isArray(ctx.errorCodes) ? ctx.errorCodes : [];
+  /**
+   * 需求声明「一律 HTTP 200 + 业务码」时，2xx/4xx 区间不是有效判据（2026-12-10）
+   *
+   * 生产 5fc4d268：原文每个接口都写「通信协议：HTTP+JSON」，返回体是
+   * `{"resultCode":"103000","desc":"成功"}`，全文只有「返回码」语义；
+   * 交付物文首也自述「所有接口一律 HTTP 200 + resultCode 业务码，不存在 4xx/5xx 断言」，
+   * 但 DC 批 34 条仍写「返回 4xx 状态码」、25 条写「返回 2xx 状态码」。
+   * 三审连续四轮都点名这一条（major/assertion「无状态码，不可判定」+ major/fact
+   * 「与自定 HTTP200 口径自相矛盾」）。
+   *
+   * 门禁原来把「4xx」当成合格状态码判据（inspectAssertion 的 status 模式命中），
+   * 于是一份**自己声明不存在 4xx** 的交付物，靠 4xx 断言拿到了「可判定」。
+   * 判据：需求给了业务码体系（successCode 或码表），且断言用的是**区间**（2xx/4xx/5xx）
+   * 而非具体三位码 → 判不可判定（该场景下唯一有效判据是具体业务码）。
+   * 具体三位码（200/401）不受影响：它至少是唯一可判的。
+   */
+  const hasCodeSystem = !!successCode || errorCodes.length > 0;
+  if (hasCodeSystem) {
+    /**
+     * 否定/限定语再收紧（2026-12-10 二次修）
+     *
+     * 生产 TC-014 的断言是 `HTTP 状态码 200（非 5xx）` —— 有效判据是那个**具体的 200**，
+     * 括号里的「非 5xx」只是补充说明。原判据只回看 10 个字符，且要求否定词在
+     * 「返回」之前，`（非 5xx）` 抓不到 → 判成「用 5xx 作判据」，14 条误杀。
+     *
+     * 现在：① 回看窗口放到 12 字；② 认「非」「不得」「不」等直接否定；
+     * ③ 括号包裹的区间（`（非 5xx）`/`(非5xx)`）同样视为说明。
+     */
+    const isNegatedRange = (text, index) => {
+      const before = text.slice(Math.max(0, index - 12), index);
+      // 「非 5xx」「（非5xx）」：否定词与区间之间只允许空白
+      if (/(?:不|非|不得|不应|不能|禁止|避免|无)\s*(?:返回|出现|产生)?\s*\(?\s*$/.test(before)) return true;
+      /**
+       * 「5xx 响应数均为 0」「5xx 数为 0」是**统计计数器**，不是期望状态码（2026-12-10）
+       *
+       * 生产 TC-091：「两接口 HTTP 5xx 响应数均为 0」——期望值是那个 0，
+       * 5xx 只是被统计的对象。判它「用 5xx 当判据」是误杀。
+       */
+      const after = text.slice(index, index + 28).replace(/^(?:HTTP\s*)?/i, '');
+      if (/^\s*[1-5]xx\s*(?:响应)?\s*(?:数|条数|次数|计数)/i.test(after)) return true;
+      if (/^\s*[1-5]xx[\s\S]{0,10}?(?:均为|为|=|＝)\s*0\b/i.test(after)) return true;
+      return false;
+    };
+    const ranges = new Set();
+    for (const m of e.matchAll(/\b(?:HTTP\s*)?([1-5]xx)\b/gi)) {
+      if (isNegatedRange(e, m.index)) continue;
+      ranges.add(m[1].toLowerCase());
+    }
+    // 句子里已经有具体三位码（200/401）时，区间只是补充说明，不再单独判。
+    // 但「P95≤500ms」「1000 次/分钟」这类数字不是状态码 —— 必须带 HTTP/状态码语境
+    // （2026-12-10：TC-091 的 500ms 被当成 5xx 判据，属误杀）
+    const STATUS_CONTEXT = /(?:HTTP|状态码|响应码|返回码|status)/i;
+    const concreteStatus = [...e.matchAll(/\b([1-5]\d{2})\b/g)]
+      .filter((m) => {
+        if (/\b[1-5]xx\b/i.test(e.slice(Math.max(0, m.index - 8), m.index + 4))) return false;
+        const around = e.slice(Math.max(0, m.index - 14), m.index + 4);
+        return STATUS_CONTEXT.test(around);
+      });
+    if (ranges.size && !concreteStatus.length) {
+      issues.push(
+        `原文已有业务码体系，断言却用状态码区间（${[...ranges].join('/')}）——`
+        + '该需求唯一有效判据是具体业务码（如 resultCode=成功码），区间无法落到唯一码值',
+      );
+    }
+  }
 
   // 先把「否定提及」剔掉再判「是否断言成功」。
   // 「返回 130032（traceId不能为空），不得返回 103000」是一条**正确且唯一**的断言，
@@ -2215,6 +2292,22 @@ export function checkPlaintextCredentials(text) {
   const empty = { hits: [], overLimit: false };
   if (!src) return { ...empty, skipped: 'no-text' };
 
+  /**
+   * 「password=32 位十六进制」不一定是明文凭据（2026-12-10）
+   *
+   * 生产 5fc4d268：门禁报 1 条明文凭据，实际是
+   * 「password=8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f（"123456" 用同一密钥加密的密文）」。
+   * 这是用例构造的 AES 密文样例，全文另有大量同样形态的密文；
+   * 判它泄漏明文凭据是**误判**，会把「构造密文用例」这种正确做法判成缺陷。
+   *
+   * 判据收窄为「这个值能不能被当成可直接使用的凭据」：
+   *   · 出现的标签是 password/pwd/passwd，且该行明确写着「密文/AES 加密/加密后」→ 不是明文；
+   *   · 纯 32 位十六进制且全小写（MD5/AES 输出形态）→ 不是人手写得出的凭据。
+   * 仍然判的：ClientSecret/AppSecret/api key 这类**密钥本身**（它们本来就长 32 位十六进制，
+   * 无法靠形态区分，只能靠标签），以及带大小写混合的真凭据。
+   */
+  const CIPHER_LABEL = /(?:password|passwd|pwd)/i;
+  const CIPHER_CONTEXT = /密文|AES\s*加密|加密后|加密得到|ciphertext/i;
   // 标签与值之间可能隔着 markdown 标记、粗体、表格分隔符、中文说明（2026-12-03）
   // 实测 37280014 的写法是「**ClientSecret**：AbCd1234…」或表格里「| ClientSecret | AbCd… |」
   const LABEL = /(?:ClientSecret|AppSecret|api[_-]?key|secret[_-]?key|access[_-]?key|password|passwd|pwd)[*`\s]*[=:：|]?[*`\s]*\|?\s*([A-Za-z0-9_\-+/=.]{16,64})\b/gi;
@@ -2233,7 +2326,17 @@ export function checkPlaintextCredentials(text) {
     const hasDigit = /\d/.test(v);
     if (v.length < 16) continue;
     if (!((hasUpper && hasLower) || (hasDigit && (hasUpper || hasLower)))) continue;
-    hits.push({ label: m[0].split(/[=:：]/)[0].trim(), valuePreview: `${v.slice(0, 4)}…${v.slice(-3)}` });
+    // 密文样例豁免：password 标签 + 同行写明是加密产物
+    const label = m[0].split(/[=:：|]/)[0].trim();
+    if (CIPHER_LABEL.test(label)) {
+      const lineStart = src.lastIndexOf('\n', m.index) + 1;
+      const lineEnd = src.indexOf('\n', m.index);
+      const line = src.slice(lineStart, lineEnd === -1 ? undefined : lineEnd);
+      if (CIPHER_CONTEXT.test(line)) continue;
+      // 纯 32 位小写十六进制是 MD5/AES 输出形态，不是人手写的明文口令
+      if (/^[0-9a-f]{32}$/.test(v)) continue;
+    }
+    hits.push({ label, valuePreview: `${v.slice(0, 4)}…${v.slice(-3)}` });
   }
   // 去重（同一密钥在全文出现多次只报一次）
   const seen = new Set();
@@ -2433,14 +2536,45 @@ export function checkCaseDataConsistency(cases) {
       // 三处比对直接空转（实测 TC-009 因此漏判）。
       const f = String(field)
         .replace(/^(?:传|传入|传递|设置|置为|取|使用|携带|带上|修改为|改为|填|填写|输入|发送|提交|请求)/, '')
+        // 下划线与驼峰归一（2026-12-10）：前置写 claw_uid、输入/步骤写 clawUid，
+        // 归一前会被当成两个字段，一个「只在前置出现」、另一个「只在另外两处出现」，
+        // 比对直接空转（或在错位后误报）。
+        .replace(/[_\-\s]/g, '')
         .toLowerCase();
       if (/^(?:true|false|null|undefined)$/i.test(value)) return;
+      /**
+       * 变量名 / 占位符不是字面值（2026-12-10）
+       *
+       * 生产 5fc4d268 的 TC-010/TC-011 被误判：
+       *   输入数据「clawUid=20240520…（64 字符）」，步骤「构造 64 个字符的字符串 S64…
+       *   Body 传 clawUid=S64」
+       * 步骤里的 S64 是**上一步定义好的变量名**，执行者照着做完全能做；
+       * 判它「与输入数据的字面值不一致」是误杀。
+       *
+       * 判据：形如 `字母+数字`（S64、N128、SIGN048、TC01）且长度 < 8 的，视为变量名；
+       * 真实标识符（CID139MAIL0001、CT20261204000001）都长得多，不会撞上。
+       */
+      if (/^[A-Za-z]{1,6}\d{1,3}$/.test(value)) return;
       if (!map.has(f)) map.set(f, new Set());
       map.get(f).add(value);
     };
-    const src = String(text || '');
+    const src = String(text || '')
+      /**
+       * 先剥掉 `Header:` / `Body:` / `Query:` 这类**分组前缀**（2026-12-10）
+       *
+       * 生产 TC-001 的输入列写作
+       *   `Header: clientId=CID139MAIL0001、timestamp=…`
+       * 正则先看到 `Header:` 就吃成 `Header=clientId`，真正的 clientId 被吞掉，
+       * 于是这条检查对它完全空转（61 条里 24 条 clientId 冲突全靠别处兜住）。
+       * 把分组前缀的冒号去掉，后面的 `clientId=` 就能正常匹配。
+       */
+      .replace(/\b(?:Header|Headers|Body|Query|Path|Cookie|响应体|请求头|请求体|入参|出参)\s*[:：]/gi, ' ');
     // ① 带数字的标识符型取值（ID/码值/时间戳）
-    for (const m of src.matchAll(/([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]{1,24})\s*[=:：]\s*["“']?([A-Za-z0-9_\-]{3,40})["”']?/g)) {
+    //
+    // 值后面不能再跟 `=`/`:`（2026-12-10 修）：`Header: clientId=CID139MAIL0001`
+    // 会被解析成 `Header=clientId`，把真正的 clientId 吞掉，
+    // 于是这条检查在「Header: / Body: 」这类写法上完全空转（生产 TC-001 正是这种）。
+    for (const m of src.matchAll(/([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]{1,24})\s*[=:：]\s*["“']?([A-Za-z0-9_\-]{3,40})["”']?(?![=:：])/g)) {
       if (/\d/.test(m[2])) push(m[1], m[2]);
     }
     // ② 引号包裹的长串（长度构造、密文、长描述），无论含不含数字
@@ -2480,7 +2614,27 @@ export function checkCaseDataConsistency(cases) {
     const fields = new Set();
     for (const src of sources) for (const f of src.map.keys()) fields.add(f);
 
+    /**
+     * 逐请求唯一字段不参与「三处一致」判定（2026-12-10）
+     *
+     * 生产 5fc4d268 的这条检查报了 112 条，其中 37 条只差 traceId、15 条只差 timestamp：
+     *   「traceid（前置 TR20261204103000171 vs 步骤 TR20261204103000211）」
+     * 而 traceId 的定义就是「请求唯一跟踪标识」——**每条请求本来就该不同**，
+     * 用例里第 1/2/3 次请求用不同 traceId 是**正确做法**（防重放）。
+     * 把它判成「三处数据不一致」是误杀，而且这类行改不掉：
+     * 无论模型怎么改，多条请求必然有多个 traceId。
+     *
+     * sign 同理：签名是「按本次请求的 clientId+timestamp+traceId+…」算出来的，
+     * traceId 一变 sign 必然变。只有「同一个 timestamp 却给出两个不同 sign」才可疑，
+     * 那种情况由 formatSelf / signFormat 检查负责，不在这里判。
+     *
+     * 判据：这些字段名一律跳过；其余字段（clientId/clawUid/skillName/creditToken…）
+     * 的跨处不一致仍然是真缺陷（生产 TC-001 前置 CID139MAIL0001 vs 步骤 C139APP001 就是）。
+     */
+    const PER_REQUEST_FIELD = /^(?:traceid|requestid|reqid|nonce|sign|signature|timestamp|ts|servertime|service_time)$/i;
+
     for (const field of fields) {
+      if (PER_REQUEST_FIELD.test(field)) continue;
       const holders = sources.filter((src) => src.map.has(field));
       if (holders.length < 2) continue;
       // 只要任意两处存在「完全不相交」的取值集合，就说明数据对不上
@@ -2705,7 +2859,7 @@ export function checkDeclaredFormatSelfConsistency(cases) {
  * @param {Array} cases
  * @returns {{total:number, groups:number, violations:Array, overLimit:boolean}}
  */
-export function checkCodeConsistencyPerEndpoint(cases) {
+export function checkCodeConsistencyPerEndpoint(cases, ctx = {}) {
   const list = Array.isArray(cases) ? cases : [];
   const empty = { total: 0, groups: 0, violations: [], overLimit: false };
   if (!list.length) return { ...empty, skipped: 'no-cases' };
@@ -2715,7 +2869,8 @@ export function checkCodeConsistencyPerEndpoint(cases) {
     const expected = String(c.expected || '');
     // 否定/多选写法不参与一致性判定
     if (/或|不等于|≠|非成功码|任选/.test(expected)) continue;
-    const codes = [...expected.matchAll(/result_?code\s*[=:：]\s*["“']?(\d{4,8})["”']?/gi)].map((m) => m[1]);
+    // JSON 形态 `"resultCode": "103000"` 键名后的引号在冒号之前（2026-12-10）
+    const codes = [...expected.matchAll(/result_?code["”']?\s*[=:：]\s*["“']?(\d{4,8})["”']?/gi)].map((m) => m[1]);
     if (!codes.length) continue;
 
     const steps = String(c.steps || '');
@@ -2731,10 +2886,47 @@ export function checkCodeConsistencyPerEndpoint(cases) {
     // 同一个接口在**正常路径**上只能有一个成功码 —— 这才是真矛盾。
     const layer = String(c.layer || '').trim() || '正常';
     if (layer !== '正常') continue;
+
+    /**
+     * 原文码表里定义为失败的码不算「成功码套数」（2026-12-10）
+     *
+     * 生产 5fc4d268 的 preAuth 被报「3 套成功码：103001/103000/103101」，
+     * 但原文码表写得很清楚：103001=返回授权页、103000=成功、103101=错误的请求签名。
+     * 前两个是**不同分支**（未绑定 / 已绑定）的成功返回，同一接口出现它们是正常的；
+     * 103101 是错误码，出现在「正常」层本身就该判（已由 miscodedSuccess 负责，
+     * 且确定性修复会把「成功码 … 103101」改成 103000）。
+     *
+     * 把它们混在一起数「几套成功码」，会得出「3 套」这种看不出问题的结论，
+     * 也没法据此修——模型不知道该把哪个改成哪个。这里只数**真正的成功码**。
+     */
+    const codeTable = ctx.codeTable && typeof ctx.codeTable === 'object' ? ctx.codeTable : {};
+    const successLike = codes.filter((code) => {
+      const desc = codeTable[code];
+      // 码表里明确是失败描述 → 不是成功码，不计入
+      return !(desc && CODE_DESC_FAILS.test(String(desc)));
+    });
+    if (!successLike.length) continue;
+
+    /**
+     * 一条用例内显式写出分支条件的，不算「多套码」（2026-12-10）
+     *
+     * 生产 TC-001 的预期是
+     *   「当 uid_binding 中不存在该 claw_uid 的绑定记录时 resultCode="103001"…
+     *     当 uid_binding 中存在有效绑定记录时 resultCode="103000"…」
+     * 这是**正确的分支写法**：执行者知道要按哪个条件取哪个结论，
+     * 判它「两套成功码」是误杀。
+     *
+     * 判据：预期文本里出现两个及以上「当/若/如果…时」条件从句 → 视为分分支声明，
+     * 这条不计入一致性统计（真正该判的是 TC-007 vs TC-012 那种：
+     * 前置条件完全相同、却给出不同码）。
+     */
+    const branchClauses = (String(expected).match(/(?:当|若|如果)[^。；;]{2,60}时/g) || []).length;
+    if (branchClauses >= 2) continue;
+
     const key = `${path}|${layer}`;
     if (!groups.has(key)) groups.set(key, new Map());
     const bucket = groups.get(key);
-    for (const code of codes) {
+    for (const code of successLike) {
       if (!bucket.has(code)) bucket.set(code, []);
       if (bucket.get(code).length < 3) bucket.get(code).push(c.id || '');
     }
@@ -2745,10 +2937,14 @@ export function checkCodeConsistencyPerEndpoint(cases) {
     if (bucket.size < 2) continue;
     const [path, layer] = key.split('|');
     const detail = [...bucket.entries()].map(([code, ids]) => `${code}(${ids.join('/')})`).join(' vs ');
+    // caseIds（2026-12-10）：让这条违规能挂到具体用例行上，
+    // 否则它只体现在文档级 codeConsistencyPass=false，外科式修复无从下手。
+    const caseIds = [...new Set([...bucket.values()].flat())].filter(Boolean);
     violations.push({
       path,
       layer,
       codes: [...bucket.keys()],
+      caseIds,
       detail: `${path} 在「${layer}」层出现 ${bucket.size} 套成功码：${detail}`,
     });
   }
@@ -3167,6 +3363,8 @@ export function checkDeliverable(text, options = {}) {
     codeTable: reqCtx.codeTable || {},
     endpoints: reqCtx.endpoints || [],
     successCode: reqCtx.successCode && reqCtx.successCode.code ? reqCtx.successCode.code : '',
+    // 错误码清单（2026-12-10）：inspectAssertion 据此判「原文有码体系却断言 4xx 区间」
+    errorCodes: Array.isArray(reqCtx.errorCodes) ? reqCtx.errorCodes : [],
   };
   const results = cases.map((c) => ({ ...inspectCase(c, ctx), caseRef: c }));
 
@@ -3354,7 +3552,11 @@ export function checkDeliverable(text, options = {}) {
   const formatSelfPass = !fmtSelf.overLimit;
 
   // ⑨ 同一接口同一层级的成功码必须一致（2026-12-01）
-  const codeConsistency = checkCodeConsistencyPerEndpoint(cases);
+  // ctx.codeTable 传进来是为了排除「码表里定义为失败的码」——
+  // 那些不是成功码，混进来只会让结论说不清（2026-12-10）
+  const codeConsistency = checkCodeConsistencyPerEndpoint(cases, {
+    codeTable: (options.reqContext && options.reqContext.codeTable) || {},
+  });
   const codeConsistencyPass = !codeConsistency.overLimit;
 
   // ⑩ 边界档位必须真对应不同输入（2026-12-01）
@@ -3389,6 +3591,52 @@ export function checkDeliverable(text, options = {}) {
    * 标进 cases 之后，外科式修复会按行返回修正后的预期结果/执行步骤，
    * 单批 8 条、单批 1 分钟，几百条用例也能在几分钟内清干净。
    */
+  /**
+   * 把「行级违规」挂到对应用例上（2026-12-10）
+   *
+   * 这是「修不动」的根因：dataConsistency / codeConsistency / signFormat 判出
+   * 文档级 pass=false，但**没有一条进 cases 待修清单**，外科式修复因此拿不到它们，
+   * 每轮重试原样复发（生产 5fc4d268 四轮审核都点同一条「clientId 前后不一致」）。
+   *
+   * 判据与 templateResidue 完全相同：违规本身带用例编号 → 就是这一行的问题
+   * → 必须标进 cases，模型才能按行改。
+   * 只有「文档级、无对应行」的问题（如明文凭据全文泄漏）才留在文档级。
+   */
+  const attachRowViolations = (violations, reason) => {
+    if (!Array.isArray(violations) || !violations.length) return;
+    const byId = new Map();
+    for (const v of violations) {
+      if (!v || !v.id) continue;
+      const key = String(v.id).trim();
+      // 同一行可能有多个字段冲突，合并成一条，避免 detail 重复叠字
+      const prev = byId.get(key);
+      if (prev) prev.extra.push(v);
+      else byId.set(key, { detail: v.detail || '', extra: [v] });
+    }
+    for (const r of results) {
+      const key = String(r.id || '').trim();
+      const hit = byId.get(key);
+      if (!hit) continue;
+      if (!Array.isArray(r.reasons)) r.reasons = [];
+      if (!r.reasons.includes(reason)) r.reasons.push(reason);
+      r.usable = false;
+      if (hit.detail && !String(r.detail || '').includes(hit.detail)) {
+        r.detail = r.detail ? `${r.detail}；${hit.detail}` : hit.detail;
+      }
+    }
+  };
+
+  // 三处声明数据不一致（前置/输入/步骤）——行级，可外科式修复输入列与步骤
+  attachRowViolations(dataConsistency.violations, 'dataConsistency');
+  // 同接口正常层出现多套成功码——行级，改哪一条都行，让模型统一到原文的码
+  attachRowViolations(codeConsistency.violations.flatMap((v) => (
+    Array.isArray(v.caseIds)
+      ? v.caseIds.map((id) => ({ id, detail: v.detail }))
+      : []
+  )), 'codeConsistency');
+  // sign 格式与需求声明的算法不一致——行级，改输入/步骤里的 sign
+  attachRowViolations(signFormat.violations, 'signFormat');
+
   if (residue.violations && residue.violations.length) {
     const byId = new Map();
     for (const v of residue.violations) {
@@ -3941,6 +4189,157 @@ function inferLayerFromRow(rowText) {  const t = String(rowText || '');
 }
 
 /**
+ * 确定性修正「同一用例内三处数据不一致」（2026-12-10）
+ *
+ * 生产 5fc4d268 四轮审核都在点同一件事：
+ *   「TC-001/002/003/… 前置写 clientId=CID139MAIL0001，步骤 Header 改 C139APP001，
+ *     签名密钥随之不同，无法直接执行」
+ * 门禁早已判出（checkCaseDataConsistency 61 条），但**只判不修**：
+ * 外科式修复要模型逐条改两列，8 条一批，几百条要几十轮，且模型经常把值改反。
+ * 这是纯机械问题——输入数据列是「本用例的准绳」，把前置/步骤里同字段的值
+ * 统一成输入列那个即可。
+ *
+ * 只在「该字段在输入数据列有且仅有一个值」时动手（多值说明是不确定/参数化写法，
+ * 强行统一会改坏）；逐请求字段（traceId/sign/timestamp）不动，它们本来就该不同。
+ *
+ * @param {string} text
+ * @returns {{ text:string, applied:number }}
+ */
+export function applyDataConsistencyRepair(text) {
+  const src = String(text || '');
+  const lines = src.split('\n');
+  const PER_REQUEST_FIELD = /^(?:traceid|requestid|reqid|nonce|sign|signature|timestamp|ts|servertime|service_time)$/i;
+
+  // 定位表头，拿到列索引
+  const headerIdx = lines.findIndex((l) => /^\s*\|/.test(l) && /用例编号/.test(l) && /输入数据/.test(l));
+  if (headerIdx < 0) return { text: src, applied: 0 };
+  const header = lines[headerIdx].trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
+  const headerMap = mapHeader(header);
+  const iPre = headerMap.precondition;
+  const iInput = headerMap.input;
+  const iSteps = headerMap.steps;
+  const iId = headerMap.id;
+  if (iInput === undefined || (iPre === undefined && iSteps === undefined)) {
+    return { text: src, applied: 0 };
+  }
+
+  // 单行解析：抽「字段=值」（与 checkCaseDataConsistency 同口径，但要保留字面值）
+  const fieldValues = (cell) => {
+    const out = new Map();
+    // 分组前缀先剥掉（与 checkCaseDataConsistency 同修法，见那边注释）
+    const s = String(cell || '')
+      .replace(/\b(?:Header|Headers|Body|Query|Path|Cookie|响应体|请求头|请求体|入参|出参)\s*[:：]/gi, ' ');
+    // `Header: clientId=xxx` 会把键名捕获成 Header（值 clientId 又被下一轮吞掉），
+    // 值后禁止紧跟 =/: 即可避免（2026-12-10，与 checkCaseDataConsistency 同修法）
+    for (const m of s.matchAll(/([A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5]{1,24})\s*[=:：]\s*["“']?([A-Za-z0-9_\-]{3,40})["”']?(?![=:：])/g)) {
+      if (!/\d/.test(m[2])) continue;
+      if (/^[A-Za-z]{1,6}\d{1,3}$/.test(m[2])) continue;      // 变量名
+      if (/^(?:true|false|null|undefined)$/i.test(m[2])) continue;
+      const f = m[1].replace(/^(?:传|传入|传递|设置|置为|取|使用|携带|带上|修改为|改为|填|填写|输入|发送|提交|请求)/, '')
+        .replace(/[_\-\s]/g, '')          // 与 checkCaseDataConsistency 同口径
+        .toLowerCase();
+      if (!out.has(f)) out.set(f, new Set());
+      out.get(f).add(m[2]);
+    }
+    return out;
+  };
+
+  let applied = 0;
+  let i = headerIdx + 2;
+  while (i < lines.length) {
+    if (!/^\s*\|/.test(lines[i])) { i += 1; continue; }
+    const cells = lines[i].trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
+    if (/^[-:\s|]+$/.test(cells.join(''))) { i += 1; continue; }
+    if (cells.length < header.length - 1) { i += 1; continue; }
+
+    const inputVals = fieldValues(cells[iInput]);
+    // 前置/步骤里的值也收一份：输入列没写这个字段时（TC-004 的 clientId
+    // 只出现在前置与步骤里），要能拿另外两处当准绳回溯，否则这条永远修不掉。
+    const preVals = iPre !== undefined ? fieldValues(cells[iPre]) : new Map();
+    const stepVals = iSteps !== undefined ? fieldValues(cells[iSteps]) : new Map();
+
+    // 合并：字段 → 各来源的取值集合
+    const allFields = new Map();
+    const mergeInto = (src, name) => {
+      for (const [f, vals] of src) {
+        if (!allFields.has(f)) allFields.set(f, []);
+        allFields.get(f).push({ name, vals: [...vals] });
+      }
+    };
+    mergeInto(inputVals, 'input');
+    mergeInto(preVals, 'pre');
+    mergeInto(stepVals, 'steps');
+    if (!allFields.size) { i += 1; continue; }
+
+    let rowChanged = false;
+    for (const [field, holders] of allFields) {
+      if (PER_REQUEST_FIELD.test(field)) continue;
+      /**
+       * 选准绳（2026-12-10）
+       *
+       * 优先输入数据列（它是「本用例的测试数据」）；输入列没写这个字段时，
+       * 用出现次数最多的那个值（多数派）—— 少数派才是笔误。
+       * 两个值各出现一次时无从判断，跳过（宁可漏修，不改坏）。
+       */
+      const inputHolder = holders.find((h) => h.name === 'input' && h.vals.length === 1);
+      let canonical = '';
+      if (inputHolder) canonical = inputHolder.vals[0];
+      else {
+        const freq = new Map();
+        for (const h of holders) for (const v of h.vals) freq.set(v, (freq.get(v) || 0) + 1);
+        const sorted = [...freq.entries()].sort((a, b) => b[1] - a[1]);
+        if (sorted.length >= 2 && sorted[0][1] > sorted[1][1]) canonical = sorted[0][0];
+        // 平票（各出现一次）：用前置条件的值。前置描述的是用例执行时的状态，
+        // 步骤必须在这个状态下操作；两处各说一个值时以后者为准更符合语义。
+        if (!canonical) {
+          const preHolder = holders.find((h) => h.name === 'pre' && h.vals.length === 1);
+          if (preHolder) canonical = preHolder.vals[0];
+        }
+      }
+      if (!canonical) continue;
+      /**
+       * 替换用的键名正则必须覆盖**原文的写法**，而不是归一化后的写法（2026-12-10）
+       *
+       * bug：field 是归一化后的 `clawuid`（去了下划线），而原文写的是 `claw_uid`，
+       * 正则匹配不上 → 该字段被跳过；接着轮到字段 `uid`，它用 `uid\s*[=:：]`
+       * 匹配到了 `claw_uid=2024…` 里的 `uid=2024…`，于是把 clawUid 的值
+       * 换成了 uid 的值（U10086），自己制造了一条不一致。
+       *
+       * 修法：① 把 field 拆回「字母段」用 [_-]? 连接，可匹配 claw_uid / clawUid / clawuid；
+       * ② 左边界用「非字母数字下划线」，`uid=…` 不会命中 `claw_uid=…`；
+       * ③ 右边界同样要求非字母数字，避免 key 前缀命中（`uid` 命中 `uid_hash`）。
+       */
+      const fieldPattern = field.split(/(?=[A-Z])|(?<=[a-z])(?=[0-9])/)
+        .filter(Boolean)
+        .map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+        .join('[_\\-]?');
+      const re = new RegExp(
+        `(?<![A-Za-z0-9_\\-])(${fieldPattern}\\s*[=:：]\\s*["“']?)([A-Za-z0-9_\\-]{3,40})`,
+        'gi',
+      );
+      // 前置条件与执行步骤里的同字段值替换成准绳
+      for (const ci of [iPre, iSteps]) {
+        if (ci === undefined || ci === iInput) continue;
+        const before = cells[ci];
+        if (!before) continue;
+        const after = before.replace(re, (whole, head, val) => {
+          if (val === canonical) return whole;
+          if (/^[A-Za-z]{1,6}\d{1,3}$/.test(val)) return whole;   // 变量名不动
+          return `${head}${canonical}`;
+        });
+        if (after !== before) { cells[ci] = after; rowChanged = true; }
+      }
+    }
+    if (rowChanged) {
+      applied += 1;
+      lines[i] = `| ${cells.join(' | ')} |`;
+    }
+    i += 1;
+  }
+  return { text: lines.join('\n'), applied };
+}
+
+/**
  * 确定性替换泛指账号代号（「账号 A 登录…」→ 具体手机号）
  *
  * 实测任务 a547493f：46 条系统生成的 DC 用例全部写「用测试账号 A 登录活动页」，
@@ -4213,11 +4612,21 @@ export function buildSurgicalRepairPrompt(report, options = {}) {
     // 2026-12-09：成功码用了错误码（改预期结果）/ 引用了不存在的接口（改前置+步骤）
     if (c.reasons.includes('miscodedSuccess')) needs.push('预期结果');
     if (c.reasons.includes('phantomEndpoint')) needs.push('执行步骤+前置条件');
+    // 2026-12-10：三处数据不一致 / 同接口多套成功码 / sign 形态不符
+    // 这三项以前只判文档级、不进待修清单，于是每轮重试原样复发。
+    if (c.reasons.includes('dataConsistency')) needs.push('输入数据+执行步骤+前置条件');
+    if (c.reasons.includes('codeConsistency')) needs.push('预期结果');
+    if (c.reasons.includes('signFormat')) needs.push('输入数据+执行步骤');
     return needs;
   });
   // 只要有任一待修用例需要改「输入数据」，补丁表就带上该列
+  // （2026-12-10 扩展：dataConsistency / signFormat 也要改输入列，漏了这两项模型改不到）
+  const NEEDS_INPUT_REASONS = ['placeholderInput', 'declaredLengthMismatch', 'dataConsistency', 'signFormat'];
   const anyNeedsInput = targets.some((c) => c.reasons
-    && c.reasons.some((r) => ['placeholderInput', 'declaredLengthMismatch'].includes(r)));
+    && c.reasons.some((r) => NEEDS_INPUT_REASONS.includes(r)));
+  // 前置条件列同理：dataConsistency 的冲突可能出在前置条件，没有这一列就修不干净
+  const anyNeedsPrecondition = targets.some((c) => c.reasons
+    && c.reasons.some((r) => ['placeholderPrecondition', 'dataConsistency', 'phantomEndpoint'].includes(r)));
   const rowLines = targets.map((c, i) => {
     const ref = c.caseRef || {};
     const needs = rowNeeds[i];
@@ -4226,7 +4635,7 @@ export function buildSurgicalRepairPrompt(report, options = {}) {
       ? `${base} ${String(ref.input || '').replace(/\|/g, '\\|')} |`
       : base;
     // 前置条件列只在本次有该类待修时输出，避免无谓拉宽补丁表
-    const withPre = targets.some((t) => t.reasons.includes('placeholderPrecondition'))
+    const withPre = anyNeedsPrecondition
       ? `${withInput} ${String(ref.precondition || '').replace(/\|/g, '\\|')} |`
       : withInput;
     return `${withPre} ${ref.expected || ''} | ${ref.steps || ''} | ${needs.join('+')} |`;
@@ -4237,7 +4646,11 @@ export function buildSurgicalRepairPrompt(report, options = {}) {
   const needsResidueFix = targets.some((c) => c.reasons.includes('templateResidue'));
   // 前置条件列（2026-12-04）：placeholderPrecondition 只能靠改这一列修。
   // 以前提示词只写「执行步骤+前置条件」，但补丁表里没有这一列，模型回了也替换不上。
-  const needsPreconditionFix = targets.some((c) => c.reasons.includes('placeholderPrecondition'));
+  // 2026-12-10：dataConsistency 的冲突可能出在前置条件上，同样需要这一列。
+  const needsPreconditionFix = anyNeedsPrecondition;
+  const needsConsistencyFix = targets.some((c) => c.reasons.includes('dataConsistency'));
+  const needsCodeConsistencyFix = targets.some((c) => c.reasons.includes('codeConsistency'));
+  const needsSignFormatFix = targets.some((c) => c.reasons.includes('signFormat'));
 
   // 断言规则按被测类型分流：这是 AI 应用与传统软件最核心的差异
   const assertionRule = isAiApp
@@ -4285,6 +4698,32 @@ export function buildSurgicalRepairPrompt(report, options = {}) {
       + '（构造对应长度的字符串），名称与实际长度必须一致。'
     : '';
 
+  /**
+   * 三处数据不一致 / 同接口多套成功码 / sign 形态不符（2026-12-10）
+   *
+   * 这三项以前只判文档级不进待修清单，模型根本没有机会改。
+   * 现在挂到了行上，必须同时给出「怎么改才对」，否则模型会把两个值随便挑一个，
+   * 下一轮还是不一致。
+   */
+  const consistencyRule = needsConsistencyFix
+    ? '2c. 若「需修复」列含 `dataConsistency`（同一用例的前置条件/输入数据/执行步骤数据对不上）：'
+      + '**以输入数据列为准**，把前置条件与执行步骤里同一字段的取值改成与输入数据列完全一致；'
+      + '逐请求变化的字段（traceId、timestamp、签名）除外——它们本来就每条请求不同，'
+      + '但必须保证「输入数据里写的那个值」就是步骤里第一次请求用的那个值。'
+    : '';
+  const codeConsistencyRule = needsCodeConsistencyFix
+    ? '2d. 若「需修复」列含 `codeConsistency`（同一接口在「正常」层出现多套成功码）：'
+      + '把这条用例的成功码统一成**原文返回码表里该接口真正的成功码**；'
+      + '不同分支（如「未绑定返回授权页」vs「已绑定返回令牌」）确实是不同码时，'
+      + '请在用例名称或前置条件里写清分支条件，让同一个码只对应一个分支。'
+    : '';
+  const signFormatRule = needsSignFormatFix
+    ? '2e. 若「需修复」列含 `signFormat`（sign 形态与需求声明的算法不符）：'
+      + '按需求写的算法与长度重算 sign（如「Md5 对字符串 hash」→ 32 位十六进制），'
+      + '并确保输入数据与执行步骤里**同一个 sign 值**。'
+    : '';
+
+
   return [
     '【只修复下列用例，不要输出整份文档】',
     '',
@@ -4294,6 +4733,9 @@ export function buildSurgicalRepairPrompt(report, options = {}) {
     assertionRule,
     '2. 执行步骤需「操作对象 + 动作 + 数据」，用 1. 2. 3. 分步。',
     ...(needsInputFix ? [inputRule] : []),
+    ...(needsConsistencyFix ? [consistencyRule] : []),
+    ...(needsCodeConsistencyFix ? [codeConsistencyRule] : []),
+    ...(needsSignFormatFix ? [signFormatRule] : []),
     ...(needsResidueFix ? [residueRule] : []),
     ...(needsDimension ? [dimensionRule] : []),
     ...(needsLayer ? ['4. 「层级」列只能是 正常 / 边界 / 异常 三者之一。'] : []),

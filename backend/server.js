@@ -54,6 +54,7 @@ import {
   applyPhantomEndpointRepair as applyCasePhantomEndpointRepair,
   applyGenericAccountRepair as applyCaseGenericAccountRepair,
   applyRepeatedTokenRepair as applyCaseRepeatedTokenRepair,
+  applyDataConsistencyRepair as applyCaseDataConsistencyRepair,
   buildSurgicalRepairPrompt,
   spliceRepairedRows,
   applyLayerColumnRepair as applyCaseLayerRepair,
@@ -16111,6 +16112,18 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
           if (acctFixed.replaced > 0) {
             text = acctFixed.text;
             console.log(`[CaseGate] ${agentId} 自动替换泛指账号 ${acctFixed.replaced} 行`);
+          }
+
+          // 确定性统一「同一用例内三处数据不一致」（2026-12-10）
+          //
+          // 生产 5fc4d268 四轮审核都在点：「TC-001 前置 clientId=CID139MAIL0001，
+          // 步骤 Header 改 C139APP001，签名随之失效」。门禁判得出，但以前只判不修，
+          // 外科式修复要模型逐条改两列（8 条一批，几百条要几十轮）。
+          // 这是纯机械问题：输入数据列是准绳，把前置/步骤里同字段的值统一过去即可。
+          const dcFixed = applyCaseDataConsistencyRepair(text);
+          if (dcFixed.applied > 0) {
+            text = dcFixed.text;
+            console.log(`[CaseGate] ${agentId} 自动统一三处不一致的字段值 ${dcFixed.applied} 行`);
           }
 
           // 折叠残缺重复串（2026-12-07）
