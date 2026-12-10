@@ -63,6 +63,8 @@ import {
   parseCaseTable as parseCaseTableForCount,
   repairPlaceholderInput,
 } from './lib/case-quality-gate.js';
+// 按审核意见的外科式定点修复（2026-12-10）：只改被点名的行，不重生成整份
+import { buildReviewIssueRepairPrompt, shouldAcceptSurgicalRepair } from './lib/surgical-repair.js';
 import {
   classifyChatIntent,
   applyRowPatch as applyChatRowPatch,
@@ -18936,6 +18938,125 @@ function isExecutedWithResult(task) {
   return task.status === 'completed' || task.status === 'reviewing';
 }
 
+/**
+ * 按审核意见做外科式定点修复（2026-12-10）
+ *
+ * 用户要求：「修复不要重新生成，修复就是要在有问题的交付物基础上
+ * 按审核意见修复审核有问题的部分，这样就不会越修越差了」。
+ *
+ * 以前审核不通过时走 executeTaskAsync **全量重新生成**。实测代价（374bc1eb）：
+ *   第 1 轮门禁 65.5% → 修复到 98.5%（已合格），审核 76/73/76 未通过
+ *   第 2 轮「重执行」= 全量重生成 7 分钟 → 门禁跌回 66.4%
+ *         → 又花 9.5+18.3 分钟修回 99.7%
+ * 把已经合格的交付物扔掉重来，再花半小时修回同一水平，而且新内容会带来新问题
+ * —— 这就是「越修越差」。
+ *
+ * 现在：只让模型返回「被审核点名的用例的修正列」，本地按编号替换回原文档，
+ * 其余内容一个字节都不动。修完必须通过 shouldAcceptSurgicalRepair
+ * （可用率不能降、条数不能缩水、补丁必须真的匹配上），否则**保留原版**，
+ * 绝不用更差的结果覆盖。
+ *
+ * @returns {Promise<{ok:boolean, text?:string, replaced?:number, reason?:string}>}
+ */
+async function applyReviewIssueSurgicalRepair(task, issues, options = {}) {
+  const deliverable = String(task.result || '');
+  if (!deliverable.trim()) return { ok: false, reason: '交付物为空' };
+
+  const { prompt, targetIds, globalIssues } = buildReviewIssueRepairPrompt(deliverable, issues, {
+    maxItems: Number(process.env.REVIEW_REPAIR_MAX_ITEMS) || 40,
+  });
+  if (!prompt || !targetIds.length) {
+    return {
+      ok: false,
+      reason: globalIssues.length
+        ? `审核问题都落不到具体用例行（${globalIssues.length} 条全局性问题）`
+        : '审核问题没有点名任何用例',
+    };
+  }
+
+  const REPAIR_BATCH = Number(process.env.REVIEW_REPAIR_BATCH) || 8;
+  const REPAIR_TIMEOUT_MS = Number(process.env.REVIEW_REPAIR_TIMEOUT_MS) || 300000;
+  const requestContext = truncateForReview(String(task.originalInput || task.input || ''), 12000);
+
+  // 分批：只给本批的用例行 + 本批相关的问题，避免一次性几十行导致超时
+  const tableRows = new Map();
+  let promptHead = [];
+  let promptTail = [];
+  {
+    // 从完整 prompt 里切出表头与数据行，按批重组
+    const lines = prompt.split('\n');
+    const headIdx = lines.findIndex((l) => /^\|\s*用例编号\s*\|/.test(l));
+    promptHead = headIdx >= 0 ? lines.slice(0, headIdx + 2) : [];
+    for (const line of lines.slice(headIdx + 2)) {
+      if (!/^\s*\|/.test(line)) break;
+      const id = line.split('|')[1]?.trim();
+      if (id) tableRows.set(id, line);
+    }
+    if (!tableRows.size) return { ok: false, reason: '补丁表构造失败' };
+    const tailStart = lines.findIndex((l) => /^##\s*审核问题清单/.test(l));
+    promptTail = tailStart >= 0 ? lines.slice(tailStart) : [];
+  }
+
+  const ids = [...tableRows.keys()];
+  let patchedMarkdown = '';
+  let failedBatches = 0;
+  for (let i = 0; i < ids.length; i += REPAIR_BATCH) {
+    const slice = ids.slice(i, i + REPAIR_BATCH);
+    const body = [
+      ...promptHead,
+      ...slice.map((id) => tableRows.get(id)),
+      '',
+      ...promptTail,
+    ].join('\n');
+    try {
+      const out = await callDeepSeekRewrite([
+        { role: 'system', content: '你是测试用例评审专家，只输出要求格式的 Markdown 表格，不输出任何解释文字。' },
+        { role: 'user', content: `${body}\n\n【原始需求（改写预期结果时以此为准）】\n${requestContext}` },
+      ], { timeoutMs: REPAIR_TIMEOUT_MS, maxTokens: 16000, userId: options.userId || task.userId });
+      if (out && out.usage) {
+        // 修复批次是真实计费调用，计入任务成本
+        task.inputTokens = (Number(task.inputTokens) || 0) + (Number(out.usage.prompt_tokens) || 0);
+        task.outputTokens = (Number(task.outputTokens) || 0) + (Number(out.usage.completion_tokens) || 0);
+      }
+      const content = String(out?.content || '').trim();
+      if (content) patchedMarkdown += `${content}\n`;
+      else failedBatches += 1;
+    } catch (e) {
+      failedBatches += 1;
+      console.warn(`[ReviewRepair] 批次 ${Math.floor(i / REPAIR_BATCH) + 1} 失败: ${e.message}`);
+    }
+  }
+
+  if (!patchedMarkdown.trim()) {
+    return { ok: false, reason: `所有修复批次都失败（${failedBatches}）` };
+  }
+
+  // 本地按用例编号把修正后的列替换回原文档，其余内容完全不动
+  const spliced = spliceRepairedRows(deliverable, patchedMarkdown);
+  if (!spliced.replaced) {
+    return { ok: false, reason: '修复补丁未匹配到任何用例（格式不符）' };
+  }
+
+  // 硬闸门：修完必须比之前更好，否则保留原版（这是「越修越差」的最后一道防线）
+  const before = checkCaseQuality(deliverable, {
+    originalInput: String(task.originalInput || ''),
+    minUsabilityRate: CASE_QUALITY_MIN_RATE,
+    requireDimension: true,
+    minProbeCoverage: CASE_QUALITY_MIN_PROBE_COVERAGE,
+  });
+  const after = checkCaseQuality(spliced.text, {
+    originalInput: String(task.originalInput || ''),
+    minUsabilityRate: CASE_QUALITY_MIN_RATE,
+    requireDimension: true,
+    minProbeCoverage: CASE_QUALITY_MIN_PROBE_COVERAGE,
+  });
+  const verdict = shouldAcceptSurgicalRepair(before, after, spliced);
+  if (!verdict.accept) {
+    return { ok: false, reason: `${verdict.reason}（已保留原版）` };
+  }
+  return { ok: true, text: spliced.text, replaced: spliced.replaced };
+}
+
 async function executeTaskWithReview(task, userId = null) {
   console.log(`[TaskWithReview] Starting task ${task.id} with agent ${task.agent} (requireReview=true)`);
 
@@ -19122,10 +19243,12 @@ async function executeTaskWithReview(task, userId = null) {
             .sort((a, b) => Number(a.score) - Number(b.score));
 
           const SEVERITY_RANK = { blocker: 0, major: 1, minor: 2 };
-          const feedbackIssues = failing
+          // 全量问题清单：外科式修复要按「被点名的每一条」定位，不能只给前 12 条
+          const allFeedbackIssues = failing
             .flatMap((r) => (r.issues || []).map((x) => ({ ...x, reviewerName: r.reviewerName })))
-            .sort((a, b) => (SEVERITY_RANK[a.severity] ?? 1) - (SEVERITY_RANK[b.severity] ?? 1))
-            .slice(0, 12);
+            .sort((a, b) => (SEVERITY_RANK[a.severity] ?? 1) - (SEVERITY_RANK[b.severity] ?? 1));
+          // 逐条喂给模型时只取前 12 条（避免提示词过长）；行级修复用全量
+          const feedbackIssues = allFeedbackIssues.slice(0, 12);
 
           const feedbackLines = feedbackIssues.length
             ? feedbackIssues
@@ -19150,155 +19273,62 @@ async function executeTaskWithReview(task, userId = null) {
             message: `🔄 第 ${retryCount} 次重试...`
           });
 
-          // ========== 重试策略（2026-11-12 重写）==========
-          // 旧做法：把问题清单拼到原始输入后面，再 executeTaskAsync 全量重跑一遍。
-          // 实测任务 374bc1eb 的代价：
-          //   第 1 轮门禁 65.5% → 修复到 98.5%（已经合格），审核 76/73/76 → 未通过
-          //   第 2 轮「重执行」= 全量重新生成 7 分钟 → 门禁跌回 66.4%
-          //          → 又花 9.5+18.3 分钟修回 99.7%
-          // 也就是把已经合格的交付物扔掉重来，再花 28 分钟修回同一水平。
-          //
-          // 新做法分两条路：
-          //   a) 门禁客观已达标（可用率/维度都过）→ 不再重新生成，直接把审核意见
-          //      局部改写进现有交付物（一次 LLM 调用，1~2 分钟）；
-          //   b) 门禁未达标 → 仍走全量重生成（此时确实需要重做主体内容）。
-          const existingGate = taskCaseQualityReports.get(task.id);
-          const gateObjectivelyPassed = !!(existingGate && existingGate.applicable && existingGate.pass);
-
-          if (gateObjectivelyPassed && task.result) {
-            console.log(`[TaskWithReview] 门禁已客观达标（${(existingGate.usabilityRate * 100).toFixed(1)}%），改为局部改写而非重新生成`);
-            const patchGuide = [
-              '【任务】下面是一份已经通过确定性质量门禁的交付物。审核智能体提出了若干问题，',
-              '请**只针对这些问题**做局部修改，输出修改后的完整交付物。',
-              '',
-              '【硬性约束】',
-              '1. 未涉及问题清单的内容一字不改（包括表格行、章节标题、编号）。',
-              '2. 不要新增章节、不要调整结构、不要重新编号。',
-              '3. 不要因为「分数」而做无关改动。',
-              '4. 直接输出修改后的完整 Markdown，不要输出任何解释说明。',
-              '',
-              `【需要修正的问题（共 ${feedbackIssues.length || failing.length} 条）】`,
-              feedbackLines || failing.map((r) => `- [${r.reviewerName}] ${r.reason || '未通过'}`).join('\n'),
-              gateGuide,
-            ].join('\n');
-
-            try {
-              const rewritten = await callDeepSeekRewrite([
-                { role: 'system', content: '你是测试用例评审专家，按问题清单局部修改交付物，输出完整 Markdown，不输出解释。' },
-                { role: 'user', content: `${patchGuide}\n\n---\n【现有交付物】\n${task.result}` },
-              ], { timeoutMs: CASE_QUALITY_REPAIR_TIMEOUT_MS * 2, maxTokens: 32000, userId: task.userId });
-
-              const patched = String(rewritten.content || '').trim();
-              // 校验：改写结果必须仍是用例交付物，且条数不能大幅缩水（防止模型只回一段说明）
-              const beforeCount = (existingGate && existingGate.total) || 0;
-              const afterCheck = checkCaseQuality(patched, {
-                originalInput: task.originalInput || '',
-                minUsabilityRate: CASE_QUALITY_MIN_RATE,
-                requireDimension: true,
-                minProbeCoverage: CASE_QUALITY_MIN_PROBE_COVERAGE,
-              });
-              const shrank = afterCheck.applicable && beforeCount > 0 && afterCheck.total < beforeCount * 0.9;
-
-              if (!afterCheck.applicable || shrank) {
-                console.warn(`[TaskWithReview] 局部改写结果不可用（applicable=${afterCheck.applicable}, ${afterCheck.total}/${beforeCount} 条），退回全量重生成`);
-                const improvementGuide = `\n\n---\n【本轮需要修正的问题（第${retryCount}次，共 ${feedbackIssues.length || failing.length} 条）】\n${feedbackLines}${gateGuide}\n\n【修改范围约束】\n1. 只改上面列出的问题，未列入的内容保持不变\n2. 不要重写整份交付物，不要调整章节结构\n3. 不要把「评分」当作目标去凑，按问题清单逐条修正即可`;
-                task.input = task.originalInput + improvementGuide;
-                task._retryCount = retryCount;
-                await executeTaskAsync(task);
-                if (!isExecutedWithResult(task)) {
-                  lastError = '任务重执行失败';
-                  break;
-                }
-              } else {
-                task.result = patched;
-                task._retryCount = retryCount;
-                task.updatedAt = new Date().toISOString();
-                await persistTask(task.id);
-                console.log(`[TaskWithReview] 局部改写完成：${afterCheck.total} 条，可用率 ${(afterCheck.usabilityRate * 100).toFixed(1)}%（保留原 ${beforeCount} 条结构）`);
-                broadcast({
-                  type: 'task_progress',
-                  taskId: task.id,
-                  userId: task.userId || userId,
-                  agentId: task.agent,
-                  agentName,
-                  message: `🔧 已按审核意见局部改写（未重新生成），${afterCheck.total} 条用例`,
-                  stillRunning: true,
-                });
-              }
-            } catch (patchErr) {
-              console.warn(`[TaskWithReview] 局部改写失败，退回全量重生成: ${patchErr.message}`);
-              const improvementGuide = `\n\n---\n【本轮需要修正的问题（第${retryCount}次，共 ${feedbackIssues.length || failing.length} 条）】\n${feedbackLines}${gateGuide}\n\n【修改范围约束】\n1. 只改上面列出的问题，未列入的内容保持不变\n2. 不要重写整份交付物，不要调整章节结构\n3. 不要把「评分」当作目标去凑，按问题清单逐条修正即可`;
-              task.input = task.originalInput + improvementGuide;
-              task._retryCount = retryCount;
-              await executeTaskAsync(task);
-              if (!isExecutedWithResult(task)) {
-                lastError = '任务重执行失败';
-                break;
-              }
-            }
+          /**
+           * 重试 = 按审核意见做外科式定点修复，不再重新生成（2026-12-10）
+           *
+           * 用户要求：「修复不要重新生成，修复就是要在有问题的交付物基础上
+           * 按审核意见修复审核有问题的部分，这样就不会越修越差了」。
+           *
+           * 旧做法（本段原内容）：把问题清单拼到原始输入后面，再 executeTaskAsync
+           * 全量重跑一遍。实测代价（374bc1eb）：
+           *   第 1 轮门禁 65.5% → 修复到 98.5%（已合格），审核 76/73/76 未通过
+           *   第 2 轮「重执行」= 全量重生成 7 分钟 → 门禁跌回 66.4%
+           *         → 又花 9.5+18.3 分钟修回 99.7%
+           * 把已经合格的交付物扔掉重来，再花半小时修回同一水平，而且新内容会带来
+           * 新问题 —— 这就是「越修越差」。
+           *
+           * 现在只有一条路：外科式定点修复（applyReviewIssueSurgicalRepair）
+           *   · 只让模型返回「被审核点名的用例的修正列」；
+           *   · 本地按用例编号替换回原文档，其余内容一个字节都不动；
+           *   · 修完必须通过硬闸门（可用率不降 / 条数不缩水 / 补丁真的匹配上），
+           *     不通过就**保留原版**，绝不用更差的结果覆盖。
+           * 修复失败（补丁没匹配上、全部批次超时等）时保留原版继续下一轮审核判断。
+           */
+          const repairOutcome = await applyReviewIssueSurgicalRepair(task, allFeedbackIssues, { userId });
+          if (repairOutcome.ok) {
+            task.result = repairOutcome.text;
+            task.retries = (Number(task.retries) || 0) + 1;
+            task.updatedAt = new Date().toISOString();
+            await persistTask(task.id);
+            const afterGate = checkCaseQuality(task.result, {
+              originalInput: String(task.originalInput || ''),
+              minUsabilityRate: CASE_QUALITY_MIN_RATE,
+              requireDimension: true,
+              minProbeCoverage: CASE_QUALITY_MIN_PROBE_COVERAGE,
+            });
+            console.log(`[TaskWithReview] 外科式修复完成：替换 ${repairOutcome.replaced} 条，`
+              + `可用率 ${(afterGate.usabilityRate * 100).toFixed(1)}%（${afterGate.usable}/${afterGate.total}）`);
+            broadcast({
+              type: 'task_progress',
+              taskId: task.id,
+              userId: task.userId || userId,
+              agentId: task.agent,
+              agentName,
+              message: `🔧 已按审核意见定点修复 ${repairOutcome.replaced} 条用例（未重新生成）`,
+              stillRunning: true,
+            });
           } else {
-            // 门禁未达标：需要重做主体内容，但**仍要带上上一版**
-            //
-            // 2026-11-25 修：原来这里只用「原始需求 + 问题清单」重新跑，
-            // 模型看不到自己上一版写了什么，等于从零开始重写一遍。
-            // 结果是两类浪费：
-            //   1. 上一版做对的部分（如已覆盖的维度、已写好的步骤）被重写，
-            //      有可能重写出新的问题，甚至越改越差；
-            //   2. 问题清单是针对上一版说的（「TC-122 断言矛盾」），
-            //      模型没有那一版就只能猜 TC-122 长什么样。
-            //
-            // 对比：门禁达标走局部改写时，prompt 里明确带了
-            // 【现有交付物】\n${task.result}，那才是真正的"在上一轮基础上改"。
-            //
-            // 但带上完整旧版有风险：模型可能照抄（问题没修）或推倒重来。
-            // 所以附加三条硬约束，并给出上一版的门禁结论作为参照。
-            const prevResult = String(task.result || '');
-            const prevGate = taskCaseQualityReports.get(task.id);
-            const prevStat = prevGate && prevGate.applicable
-              ? `上一版：${prevGate.usable}/${prevGate.total} 条可用（${(prevGate.usabilityRate * 100).toFixed(1)}%），`
-                + `问题分布：${Object.entries(prevGate.byReason || {}).map(([k, v]) => `${k}×${v}`).join('、') || '无'}`
-              : '上一版无可用的门禁统计';
-
-            // 体积保护：旧版超过这个长度就只给结构摘要 + 待修条目的原文，
-            // 避免「原始需求 + 旧版全文 + 问题清单」把上下文撑爆
-            const PREV_FULL_LIMIT = Number(process.env.RETRY_PREV_DELIVERABLE_LIMIT) || 60000;
-            let prevSection = '';
-            if (prevResult.trim()) {
-              if (prevResult.length <= PREV_FULL_LIMIT) {
-                prevSection = `\n\n---\n【上一版交付物（${prevStat}）】\n`
-                  + `以下是上一版的完整内容。请在**它的基础上修正问题清单**，不要从头重写。\n\n${prevResult}`;
-              } else {
-                // 太长：只给待修条目的原文，其余靠问题清单描述
-                const failedIds = new Set((taskCaseQualityReports.get(task.id)?.cases || []).map((c) => c.id));
-                const lines = prevResult.split(/\r?\n/);
-                const excerpts = lines.filter((line) => {
-                  if (!/^\s*\|/.test(line)) return false;
-                  for (const id of failedIds) {
-                    if (line.includes(id)) return true;
-                  }
-                  return false;
-                }).slice(0, 120).join('\n');
-                prevSection = `\n\n---\n【上一版交付物摘要（${prevStat}）】\n`
-                  + `上一版共 ${prevResult.length} 字符，超出单次上下文预算，这里只给「待修正条目」的原文（共 ${failedIds.size} 条）。\n`
-                  + `其余内容请按问题清单描述处理，无需逐字还原。\n\n${excerpts || '(未能提取到待修条目原文)'}`;
-              }
-            }
-
-            const improvementGuide = `\n\n---\n【本轮需要修正的问题（第${retryCount}次，共 ${feedbackIssues.length || failing.length} 条）】\n${feedbackLines}${gateGuide}`
-              + `${prevSection}`
-              + `\n\n【硬性约束（必须遵守）】\n`
-              + `1. 在上一版基础上修正，**不要推倒重写**：上一版已通过的结构、已写好的章节与用例保持原样；\n`
-              + `2. 只改问题清单指出的地方，未列入的内容一字不改；\n`
-              + `3. 问题清单点名了用例编号时，按编号定位到上一版对应行再改，不要重新编号；\n`
-              + `4. 不要把「评分」当作目标去凑，按问题清单逐条修正即可；\n`
-              + `5. 无论如何都必须输出完整的交付物（不是差异片段、不是修改说明）。`;
-            task.input = task.originalInput + improvementGuide;
-            task._retryCount = retryCount;
-            await executeTaskAsync(task);
-            if (!isExecutedWithResult(task)) {
-              lastError = '任务重执行失败';
-              break;
-            }
+            // 保留原版，继续下一轮审核判断 —— 不做全量重生成
+            console.warn(`[TaskWithReview] 外科式修复未生效：${repairOutcome.reason}；保留原版继续审核`);
+            broadcast({
+              type: 'task_progress',
+              taskId: task.id,
+              userId: task.userId || userId,
+              agentId: task.agent,
+              agentName,
+              message: `🔧 本轮修复未生效（${repairOutcome.reason}），保留原交付物`,
+              stillRunning: true,
+            });
           }
         }
 

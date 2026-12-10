@@ -1,27 +1,34 @@
 /**
- * 审核不通过重试：在上一版基础上改，而不是从零重写（2026-11-25）
+ * 审核不通过的重试 = 外科式定点修复，不是重新生成（2026-12-10 重写）
  *
- * 用户问「审核不通过的时候重试是在上一轮基础上改还是重新生成」。查代码发现
- * 分两条路：
+ * ## 背景演变
  *
- *   A. 门禁已达标（可用率过阈值）→ callDeepSeekRewrite 局部改写
- *      prompt 里带【现有交付物】，这是真正的"在上一轮基础上改"
- *
+ * 2026-11-25 的第一版：审核不通过分两条路
+ *   A. 门禁已达标 → 局部改写（带【现有交付物】）
  *   B. 门禁未达标 → executeTaskAsync 重新跑智能体
- *      **原来只拼「原始需求 + 问题清单」，完全不带上一版** ——
- *      模型看不到自己上次写了什么，只能从零重写。
+ * 当时只修了 B「不带上一版」，让它带上旧版并加「不要推倒重写」约束。
  *
- * B 的后果有两类浪费：
- *   1. 上一版做对的部分被重写，可能改出新问题（实测有过越改越差的案例）
- *   2. 问题清单是针对上一版说的（「TC-122 断言矛盾」），
- *      模型没有那一版就只能猜 TC-122 长什么样
+ * 2026-12-10 用户明确要求：
+ *   「修复不要重新生成，修复就是要在有问题的交付物基础上按审核意见修复
+ *     审核有问题的部分，这样就不会越修越差了」
  *
- * 本测试守住 B 分支现在会带上一版，且有防推倒重来的约束。
+ * 于是 B 分支（全量重生成）**整条删除**，两条路合并成一条：
+ *   → applyReviewIssueSurgicalRepair：只改被审核点名的行，本地按编号拼回，
+ *     其余内容一个字节都不动。
+ *
+ * 实测代价（374bc1eb）：把已经 98.5% 可用的交付物扔掉重生成，门禁跌回 66.4%，
+ * 再花 28 分钟修回同一水平 —— 这就是「越修越差」。
+ *
+ * 本文件守住新语义 + 两条不可回退的保护。
  */
 import assert from 'node:assert';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  buildReviewIssueRepairPrompt,
+  shouldAcceptSurgicalRepair,
+} from '../lib/surgical-repair.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(here, '..', '..');
@@ -40,99 +47,131 @@ function t(name, fn) {
   }
 }
 
-console.log('=== 重试带上一版交付物 单元测试 ===');
+console.log('=== 审核重试＝外科式修复（不重新生成）===');
 
-/** 取「门禁未达标」重试分支的代码块 */
-function retryRebuildBlock() {
-  const anchor = SERVER.indexOf('门禁未达标：需要重做主体内容');
-  assert.ok(anchor > 0, '找不到门禁未达标分支');
+/** 审核重试循环体：从「重试」日志到「串行调用3个审核智能体」之间 */
+function retryBlock() {
+  const anchor = SERVER.indexOf('// ========== 将审核反馈注入到原始输入');
+  assert.ok(anchor > 0, '找不到重试分支起点');
   const end = SERVER.indexOf('// 串行调用3个审核智能体', anchor);
-  assert.ok(end > anchor, '找不到分支结束位置');
+  assert.ok(end > anchor, '找不到重试分支终点');
   return SERVER.slice(anchor, end);
 }
 
-t('门禁未达标分支现在会带上一版交付物', () => {
-  const block = retryRebuildBlock();
-  assert.ok(/prevResult/.test(block), '未捕获上一版内容');
-  assert.ok(/上一版交付物/.test(block), '未把上一版拼进输入');
+t('审核重试里没有全量重新生成的调用', () => {
+  const block = retryBlock();
+  assert.ok(!/await executeTaskAsync\(task\)/.test(block),
+    '重试分支仍在调用 executeTaskAsync（= 全量重新生成，会越修越差）');
+  assert.ok(!/退回全量重生成/.test(block), '仍保留了「退回全量重生成」的回退路径');
 });
 
-t('明确要求「在上一版基础上修正，不要推倒重写」', () => {
-  const block = retryRebuildBlock();
-  assert.ok(/在上一版基础上修正/.test(block), '缺少核心指令');
-  assert.ok(/不要推倒重写/.test(block), '未禁止推倒重写——模型看到旧版全文容易照抄或全改');
+t('审核重试走外科式定点修复', () => {
+  const block = retryBlock();
+  assert.ok(/applyReviewIssueSurgicalRepair\(task, allFeedbackIssues/.test(block),
+    '没有调用外科式修复');
+  assert.ok(/repairOutcome\.ok/.test(block), '没有根据修复结果分支');
 });
 
-t('要求按编号定位到上一版对应行（问题清单点名了编号时）', () => {
-  const block = retryRebuildBlock();
-  assert.ok(/按编号定位/.test(block), '未要求按编号定位');
-  assert.ok(/不要重新编号/.test(block), '未禁止重新编号');
+t('修复未生效时保留原版，而不是换一条更差的路', () => {
+  const block = retryBlock();
+  assert.ok(/保留原版继续审核/.test(block), '修复失败时没有明确的「保留原版」语义');
+  // 失败分支里不能出现任何执行调用
+  const failBranch = block.slice(block.indexOf('} else {', block.indexOf('repairOutcome.ok')));
+  assert.ok(!/executeTaskAsync/.test(failBranch), '失败分支仍在重执行任务');
 });
 
-t('要求输出完整交付物（不是差异片段）', () => {
-  const block = retryRebuildBlock();
-  assert.ok(/必须输出完整的交付物|必须输出完整/.test(block), '未要求输出完整交付物');
+t('修复后重新计算门禁并落库（让下一轮审核看到新内容）', () => {
+  const block = retryBlock();
+  assert.ok(/task\.result = repairOutcome\.text/.test(block), '没把修复结果写回 task.result');
+  assert.ok(/await persistTask\(task\.id\)/.test(block), '修复结果没落库');
+  assert.ok(/const afterGate = checkCaseQuality/.test(block), '修复后没重算门禁');
 });
 
-t('仍保留「只改问题清单指出的地方」', () => {
-  const block = retryRebuildBlock();
-  assert.ok(/只改问题清单指出的地方/.test(block), '问题范围约束丢失');
-});
-
-t('体积超限时降级为「待修条目原文」而不是整份塞入', () => {
-  const block = retryRebuildBlock();
-  assert.ok(/PREV_FULL_LIMIT/.test(block), '缺少体积上限');
-  assert.ok(/RETRY_PREV_DELIVERABLE_LIMIT/.test(block), '上限不可配置');
-  assert.ok(/待修正条目.*原文|待修条目原文/.test(block), '超限时未降级为条目原文');
-});
-
-t('上一版的门禁结论一起给出（让模型知道上一版好到什么程度）', () => {
-  const block = retryRebuildBlock();
-  assert.ok(/prevStat/.test(block), '未给上一版统计');
-  assert.ok(/条可用/.test(block), '统计内容缺失');
-});
-
-t('prevResult 在 executeTaskAsync 之前捕获（否则会被新结果覆盖）', () => {
-  const block = retryRebuildBlock();
-  const captureAt = block.indexOf('const prevResult');
-  const execAt = block.indexOf('await executeTaskAsync(task)');
-  assert.ok(captureAt > 0, '找不到 prevResult 捕获');
-  assert.ok(execAt > captureAt, 'prevResult 在 executeTaskAsync 之后才捕获，会被覆盖成新结果');
-});
-
-t('originalInput 不被累积污染（每次重试都是「原始需求 + 本轮 guide」）', () => {
+t('originalInput 不被累积污染', () => {
   // originalInput 只在任务创建时赋值一次
   const assigns = SERVER.match(/task\.originalInput\s*=\s*(?!task\.originalInput)/g) || [];
   assert.strictEqual(assigns.length, 0, 'originalInput 被重新赋值，多轮重试会累积污染');
-  // 拼接时必须用 originalInput 而不是 task.input
-  const block = retryRebuildBlock();
-  assert.ok(/task\.input = task\.originalInput \+ improvementGuide/.test(block),
-    '未以 originalInput 为基准拼接，导报会累积');
 });
 
-/** 取「门禁已达标 → 局部改写」那段代码
- *
- * 注意：「门禁已客观达标」在文件里出现两次——16044 行是常量注释，
- * 16330 行才是真正的分支。必须用分支里的日志文案定位，不能用裸短语。
- */
-function localRewriteBlock() {
-  const anchor = SERVER.indexOf('门禁已客观达标（${(existingGate.usabilityRate');
-  assert.ok(anchor > 0, '找不到达标分支');
-  const end = SERVER.indexOf('} else {', anchor);
-  assert.ok(end > anchor, '找不到分支边界');
-  return SERVER.slice(anchor, end);
-}
+// ---------------- 外科式修复的组件行为 ----------------
 
-t('门禁达标分支的局部改写路径不变（那是本来正确的）', () => {
-  assert.ok(/现有交付物/.test(SERVER), '局部改写分支的「现有交付物」注入丢了');
-  const block = localRewriteBlock();
-  assert.ok(/callDeepSeekRewrite/.test(block), '达标分支不再走局部改写');
+const TABLE = [
+  '| 用例编号 | 所属模块 | 用例名称 | 维度 | 层级 | 前置条件 | 输入数据 | 执行步骤 | 预期结果 | 优先级 | 关联需求 |',
+  '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
+  '| TC-001 | 模块 | 名称1 | ② 数据 / 等价类划分法 | 正常 | p | a=1 | 1. 调用 | 返回 200 | 高 | |',
+  '| DC-072 | 模块 | 名称2 | ② 数据 / 等价类划分法 | 正常 | p | a=2 | 1. 调用 | 返回 4xx | 高 | |',
+  '| DC-073 | 模块 | 名称3 | ② 数据 / 等价类划分法 | 正常 | p | a=3 | 1. 调用 | 返回 4xx | 高 | |',
+].join('\n');
+
+t('区间写法（DC-072~DC-073）能展开成具体编号', () => {
+  const r = buildReviewIssueRepairPrompt(TABLE, [
+    { severity: 'major', category: 'logic', caseId: 'DC-072~DC-073', description: '成功码用错' },
+  ]);
+  assert.deepEqual(r.targetIds.sort(), ['DC-072', 'DC-073']);
 });
 
-t('局部改写条数缩水超 10% 仍退回全量重生成（保护不丢）', () => {
-  const block = localRewriteBlock();
-  assert.ok(/beforeCount \* 0\.9/.test(block), '条数缩水保护被删');
-  assert.ok(/退回全量重生成/.test(block), '缺少回退路径');
+t('「全部DC用例」能落到该前缀下所有行', () => {
+  const r = buildReviewIssueRepairPrompt(TABLE, [
+    { severity: 'major', category: 'traceability', caseId: '全部DC用例', description: '未映射' },
+  ]);
+  assert.deepEqual(r.targetIds.sort(), ['DC-072', 'DC-073']);
+});
+
+t('落不到具体行的意见被分到全局问题，不硬塞给某一行', () => {
+  const r = buildReviewIssueRepairPrompt(TABLE, [
+    { severity: 'major', category: 'format', description: '统计口径 323 与实际不符' },
+    { severity: 'minor', category: 'format', caseId: 'TC-001', description: '优先级列填错' },
+  ]);
+  assert.deepEqual(r.targetIds, ['TC-001']);
+  assert.equal(r.globalIssues.length, 1);
+  assert.match(r.globalIssues[0].description, /统计口径/);
+});
+
+t('补丁表只包含被点名的行（不把整份文档喂回去）', () => {
+  const r = buildReviewIssueRepairPrompt(TABLE, [
+    { severity: 'major', caseId: 'DC-072', description: 'x' },
+  ]);
+  const dataRows = r.prompt.split('\n').filter((l) => /^\|\s*DC-|\s*\|\s*TC-/.test(l) && l.split('|').length > 5);
+  assert.equal(dataRows.length, 1, `补丁表里有多余行：${dataRows.length}`);
+});
+
+t('没有任何可定位行时不产出提示词（调用方据此跳过，不去重生成）', () => {
+  const r = buildReviewIssueRepairPrompt(TABLE, [
+    { severity: 'major', description: '整体结构混乱' },
+  ]);
+  assert.equal(r.prompt, '');
+  assert.equal(r.targetIds.length, 0);
+});
+
+// ---------------- 接受闸门：修完不能更差 ----------------
+
+const gateOf = (rate, total) => ({ applicable: true, usabilityRate: rate, total });
+
+t('接受闸门：可用率下降 → 拒绝（这是「越修越差」的最后一道防线）', () => {
+  const v = shouldAcceptSurgicalRepair(gateOf(0.985, 120), gateOf(0.664, 120), { replaced: 5 });
+  assert.equal(v.accept, false);
+  assert.match(v.reason, /可用率下降/);
+});
+
+t('接受闸门：用例条数缩水 10% 以上 → 拒绝', () => {
+  const v = shouldAcceptSurgicalRepair(gateOf(0.9, 120), gateOf(0.95, 90), { replaced: 5 });
+  assert.equal(v.accept, false);
+  assert.match(v.reason, /缩水/);
+});
+
+t('接受闸门：补丁一条都没匹配上 → 拒绝', () => {
+  const v = shouldAcceptSurgicalRepair(gateOf(0.9, 120), gateOf(0.9, 120), { replaced: 0 });
+  assert.equal(v.accept, false);
+});
+
+t('接受闸门：可用率持平或提升 → 接受', () => {
+  assert.equal(shouldAcceptSurgicalRepair(gateOf(0.9, 120), gateOf(0.95, 120), { replaced: 3 }).accept, true);
+  assert.equal(shouldAcceptSurgicalRepair(gateOf(0.9, 120), gateOf(0.9, 120), { replaced: 3 }).accept, true);
+});
+
+t('接受闸门：修复结果不可解析 → 拒绝', () => {
+  const v = shouldAcceptSurgicalRepair(gateOf(0.9, 120), { applicable: false }, { replaced: 3 });
+  assert.equal(v.accept, false);
 });
 
 console.log(`\n结果：${passed} 通过 / ${failed} 失败`);
