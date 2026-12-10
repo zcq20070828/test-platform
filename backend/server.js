@@ -1220,11 +1220,25 @@ async function cleanupOrphanTasksOnStartup() {
       );
     }
     if (reviewIds.length) {
-      // 交付物保留（status 不动，仍可下载）；只把结论标成「审核未完成」。
-      // review_passed 保持 NULL 不放 false —— false 的含义是「审了但没过」，
-      // 这里根本没审完，混为一谈会让用户以为交付物质量有问题。
+      /**
+       * 审核中断必须把状态挪出 reviewing（2026-12-10 修）
+       *
+       * 现场：生产任务 9614af4b 卡在 reviewing 17 分钟。三个审核员
+       * 18:19:02~18:19:12 都已打完分（69/65/64），18:20 部署热修重启进程，
+       * 收尾代码没执行 → 状态停在 reviewing。
+       *
+       * 启动清理其实执行了（日志「1 个审核未完成任务为可重试」），error 字段
+       * 也写进去了，但这段 UPDATE **只改 error、不改 status**——那是 12-09 的逻辑，
+       * 当时 reviewing 还不存在，状态是 completed，不动也没问题。
+       * 可现在 reviewing 是「运行中」语义：前端每 2.5 秒轮询一次、面板显示
+       * 「审核中」，状态不动就等于永远卡住，用户以为任务还在跑。
+       *
+       * 现在：reviewing → completed（交付物是完整的，可下载），
+       * error 写明「审核被中断」；review_passed 仍保持 NULL，
+       * 不放 false（false 的含义是「审了但没过」，这里根本没审完）。
+       */
       await pool.execute(
-        `UPDATE tasks SET error=?, updated_at=NOW()
+        `UPDATE tasks SET status='completed', error=?, completed_at=NOW(), updated_at=NOW()
           WHERE id IN (${reviewIds.map(() => '?').join(',')})
             AND status IN ('reviewing','completed') AND review_passed IS NULL`,
         [reviewNote, ...reviewIds]
@@ -25447,6 +25461,61 @@ async function start() {
 
   // 启动统计聚合定时任务
   scheduleAggregation();
+
+  /**
+   * 审核超时看门狗（2026-12-10）
+   *
+   * 背景：reviewing 状态是新增的（12-10），表示「执行已完成、正在审核」。
+   * 它有个副作用——**进程被强杀时状态会永久卡住**：
+   * 生产任务 9614af4b 的三个审核员 18:19 已全部打完分，18:20 部署热修重启进程，
+   * 收尾代码没执行，任务就停在 reviewing。前端每 2.5 秒轮询一次、面板一直显示
+   * 「审核中」，用户以为还在跑，实际早就没人在审了。
+   *
+   * 启动清理能救（重启时扫一遍），但只有重启才触发。这里补一个周期任务：
+   * 卡在 reviewing 超过阈值（默认 30 分钟，远大于正常审核耗时）的任务，
+   * 自动收敛成 completed + 「审核超时未完成」的错误说明，交付物保留可下载。
+   *
+   * 为什么阈值取 30 分钟：三审并行实测 3~13 分钟，加上重试最多约 20 分钟；
+   * 30 分钟仍停在 reviewing，基本可判定是进程被杀或流程卡死，不会误杀正常任务。
+   */
+  const REVIEW_STUCK_MINUTES = Number(process.env.REVIEW_STUCK_MINUTES) || 30;
+  const reviewStuckTick = async () => {
+    try {
+      const [rows] = await pool.execute(
+        `SELECT id FROM tasks
+          WHERE status='reviewing'
+            AND updated_at < DATE_SUB(NOW(), INTERVAL ? MINUTE)`,
+        [REVIEW_STUCK_MINUTES]
+      );
+      if (!rows.length) return;
+      const ids = rows.map((r) => r.id);
+      console.warn(`[ReviewWatchdog] 发现 ${ids.length} 个任务卡在 reviewing 超过 ${REVIEW_STUCK_MINUTES} 分钟，自动收敛: ${ids.slice(0, 5).join(', ')}`);
+      await pool.execute(
+        `UPDATE tasks SET status='completed',
+            error='[可重试] AI 审核超时未完成（进程可能被重启）；交付物已生成但未经审核，可查看下载，或重新提交以获得审核结论',
+            completed_at=NOW(), updated_at=NOW()
+          WHERE id IN (${ids.map(() => '?').join(',')})
+            AND status='reviewing'`,
+        ids
+      );
+      // 内存 Map 同步：这些任务不再"运行中"，锁要释放
+      for (const id of ids) {
+        const t = tasks.get(id);
+        if (t && t.status === 'reviewing') {
+          t.status = 'completed';
+          t.error = '[可重试] AI 审核超时未完成（进程可能被重启）；交付物已生成但未经审核，可查看下载';
+        }
+      }
+    } catch (e) {
+      console.warn(`[ReviewWatchdog] 扫描失败（不影响主流程）: ${e.message}`);
+    }
+  };
+  // 首次延迟 60 秒（避开启动清理），之后每 5 分钟扫一次
+  setTimeout(() => {
+    reviewStuckTick();
+    setInterval(reviewStuckTick, 5 * 60 * 1000);
+  }, 60 * 1000);
+
   // 首次启动时聚合今天的数据
   const today = new Date().toISOString().slice(0, 10);
   aggregateDailyStats(today).catch(e => console.error('[Stats] 首次聚合失败:', e));
