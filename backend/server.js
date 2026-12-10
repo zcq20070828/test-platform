@@ -1192,13 +1192,27 @@ async function cleanupOrphanTasksOnStartup() {
     // 文案必须区分开 —— 让用户重跑一遍生成纯属浪费（实测一次要 4~20 分钟）。
     const reviewNote = '[可重试] 服务重启，AI 审核被中断；交付物已生成但未经审核，可查看下载，或重新提交以获得审核结论';
 
-    const execIds = orphans.filter(r => r.status !== 'completed').map(r => r.id);
-    const reviewIds = orphans.filter(r => r.status === 'completed').map(r => r.id);
+    /**
+     * 三类中断分开处理（2026-12-10）
+     *
+     * reviewing 现在有独立语义：**执行已完成、正在审核**（见 executeTaskAsync
+     * 里的 __willReview 分流）。以前它被并进「执行中断」，文案是
+     * 「正在执行的任务已中断；这不是内容问题，请直接重新提交任务」——
+     * 用户会以为要重跑一遍生成，而实际上交付物早就生成好了，只差审核结论。
+     *
+     *   · running/pending     → 执行中断，产出可能不完整（execNote）
+     *   · reviewing           → 审核中断，交付物完整可用（reviewNote）
+     *   · completed+未审核    → 老数据里的同一语义，继续按 reviewNote 处理
+     */
+    const execIds = orphans.filter((r) => r.status === 'running' || r.status === 'pending').map((r) => r.id);
+    const reviewIds = orphans
+      .filter((r) => r.status === 'reviewing' || r.status === 'completed')
+      .map((r) => r.id);
 
     if (execIds.length) {
       await pool.execute(
         `UPDATE tasks SET status='failed', error=?, completed_at=NOW(), updated_at=NOW()
-          WHERE id IN (${execIds.map(() => '?').join(',')}) AND status IN ('running','pending','reviewing')`,
+          WHERE id IN (${execIds.map(() => '?').join(',')}) AND status IN ('running','pending')`,
         [execNote, ...execIds]
       );
     }
@@ -1209,7 +1223,7 @@ async function cleanupOrphanTasksOnStartup() {
       await pool.execute(
         `UPDATE tasks SET error=?, updated_at=NOW()
           WHERE id IN (${reviewIds.map(() => '?').join(',')})
-            AND status='completed' AND review_passed IS NULL`,
+            AND status IN ('reviewing','completed') AND review_passed IS NULL`,
         [reviewNote, ...reviewIds]
       );
     }
@@ -11371,12 +11385,14 @@ async function refreshVectorizedCache() {
  * 只剥前端一个都不读的字段（前端 grep 无引用）：
  *   - skillExecutions：全量执行痕迹，709KB；
  *   - originalInput：与 input 重复；
- *   - chat_history：由 GET /api/tasks 提供。
+ *   - chat_history：由 GET /api/tasks 提供；
+ *   - __willReview：内部状态机标记（2026-12-10），标识「执行完还要审核」，
+ *     不该出现在任何对外 payload 里。
  * 必须保留 input / result / reviewResults / artifacts：task_created 的广播
  * 会被前端直接 unshift 进任务列表（TasksView 读 row.input 做检索与重新执行），
  * task_completed 的结果正文也是面板渲染来源。
  */
-const BROADCAST_TASK_OMIT = new Set(['skillExecutions', 'originalInput', 'chat_history']);
+const BROADCAST_TASK_OMIT = new Set(['skillExecutions', 'originalInput', 'chat_history', '__willReview']);
 
 function toBroadcastTask(task) {
   if (!task || typeof task !== 'object') return task;
@@ -18890,6 +18906,18 @@ const COUNTER_EXAMPLE_CACHE = { text: '', at: 0 };
  * 任一不通过则打回重做
  * @param {Object} task - 任务对象
  */
+/**
+ * 一次执行是否「跑出了产出」（2026-12-10）
+ *
+ * 审核期间任务状态是 reviewing 而不是 completed，所以判断执行结果时不能只认
+ * completed —— 否则每次重试后都会被当成「重执行失败」直接 break。
+ * 这里把「有产出」的两种状态统一收口，避免各处再写 `!== 'completed'`。
+ */
+function isExecutedWithResult(task) {
+  if (!task || !task.result) return false;
+  return task.status === 'completed' || task.status === 'reviewing';
+}
+
 async function executeTaskWithReview(task, userId = null) {
   console.log(`[TaskWithReview] Starting task ${task.id} with agent ${task.agent} (requireReview=true)`);
 
@@ -18918,10 +18946,13 @@ async function executeTaskWithReview(task, userId = null) {
 
   try {
     // 首先执行任务
+    // 标记「执行完还要审核」：executeTaskAsync 据此落 reviewing 而不是 completed，
+    // 否则「任务完成」会抢在审核结论之前（2026-12-10，任务 f43ba66b）
+    task.__willReview = true;
     await executeTaskAsync(task);
 
     // 如果任务未完成(被取消或失败),不进行审核
-    if (task.status !== 'completed' || !task.result) {
+    if ((task.status !== 'completed' && task.status !== 'reviewing') || !task.result) {
       console.log(`[TaskWithReview] Task ${task.id} did not complete successfully, skipping review`);
       broadcast({
         type: 'task_review_exhausted',
@@ -19009,6 +19040,34 @@ async function executeTaskWithReview(task, userId = null) {
 
     const agentInfo = AGENTS[task.agent] || {};
     const agentName = agentInfo.name || task.agent;
+
+    /**
+     * 审核期间状态必须是 reviewing，不能停在 completed（2026-12-10）
+     *
+     * 现场：任务 f43ba66b 在库里还是 running，界面已经显示「任务 xxx 完成」，
+     * 紧接着两行才是「AI质量审核-1/2 仍在审核」。完成提示跑到了审核前面。
+     *
+     * 根因：executeTaskAsync 在执行成功时就写了 status='completed'（并落库），
+     * 之后才进审核。前端 ensureTaskDeliverable 每 2.5 秒轮询 /api/tasks/:id，
+     * 一看 status==='completed' 就写一条「任务 xxx 完成」——此刻审核一个都还没开始。
+     * tasks.status 的 ENUM 里本来就有 reviewing（20261019 迁移加过），
+     * 但代码只查不写，形同虚设。
+     *
+     * 现在：进入审核前把状态改成 reviewing 并落库，审核结束后再置 completed
+     * （下面 pass / fail 两个分支都有）。这样：
+     *   · 轮询看到 reviewing → 不写完成提示；
+     *   · 任务列表/统计看到 reviewing → 知道还在审，不是已完成；
+     *   · 进程崩溃留下的 reviewing 也能被启动清理识别成「审核未完成」。
+     */
+    if (task.status !== 'failed' && task.status !== 'cancelled') {
+      task.status = 'reviewing';
+      task.updatedAt = new Date().toISOString();
+      try {
+        await persistTask(task.id);
+      } catch (e) {
+        console.warn(`[TaskWithReview] 置 reviewing 失败（不影响审核继续）: ${e.message}`);
+      }
+    }
 
     // 广播审核开始
     broadcast({
@@ -19128,7 +19187,7 @@ async function executeTaskWithReview(task, userId = null) {
                 task.input = task.originalInput + improvementGuide;
                 task._retryCount = retryCount;
                 await executeTaskAsync(task);
-                if (task.status !== 'completed' || !task.result) {
+                if (!isExecutedWithResult(task)) {
                   lastError = '任务重执行失败';
                   break;
                 }
@@ -19154,7 +19213,7 @@ async function executeTaskWithReview(task, userId = null) {
               task.input = task.originalInput + improvementGuide;
               task._retryCount = retryCount;
               await executeTaskAsync(task);
-              if (task.status !== 'completed' || !task.result) {
+              if (!isExecutedWithResult(task)) {
                 lastError = '任务重执行失败';
                 break;
               }
@@ -19218,7 +19277,7 @@ async function executeTaskWithReview(task, userId = null) {
             task.input = task.originalInput + improvementGuide;
             task._retryCount = retryCount;
             await executeTaskAsync(task);
-            if (task.status !== 'completed' || !task.result) {
+            if (!isExecutedWithResult(task)) {
               lastError = '任务重执行失败';
               break;
             }
@@ -21570,7 +21629,26 @@ async function executeTaskAsync(task) {
 
     // 处理结果
     if (result && result.success !== false) {
-      task.status = 'completed';
+      /**
+       * 有审核时不能落 completed（2026-12-10）
+       *
+       * 现场：任务 f43ba66b 界面先出现「任务 xxx 完成」(15:40:04)，
+       * 紧接着才是「AI质量审核-1/2 仍在审核」(15:40:41)，顺序完全反了。
+       *
+       * 根因是这个赋值 + 下面的 persistTask：执行一成功就写 completed 并落库，
+       * 而此时审核一个都还没跑。前端 ensureTaskDeliverable 每 2.5 秒轮询
+       * /api/tasks/:id，从「落库 completed」到「调用方把状态改成 reviewing」
+       * 之间有一段真空（成本计算、自述无法产出检查、门禁预检都在中间），
+       * 轮询撞上就写一条完成提示。
+       *
+       * 调用方（executeTaskWithReview）在进审核前会设置 task.status='reviewing'，
+       * 但那时已经落过盘了。所以这里先按「待审核」落盘：
+       *   · task.__willReview 为真 → 直接写 reviewing；
+       *   · 其余（不审的分支、安全测试等）→ 仍写 completed。
+       * 审核结束后由调用方写最终态（completed / failed）。
+       */
+      const willReview = task.__willReview === true;
+      task.status = willReview ? 'reviewing' : 'completed';
       task.result = result.text || result.data || (typeof result === 'string' ? result : JSON.stringify(result));
       // 保存真实执行证据（技能输出），供审核前校验与交付件落盘
       task.skillExecutions = Array.isArray(result.skillExecutions) ? result.skillExecutions : [];

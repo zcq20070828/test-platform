@@ -704,11 +704,19 @@ export const useMainStore = defineStore('main', () => {
         continue
       }
       if (!task) continue
+      /**
+       * reviewing 不是终态（2026-12-10）
+       *
+       * 后端进审核前会把 status 置为 reviewing。这里必须显式跳过，
+       * 否则会拿「执行完但还没审完」的快照去写「任务完成」——
+       * 实测任务 f43ba66b：完成提示 15:40:04，审核还在审 15:40:41，顺序完全反了。
+       */
+      if (task.status === 'reviewing') continue
       if (task.status === 'completed' || task.status === 'failed' || task.status === 'error') {
         const taskOutput = task.output || task.result || ''
         const baseArtifacts: any[] = userFacingArtifacts(task.artifacts)
-        // 后端在 AI 审核开始前就会把任务置为 completed，但 md/docx/xlsx 要等审核通过后才挂载。
-        // 此时不能立刻退化成“只提取 md”，否则聊天面板会永久停在只有 md 的状态。
+        // md/docx/xlsx 要等审核通过后才挂载，此时不能立刻退化成"只提取 md"，
+        // 否则聊天面板会永久停在只有 md 的状态。
         if (baseArtifacts.length === 0 && task.reviewPassed !== false && artifactWait < 80) {
           artifactWait += 1
           continue

@@ -334,11 +334,14 @@ t('「继续优化」的需求原文不再先 slice 再判超长', () => {
 
 console.log('\n=== SSE / 时间线 ===');
 t('广播剔除前端不读的超大字段（keeps input/result）', () => {
-  assert.ok(/BROADCAST_TASK_OMIT = new Set\(\['skillExecutions', 'originalInput', 'chat_history'\]\)/.test(SERVER),
+  // 2026-12-10：清单新增 __willReview（内部状态机标记，不该外泄到任何 payload）
+  assert.ok(/BROADCAST_TASK_OMIT = new Set\(\['skillExecutions', 'originalInput', 'chat_history', '__willReview'\]\)/.test(SERVER),
     '剥离清单不正确（input/result 必须保留）');
   assert.ok(/message = \{ \.\.\.message, task: toBroadcastTask\(message\.task\) \}/.test(SERVER), '广播未应用瘦身');
   // task_created 会被前端 unshift 进任务列表，input 不能剥
   assert.ok(!/BROADCAST_TASK_OMIT[\s\S]{0,80}'input'/.test(SERVER), 'input 被误剥（任务列表会丢输入）');
+  // result 是面板渲染正文的来源，同样不能剥
+  assert.ok(!/BROADCAST_TASK_OMIT[\s\S]{0,80}'result'/.test(SERVER), 'result 被误剥（面板会空白）');
 });
 
 t('时间线超长事件切片落盘并可拼回', () => {

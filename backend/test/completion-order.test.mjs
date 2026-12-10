@@ -148,3 +148,53 @@ test('ensureTaskDeliverable：兜底链路同样把完成提示单独成条', ()
     '兜底链路的交付物消息仍带完成前缀',
   )
 });
+
+/**
+ * 审核期间状态必须是 reviewing（2026-12-10）
+ *
+ * 现场：任务 f43ba66b 界面先出现「任务 xxx 完成」(15:40:04)，
+ * 紧接着才是「AI质量审核-1/2 仍在审核」(15:40:41)，顺序完全反了。
+ *
+ * 根因与 2026-12-09 那次不同：那次是前端把完成文案写进早于审核的消息里；
+ * 这次是**后端状态**没表达「还在审」——executeTaskAsync 执行一成功就写 completed
+ * 并落库，前端 ensureTaskDeliverable 每 2.5 秒轮询 /api/tasks/:id，
+ * 一看 completed 就写完成提示，而此时审核还没开始。
+ * tasks.status 的 ENUM 里本来就有 reviewing，但代码只查不写。
+ */
+const serverSrc = fs.readFileSync(path.join(ROOT, 'backend', 'server.js'), 'utf8');
+
+test('后端：executeTaskAsync 在「要审核」时落 reviewing，不是 completed', () => {
+  const start = serverSrc.indexOf('async function executeTaskAsync');
+  assert.ok(start > 0, '找不到 executeTaskAsync');
+  const body = serverSrc.slice(start, start + 40000);
+  assert.match(body, /const willReview = task\.__willReview === true/, '没有区分是否要审核');
+  assert.match(body, /task\.status = willReview \? 'reviewing' : 'completed'/, '状态没按 willReview 分流');
+});
+
+test('后端：执行入口声明了 willReview', () => {
+  const start = serverSrc.indexOf('async function executeTaskWithReview');
+  const body = serverSrc.slice(start, start + 4000);
+  assert.match(body, /task\.__willReview = true/, 'executeTaskWithReview 没声明将审核');
+  // 执行后允许 reviewing 进入审核（否则会被当执行失败直接 return）
+  assert.match(body, /task\.status !== 'completed' && task\.status !== 'reviewing'/, 'reviewing 会被误判为执行失败');
+});
+
+test('后端：审核结束后才写 completed（pass / fail 两个分支）', () => {
+  const passIdx = serverSrc.indexOf('applyReviewVerdictToTask(task, lastVerdict, retryCount + 1);');
+  assert.ok(passIdx > 0, '找不到审核通过分支');
+  const passBody = serverSrc.slice(passIdx, passIdx + 2200);
+  assert.match(passBody, /task\.status = 'completed'/, '审核通过分支没写 completed');
+
+  assert.ok(serverSrc.includes("if (task.status !== 'failed') task.status = 'completed'"), '找不到审核未通过分支');
+});
+
+test('前端：轮询遇到 reviewing 不写完成提示', () => {
+  const start = storeSrc.indexOf('async function ensureTaskDeliverable')
+  const end = storeSrc.indexOf('/**\n   * 时间线事件 → 聊天消息', start)
+  const body = storeSrc.slice(start, end)
+  assert.match(body, /if \(task\.status === 'reviewing'\) continue/, 'reviewing 没有被跳过');
+  // 必须在写完成消息之前跳过
+  const iSkip = body.indexOf("if (task.status === 'reviewing') continue")
+  const iWrite = body.indexOf('const completionMsgId')
+  assert.ok(iSkip > 0 && iSkip < iWrite, 'reviewing 跳过判断在完成消息写入之后，等于没修');
+});
