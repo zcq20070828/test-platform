@@ -2399,7 +2399,8 @@ export function checkPlaintextCredentials(text) {
   const CIPHER_CONTEXT = /密文|AES\s*加密|加密后|加密得到|ciphertext/i;
   // 标签与值之间可能隔着 markdown 标记、粗体、表格分隔符、中文说明（2026-12-03）
   // 实测 37280014 的写法是「**ClientSecret**：AbCd1234…」或表格里「| ClientSecret | AbCd… |」
-  const LABEL = /(?:ClientSecret|AppSecret|api[_-]?key|secret[_-]?key|access[_-]?key|password|passwd|pwd)[*`\s]*[=:：|]?[*`\s]*\|?\s*([A-Za-z0-9_\-+/=.]{16,64})\b/gi;
+  // 中文标签（2026-12-10 补）：交付物也常写「访问密钥：AKIA…」「密钥：…」
+  const LABEL = /(?:ClientSecret|AppSecret|api[_-]?key|secret[_-]?key|access[_-]?key|accesskeyid|password|passwd|pwd|访问密钥|密钥|口令)[*`\s]*[=:：|]?[*`\s]*\|?\s*([A-Za-z0-9_\-+/=.]{16,64})\b/gi;
   const hits = [];
   for (const m of src.matchAll(LABEL)) {
     const v = m[1];
@@ -2424,6 +2425,35 @@ export function checkPlaintextCredentials(text) {
       if (CIPHER_CONTEXT.test(line)) continue;
       // 纯 32 位小写十六进制是 MD5/AES 输出形态，不是人手写的明文口令
       if (/^[0-9a-f]{32}$/.test(v)) continue;
+      /**
+       * 测试用例里构造的「登录密码」不是泄漏（2026-12-10）
+       *
+       * 现场：dev 任务 06611629 的用例写 `password=Abc123456`，
+       * 用来测「用户名 6 位最小长度登录成功」——用例本身就在测登录功能，
+       * 必须给一个密码才能执行。这是**测试数据**，不是真实用户的凭据。
+       * 判它泄漏会让一份 100% 可用的交付物因这一项门禁不通过，
+       * 实测为此多跑了 2 轮重试。
+       *
+       * 与真泄漏的区别：
+       *   · 真泄漏是 ClientSecret / AppSecret / api key 这类**系统密钥**，
+       *     拿到就能冒充系统调用接口；
+       *   · 用例里的 password 是**被测功能自己的输入值**，换个用户就失效。
+       * 判据：password/pwd 标签 + 该值出现在「输入数据/执行步骤」这类用例语境里
+       * （行内同时有「输入」「填写」「账号」「登录」等），且有大小写+数字的常见口令形态
+       * → 视为测试数据。真凭据标签（ClientSecret 等）不受此豁免。
+       */
+      if (/^(?:password|passwd|pwd)$/i.test(label)) {
+        const caseContext = /输入|填写|填入|账号|登录|注册|用户名|测试数据|用例|密码框|验证码|密码已改为|长度/i.test(line);
+        /**
+         * 构造口令的形态：大写开头 + 含小写 + 含数字（Abc123456、Abc12345678901234567）
+         *
+         * 不限长度：边界用例故意构造 20 位（上限）、21 位（上限+1）、40 位（超长）
+         * 的密码来测长度限制，用长度做闸门反而把最该豁免的那批挡在外面。
+         */
+        const looksLikeTestPassword = /^[A-Z]/.test(v) && hasUpper && hasLower && hasDigit
+          && /^[A-Za-z0-9]+$/.test(v);
+        if (caseContext && looksLikeTestPassword) continue;
+      }
     }
     hits.push({ label, valuePreview: `${v.slice(0, 4)}…${v.slice(-3)}` });
   }
@@ -2900,16 +2930,31 @@ export function checkDeclaredFormatSelfConsistency(cases) {
     //   「签名取 ClientSecret 前 16 位」+「手机号 13800138000」→ 判 16 vs 11
     //   「返回码 103000」+ 前面某句的「10 位」→ 判 10 vs 6
     // 现在只认 `N 位时间戳=xxxx` / `N 位的 xxxx` / `xxxx（N 位）` 三种紧邻形态。
+    //
+    // 样例值必须整取（2026-12-10）：口令/密钥的样例是字母数字混合的
+    // `"Abc12345678901234567"(20 位)`，只截数字段会得到 17 位，
+    // 把一条完全正确的边界用例判成「声明 20 位实为 17 位」。
+    // 带字母的值必须**在引号里**才按样例算——否则 `SHA256（64 位）`
+    // 这种算法名会被当成 6 位样例。
+    const QUOTED_SAMPLE = '["“\']([A-Za-z0-9_\\-+/=.]{4,64})["”\']';
+    const BARE_SAMPLE = '(\\d{6,40})\\b';
     const nearForms = [
-      /(\d{1,2})\s*位(?:的)?(?:纯数字)?(?:时间戳|字符串|编码|数字)?\s*[=＝:：]\s*["“']?(\d{6,40})["”']?/g,
-      /["“']?(\d{6,40})["”']?\s*[（(]\s*(\d{1,2})\s*位\s*[)）]/g,
+      {
+        re: new RegExp(`(\\d{1,2})\\s*位(?:的)?(?:纯数字)?(?:时间戳|字符串|编码|数字)?\\s*[=＝:：]\\s*(?:${QUOTED_SAMPLE}|${BARE_SAMPLE})`, 'g'),
+        // 组：1=声明位数，2=引号内样例，3=裸数字样例
+        pick: (m) => ({ declared: m[1], sample: m[2] || m[3] }),
+      },
+      {
+        re: new RegExp(`(?:${QUOTED_SAMPLE}|${BARE_SAMPLE})\\s*[（(]\\s*(\\d{1,2})\\s*位\\s*[)）]`, 'g'),
+        // 组：1=引号内样例，2=裸数字样例，3=声明位数
+        pick: (m) => ({ declared: m[3], sample: m[1] || m[2] }),
+      },
     ];
-    for (const re of nearForms) {
+    for (const { re, pick } of nearForms) {
       for (const m of blob.matchAll(re)) {
-        const a = m[1];
-        const b = m[2];
-        const declared = Number(/^\d{1,2}$/.test(a) ? a : b);
-        const sample = /^\d{1,2}$/.test(a) ? b : a;
+        const { declared: a, sample: b } = pick(m);
+        const declared = Number(a);
+        const sample = b;
         if (!Number.isFinite(declared) || !sample) continue;
         if (declared !== String(sample).length) {
           issues.push(`声明 ${declared} 位，样例「${sample}」实为 ${String(sample).length} 位`);
