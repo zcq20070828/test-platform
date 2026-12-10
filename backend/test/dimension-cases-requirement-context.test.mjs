@@ -1247,5 +1247,34 @@ t('接口提取不再收 OPTIONS/HEAD', () => {
   assert.ok(methods.includes('POST'), '正常方法被误删');
 });
 
+// 口令边界用例的样例是字母数字混合：`"Abc12345678901234567"(20 位)`
+// 实际就是 20 个字符（3 字母 + 17 位数字）。只截数字段会算成 17 位，
+// 把一条完全正确的边界用例判成「声明 20 位实为 17 位」（2026-12-10 自测 D）。
+t('引号内的字母数字样例按整串算长度（口令边界）', () => {
+  const gate = require(path.join(BACKEND, 'lib', 'case-quality-gate.js'));
+  const r = gate.checkDeclaredFormatSelfConsistency([
+    { id: 'B1', input: 'password="Abc12345"(8 位) 与 "Abc12345678901234567"(20 位)', steps: '密码填 20 位值', expected: '长度校验通过' },
+    { id: 'B2', input: 'password="Abc1234"(7 位) 与 "Abc123456789012345678"(21 位)', steps: '密码填 21 位值', expected: '提示长度错误' },
+  ]);
+  assert.deepStrictEqual(r.violations.map((v) => v.id), [], `误报：${r.violations.map((v) => v.detail).join(';')}`);
+});
+
+t('引号内整串位数确实不符时仍要判', () => {
+  const gate = require(path.join(BACKEND, 'lib', 'case-quality-gate.js'));
+  const r = gate.checkDeclaredFormatSelfConsistency([
+    { id: 'B3', input: 'password="Abcdefghij123456789"(20 位)', steps: '密码填 20 位值', expected: '长度校验通过' },
+  ]);
+  assert.deepStrictEqual(r.violations.map((v) => v.id), ['B3'], '漏判');
+});
+
+t('算法名后面的（N 位）不当成样例值', () => {
+  const gate = require(path.join(BACKEND, 'lib', 'case-quality-gate.js'));
+  const r = gate.checkDeclaredFormatSelfConsistency([
+    { id: 'A1', input: 'hash=SHA256', steps: '采用 SHA256（64 位）摘要', expected: '成功' },
+    { id: 'A2', input: `sign=${'a'.repeat(32)}`, steps: 'sign 为 MD5（32 位）', expected: '成功' },
+  ]);
+  assert.deepStrictEqual(r.violations.map((v) => v.id), [], `误报：${r.violations.map((v) => v.detail).join(';')}`);
+});
+
 console.log(`\n结果：${passed} 通过 / ${failed} 失败`);
 process.exit(failed ? 1 : 0);

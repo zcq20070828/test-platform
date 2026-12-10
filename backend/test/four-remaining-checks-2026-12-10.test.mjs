@@ -253,3 +253,37 @@ test('打码 / 占位 / 说明文字仍然不误判', () => {
   assert.equal(gate.checkPlaintextCredentials('| ClientSecret | <your-client-secret> |').overLimit, false);
   assert.equal(gate.checkPlaintextCredentials('ClientSecret 前 16 位用作 AES 密钥').overLimit, false);
 });
+
+/**
+ * 登录类用例里构造的密码是测试数据，不是凭据泄漏（2026-12-10）
+ *
+ * 现场：dev 任务 06611629 测「用户名/密码登录」，用例写
+ *   `username=usr001；password=Abc123456`
+ *   `password=Abc12345678901234567`（20 位，测长度上限）
+ *   `password=Abc123456789012345678`（21 位，测上限+1）
+ * 门禁判「无明文凭据」不通过，而该交付物可用率 100%，为此多跑了 2 轮重试。
+ *
+ * 注意边界用例的密码**本来就该超长**，不能用长度做豁免闸门——
+ * 第一版加了 `length <= 16`，正好把最该豁免的 20/21/40 位全挡在外面。
+ */
+test('登录用例里的构造密码不算凭据泄漏', () => {
+  const rows = [
+    '| TC-001 | 登录 | 用户名 6 位最小长度登录成功 | ② 数据 / 等价类划分法 | 边界 | 账号 usr001 已注册 | username=usr001；password=Abc123456 | 1.输入 usr001 2.输入 Abc123456 3.登录 | 返回 200 | 高 | |',
+    '| TC-008 | 登录 | 密码 20 位最大长度登录成功 | ② 数据 / 边界值分析法 | 边界 | 密码已改为 Abc12345678901234567(20 位) | password=Abc12345678901234567 | 1.输入 testuser01 2.输入密码 3.登录 | 返回 200 | 高 | |',
+    '| TC-010 | 登录 | 密码 21 位被拒绝 | ② 数据 / 边界值分析法 | 异常 | 登录页已打开 | password=Abc123456789012345678 | 1.输入 testuser01 2.点击登录 | 提示密码需为 8-20 位 | 中 | |',
+  ].join('\n');
+  const r = gate.checkPlaintextCredentials(rows);
+  assert.equal(r.overLimit, false, `登录用例的测试密码被误判：${JSON.stringify(r.hits)}`);
+});
+
+test('中文标签的真密钥仍要判（访问密钥：AKIA…）', () => {
+  const r = gate.checkPlaintextCredentials('访问密钥：AKIAIOSFODNN7EXAMPLE');
+  assert.equal(r.overLimit, true, '中文标签的真密钥漏判');
+});
+
+test('系统密钥不受「登录用例」豁免影响', () => {
+  // 即使同一行里有「登录」字样，ClientSecret 也照判
+  const r = gate.checkPlaintextCredentials('| TC-001 | 登录 | 前置 | ClientSecret=AbCd1234EfGh5678IjKl | 1.登录 | 200 |');
+  assert.equal(r.overLimit, true, '系统密钥被登录语境豁免了');
+});
+
