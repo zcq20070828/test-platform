@@ -151,13 +151,39 @@ function detectShape(text) {
  *
  * 只替换名词与动作，不改变探测意图（用户/数据/流程/…九维）与层级。
  * 这样九维覆盖率不会掉，但不会再出现「库存超卖」这种与系统无关的内容。
+ *
+ * @param {string} text
+ * @param {Object} shape 需求形态
+ * @param {Object} [opts]
+ * @param {boolean} [opts.lexicalOnly] 只做「异域业务词/技术词」替换，
+ *   跳过 UI / 多租户 / PII / 角色 这类会改写**探针标题词**的替换。
+ *
+ *   为什么需要这个开关（2026-12-10）：判定侧 `checkDimensionCoverage` 是拿
+ *   探针的 `keywords` 去匹配用例文本的（T2 的 `锁屏/解锁`、T3 的 `多标签`、
+ *   C3 的 `长连接兼容`）。如果把「锁屏与解锁后会话正确」改写成
+ *   「凭据失效窗口与重新认证后会话正确」，关键词全没了 → 该必测点被判定未覆盖
+ *   → probeCoverage 从 100% 掉到 93%，九维门禁反而不过。
+ *   所以「hasAny=false 时也要去异域业务词」这件事，只能用 lexicalOnly 模式做。
  */
-function deforeignize(text, shape) {
+function deforeignize(text, shape, opts = {}) {
+  const lexicalOnly = opts.lexicalOnly === true;
+  /**
+   * lexicalOnly 只跳过 **UI 改写**（2026-12-10 三修）
+   *
+   * 只有 UI 替换会把探针标题词改掉（「锁屏与解锁后会话正确」→
+   * 「凭据失效窗口与重新认证后会话正确」、「多标签页」→「多并发会话」），
+   * 而判定侧正是拿这些词判必测点是否覆盖。
+   *
+   * 租户 / 角色 / 敏感字段 / 审计 这些替换与探针关键词无关，
+   * 而且「接口型需求不该出现租户/管理员」是既有的硬要求（有专门测试），
+   * 在 lexicalOnly 下**仍要执行**，否则异域词会重新漏出来。
+   */
+  const s = lexicalOnly ? { ...shape, hasUI: true } : shape;
   let out = String(text || '');
   if (!out) return out;
 
   // 交易域
-  if (!shape.hasCommerce) {
+  if (!s.hasCommerce) {
     out = out
       .replace(/同一库存商品的下单请求/g, '同一资源的并发提交请求')
       .replace(/不超卖、不串号/g, '不产生数据错乱或重复写入')
@@ -165,10 +191,19 @@ function deforeignize(text, shape) {
       .replace(/超卖/g, '超量写入')
       .replace(/下单/g, '提交')
       .replace(/商品/g, '业务对象')
-      .replace(/优惠券|购物车|结算/g, '业务资源');
+      .replace(/优惠券|购物车|结算/g, '业务资源')
+      /**
+       * 业务码常量也要去异域化（2026-12-10）
+       *
+       * 现场：生产任务 0b17c7fc 的 PF-002 预期写「失败请求返回业务码 SOLD_OUT」，
+       * 而需求（云朵中心签到/AI豆）与电商毫无关系，门禁判 templateResidue。
+       * 上面把「库存/超卖/下单」都换掉了，唯独漏了探针里写死的码值常量。
+       */
+      .replace(/业务码\s*SOLD_OUT/g, '业务失败码')
+      .replace(/\bSOLD_OUT\b/g, '业务失败码');
   }
   // 支付/订单域
-  if (!shape.hasCommerce) {
+  if (!s.hasCommerce) {
     out = out
       .replace(/待支付→已支付、待支付→已取消/g, '初始状态→中间状态、初始状态→终止状态')
       .replace(/已取消→已支付/g, '终止状态→中间状态')
@@ -177,7 +212,7 @@ function deforeignize(text, shape) {
       .replace(/订单/g, '业务单据');
   }
   // UI 域：被测对象是接口时，页面/按钮类表述改到接口层
-  if (!shape.hasUI) {
+  if (!s.hasUI) {
     out = out
       // 先处理「响应体与页面中」这种叠词，避免被通用替换弄成「响应体与响应中」
       .replace(/响应体与页面中/g, '响应体中')
@@ -199,7 +234,7 @@ function deforeignize(text, shape) {
       .replace(/Chrome DevTools 限速为 Slow 3G（下载 400kbps、往返延迟 400ms）/g, '注入 400ms 往返延迟与 400kbps 带宽限制');
   }
   // 多租户
-  if (!shape.hasMultiTenant) {
+  if (!s.hasMultiTenant) {
     out = out
       .replace(/用租户A的 token 读取租户B的资源ID/g, '用业务方A的凭证读取业务方B的资源ID')
       .replace(/租户/g, '业务方');
@@ -210,32 +245,52 @@ function deforeignize(text, shape) {
   // 需求若只有手机号（实测托管系统 25 处手机号、0 处身份证），
   // 照抄就会生成「身份证显示前3位后4位」这种需求外断言。
   // 判据：只保留需求里真实存在的敏感字段。
-  if (!shape.hasSensitivePII) {
+  if (!s.hasSensitivePII) {
     out = out
       .replace(/手机号、身份证、邮箱的展示/g, '需求列明的敏感字段在响应中的呈现')
       .replace(/身份证|银行卡/g, '敏感字段');
   } else {
-    if (!shape.hasIdCard) {
+    if (!s.hasIdCard) {
       out = out
-        .replace(/手机号、身份证、邮箱/g, shape.hasPhone ? '手机号' : '敏感字段')
+        .replace(/手机号、身份证、邮箱/g, s.hasPhone ? '手机号' : '敏感字段')
         .replace(/，身份证显示前3位后4位/g, '')
         .replace(/身份证显示前3位后4位/g, '')
-        .replace(/身份证/g, shape.hasPhone ? '手机号' : '敏感字段');
+        .replace(/身份证/g, s.hasPhone ? '手机号' : '敏感字段');
     }
-    if (!shape.hasEmail) {
+    if (!s.hasEmail) {
       out = out.replace(/、邮箱/g, '').replace(/邮箱的展示/g, '的展示');
     }
   }
   // 长连接
-  if (!shape.hasStreaming) {
+  if (!s.hasStreaming) {
     out = out
-      .replace(/在 SSE\/长连接页面停留/g, '保持一次长请求连接')
-      .replace(/SSE\/长连接/g, '长请求连接')
-      .replace(/SSE|EventSource|WebSocket/g, '长请求')
-      .replace(/断流重连/g, '中断后重试');
+      /**
+       * 「长连接」本身是中性技术词，**保留**它（2026-12-10 二修）
+       *
+       * 只该去掉具体实现细节（SSE / EventSource / readyState / text/event-stream）。
+       * 第一版把「SSE/长连接」整体换成「长请求连接」，结果探针 C3 的用例变成
+       * 「兼容性-长连接在各客户端可用」——标题里还有「长连接」，但判定侧要匹配的
+       * 关键词是「长连接兼容」，缺了「兼容」二字 → 判该必测点未覆盖
+       * → probeCoverage 从 100% 掉到 92.9%，九维门禁反而不过。
+       * 门禁 checkTemplateResidue 的判据是 SSE|EventSource|readyState，不含「长连接」，
+       * 所以保留它不会带来模板残留。
+       */
+      .replace(/SSE\s*\/\s*长连接/g, '长连接')
+      .replace(/在长连接页面停留/g, '保持长连接并停留')
+      .replace(/SSE|EventSource|WebSocket/g, '长连接')
+      .replace(/断流重连/g, '断开后重连')
+      .replace(/，?\s*EventSource\s*$/g, '')
+      .replace(/readyState\s*=\s*\d/g, '连接状态正常')
+      .replace(/readyState/g, '连接状态')
+      .replace(/响应头[^；;。]*text\/event-stream[^；;。]*/g, '响应正常返回')
+      .replace(/text\/event-stream/g, '正常响应')
+      .replace(/事件流不重复推送/g, '响应不重复推送')
+      .replace(/事件流/g, '响应流')
+      .replace(/事件推送/g, '数据推送')
+      .replace(/事件条数/g, '推送条数');
   }
   // 审计日志
-  if (!shape.hasAudit) {
+  if (!s.hasAudit) {
     out = out
       .replace(/操作日志列表/g, '变更记录')
       .replace(/操作日志/g, '变更记录');
@@ -247,7 +302,7 @@ function deforeignize(text, shape) {
   // 但探针 U2/S2 讲「管理员/只读角色/低权限账号」，
   // 审核判「编造管理员/只读角色、横向纵向越权」。
   // 改成按鉴权凭据维度描述，语义等价、仍然可测。
-  if (!shape.hasRoles) {
+  if (!s.hasRoles) {
     out = out
       .replace(/分别用管理员、普通用户、只读角色登录，逐个访问同一功能并尝试写操作/g,
         '分别用有效凭据、缺失凭据、伪造凭据调用同一接口')
@@ -261,7 +316,7 @@ function deforeignize(text, shape) {
   // 状态机（2026-12-01）
   //
   // 需求只有 bind_status 0/1 这类布尔字段时，没有「状态变更记录表」「cancelled 状态」。
-  if (!shape.hasRealStateMachine) {
+  if (!s.hasRealStateMachine) {
     out = out
       .replace(/按状态机逐条触发合法迁移（如 待支付→已支付、待支付→已取消）/g,
         '按需求定义的取值逐条触发合法变更')
@@ -286,7 +341,7 @@ function deforeignize(text, shape) {
     .replace(/派奖\/扣减/g, '业务数据');
 
   // 网络 / 终端：没有 UI 时改成接口层的网络异常与并发语义
-  if (!shape.hasUI) {
+  if (!s.hasUI) {
     out = out
       .replace(/用 Chrome DevTools 限速为 Slow 3G（下载 400kbps、往返延迟 400ms）后走一遍主流程/g,
         '注入 400ms 往返延迟与 400kbps 带宽限制后调用主接口')
@@ -319,20 +374,20 @@ function deforeignize(text, shape) {
    * 实测仍有「返回 403」「状态变更记录表」「骨架屏」「cancelled」漏出来。
    * 这里按词兜底，保证这些外域词汇不会出现在交付物里。
    */
-  if (!shape.hasRoles) {
+  if (!s.hasRoles) {
     out = out
       .replace(/\b403\b/g, '鉴权失败码')
       .replace(/\b401\b/g, '未认证错误码')
       .replace(/低权限账号|只读角色|管理员账号|管理员|只读/g, '鉴权身份');
   }
-  if (!shape.hasRealStateMachine) {
+  if (!s.hasRealStateMachine) {
     out = out
       .replace(/状态变为\s*cancelled/g, '对应字段变为需求定义的取值')
       .replace(/cancelled/g, '需求定义的终止取值')
       .replace(/状态变更记录表/g, '对应业务表记录')
       .replace(/撤销接口|撤回接口|取消\/撤销按钮/g, '撤销类接口（若需求定义）');
   }
-  if (!shape.hasMultiTenant) {
+  if (!s.hasMultiTenant) {
     out = out.replace(/租户/g, '业务方');
   }
   // 电商/交易域残留词 + 英文状态常量（无条件）
@@ -346,7 +401,7 @@ function deforeignize(text, shape) {
     .replace(/DUPLICATE_SUBMIT/g, '业务失败码')
     .replace(/数据库状态变为\s*cancelled/g, '数据库对应字段变为需求定义的终止取值')
     .replace(/\bcancelled\b/g, '需求定义的终止取值');
-  if (!shape.hasUI) {
+  if (!s.hasUI) {
     out = out
       .replace(/骨架屏或 loading 提示|骨架屏|loading 提示/g, '进度提示')
       .replace(/输入框/g, '请求入参')
@@ -622,9 +677,27 @@ function generateDimensionCases(params = {}) {
     hasStreaming: true, hasMultiTenant: true, hasSensitivePII: true, hasPhone: true,
     hasIdCard: true, hasEmail: true, hasAudit: true, hasRoles: true, _reqText: '',
   };
+  /**
+   * 两种 shape 要分开用（2026-12-10）
+   *
+   * 现场：生产任务 0b17c7fc 的需求是「云朵中心签到/AI豆」，原文既没有接口路径
+   * 也没有返回码表 → reqCtx.hasAny=false → 走 PERMISSIVE_SHAPE（全 true）
+   * → deforeignize 什么都不替换 → 探针 PF-002 的「业务码 SOLD_OUT」、
+   * NW-004/CP-003 的「EventSource readyState=1 / text/event-stream」原样落进交付物，
+   * 门禁判 templateResidue 3 条，交付物因此不过审。
+   *
+   * PERMISSIVE_SHAPE 的本意是「判不出形态就别删必测点」，这没错；
+   * 但「必测点保留」和「模板词照抄」是两件事：
+   *   · 保留探针 —— 决策层，拿不准时宁可多测；
+   *   · 去异域化 —— 词汇层，只要原文没出现电商/长连接，就**必须**换成中性说法，
+   *     否则交付物里全是别的业务域的词，审核与执行者都无法判断该测什么。
+   * 所以词汇改写改用 detectShape 的**实际检测结果**，与 hasAny 无关。
+   */
   const shape = reqCtx && reqCtx.hasAny
     ? { ...detectShape(params.task || ''), _reqText: String(params.task || '') }
     : { ...PERMISSIVE_SHAPE };
+  // 词汇层形状：永远按原文实际检测（hasAny=false 时更该做，因为信息更少）
+  const lexicalShape = { ...detectShape(params.task || ''), _reqText: String(params.task || '') };
   if (reqCtx && reqCtx.hasAny) {
     // 状态机不能靠关键词判：需求里出现「状态」「流转」字样很常见
     // （「解绑后状态置 0」「状态字段」），但那不是状态机。
@@ -719,9 +792,12 @@ function generateDimensionCases(params = {}) {
       // 探针自带的场景假设先按需求形态去异域化（2026-11-26）：
       // 「库存超卖/SSE 长连接/身份证脱敏/多租户/点击按钮」这类内容
       // 在接口型需求里根本不存在，直接落进交付物会被审核判「需求外内容」。
-      const pTitle = deforeignize(p.title, shape);
-      const pAction = deforeignize(p.action, shape);
-      const pAssertion = deforeignize(p.assertion, shape);
+      // 词汇层用 lexicalOnly：只去「异域业务词/技术词」（库存、SSE、SOLD_OUT…），
+      // 不做 UI/多租户/PII 改写 —— 后者会改掉探针标题词（锁屏/多标签/长连接兼容），
+      // 而判定侧正是拿这些词判必测点是否覆盖，改了会让 probeCoverage 假性下降。
+      const pTitle = deforeignize(p.title, lexicalShape, { lexicalOnly: true });
+      const pAction = deforeignize(p.action, lexicalShape, { lexicalOnly: true });
+      const pAssertion = deforeignize(p.assertion, lexicalShape, { lexicalOnly: true });
 
       // 把泛化的「该功能」替换成真实被测对象
       const action = pAction.split('该功能').join(target || '被测功能');

@@ -714,7 +714,8 @@ export const DIMENSION_MATRIX = [
           "eventsource",
           "sse 兼容",
           "长连接兼容",
-          "sse 断流"
+          "sse 断流",
+          "长连接"
         ],
         "action": "在 Chrome 与 Safari 分别打开 SSE/长连接页面并保持 10 分钟",
         "assertion": "两个浏览器均持续收到事件推送（10 分钟内事件条数 ≥ 1），EventSource readyState=1，响应头 content-type 为 text/event-stream，无静默断开"

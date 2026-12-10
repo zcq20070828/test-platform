@@ -1815,15 +1815,35 @@ export function checkInventedDbObjects(delivered, original, opts = {}) {
   // 常见 TLD / 方法名：`evil.example`、`window.alert` 这类不是列
   const NOT_A_COLUMN = /^(?:alert|log|warn|error|info|debug|then|catch|map|filter|reduce|example|local|com|cn|net|org|io|dev|test)$/i;
   const found = new Map();
+  /**
+   * 配置项 key / 资源文件名不是「库表.列」（2026-12-10）
+   *
+   * 现场：生产任务 0b17c7fc 被判「编造表列」8 个，逐条看全是误判：
+   *   · `tag_new.png` / `tag_old.png` / `gift3.png` —— 图片资源文件名，
+   *     所在行有「配置」二字就被当成数据库语境，`.png` 被当列名；
+   *   · `tag_rule.user_attr` —— 运营平台的配置项 key（原文写「规则参考下表」）；
+   *   · `marketing.switch.sign_status_query` —— 开关配置 key，被切成 `marketing.switch`。
+   * 这类误判会让「假设声明充分、资源命名合理」的交付物直接判不过。
+   */
+  const RESOURCE_EXT = /^(?:png|jpg|jpeg|gif|svg|webp|ico|bmp|pdf|zip|tar|gz|csv|xml|yml|yaml|toml|ini|conf|log|mp4|mp3|wav)$/i;
+  const CONFIG_CONTEXT = /配置|开关|运营平台|后台配置|规则表|key\s*=/i;
   for (const line of text.split(/\r?\n/)) {
     if (!DB_CONTEXT.test(line)) continue;
+    // 配置/资源语境的行只认「表.列」的强形态：前后文明确出现「表/字段/列」
+    const configish = CONFIG_CONTEXT.test(line) && !/表\.?列|数据库表|DDL|CREATE TABLE|字段名/i.test(line);
     for (const m of line.matchAll(/\b([a-z][a-z0-9_]{2,30})\.([a-z][a-z0-9_]{2,30})\b/gi)) {
       const table = m[1].toLowerCase();
       const col = m[2].toLowerCase();
       if (/^(?:www|http|https|api|data|res|req|err|obj|this|self)$/.test(table)) continue;
       if (/^(?:com|cn|net|org|js|ts|md|json|html|txt|csv|xlsx|docx)$/.test(col)) continue;
+      // 资源文件扩展名
+      if (RESOURCE_EXT.test(col)) continue;
       if (CODE_NAMESPACES.test(table)) continue;
       if (NOT_A_COLUMN.test(col)) continue;
+      // 配置 key 形态（三段以上，如 marketing.switch.sign_status_query）整条不进
+      if (/^[a-z][a-z0-9_]{2,30}\.[a-z][a-z0-9_]{2,30}\.[a-z]/i.test(`${table}.${col}.`.slice(0, 200))
+        && /(?:^|[\s`'"（(])[a-z][a-z0-9_]{2,30}\.[a-z][a-z0-9_]{2,30}\.[a-z]/i.test(line)) continue;
+      if (configish) continue;
       if (!found.has(`${table}.${col}`)) found.set(`${table}.${col}`, { table, col });
     }
   }
@@ -1984,6 +2004,61 @@ export function checkEndpointSuccessCodes(cases, ctx = {}) {
  * @param {Object} [opts]
  * @returns {{fieldNames:string[], invented:string[], ratio:number, hot:Array, overLimit:boolean, skipped?:string}}
  */
+/**
+ * 中文字段概念 → 英文字段名的对照（2026-12-10）
+ *
+ * 只收「中文需求文档里高频出现、且英文写法基本唯一」的映射。
+ * 每项：[英文字段名（小写，分词后匹配）, 原文里可能出现的中文写法]
+ *
+ * 为什么不做得更宽：这项检查的价值是抓「原文压根没有的物理字段」
+ * （如 requirement="abc" 这种把整份需求当字段名的编造）。
+ * 放得太宽会让真编造漏网，所以宁缺毋滥，只补常见翻译。
+ */
+const CN_FIELD_CONCEPTS = [
+  [/^phone$|^mobile$|^tel$|^telephone$/, /手机号|手机号码|电话号码|电话|号码/],
+  [/^userid$|^user$|^uid$|^openid$|^unionid$/, /用户id|用户Id|userid|用户标识|用户/],
+  [/^aibeancount$|^beancount$|^aibean$|^bean$|^balance$|^amount$/, /ai豆|a豆|豆数|数量|余额/],
+  [/^jumpurl$|^redirecturl$|^linkurl$|^url$|^link$|^jump$/, /跳转链接|跳转地址|链接|地址/],
+  [/^tagimgurl$|^tagimg$|^tagurl$|^tagimage$/, /标签图|标签图片/],
+  [/^tag$|^tags$|^tagid$/, /标签/],
+  [/^signin|^signstatus$|^signindays$|^sign$|^checkin/, /签到/],
+  [/^continuous|^consecutive|^streak/, /连续|连签/],
+  [/^taskid$|^taskno$|^task$|^tasklist$/, /任务id|任务id|任务号|任务/],
+  [/^taskstatus$|^status$|^state$/, /状态/],
+  [/^reward$|^prize$|^award$/, /奖励|奖品|领奖/],
+  [/^icon$|^iconurl$|^iconimg$/, /图标/],
+  [/^version$|^appversion$|^versioncode$/, /版本号|版本/],
+  [/^platform$|^client$|^channel$|^os$|^terminal$/, /端|平台|客户端|渠道/],
+  [/^days$|^day$|^daycount$/, /天数|天/],
+];
+const CN_CONCEPT_KEYS = CN_FIELD_CONCEPTS.map(([re]) => re);
+
+/**
+ * 字段名是否能对应到原文出现过的中文概念
+ * @param {string} name 用例里的字段名
+ * @param {string} src 原始需求全文
+ */
+function hasChineseConceptFor(name, src) {
+  const low = String(name || '').toLowerCase();
+  // 驼峰拆词：aiBeanCount → aibeancount + ai|bean|count
+  const parts = low.split(/[_\-\s]+/).filter(Boolean);
+  const joined = parts.join('');
+  for (let i = 0; i < CN_FIELD_CONCEPTS.length; i += 1) {
+    const [re, cnRe] = CN_FIELD_CONCEPTS[i];
+    if (!re.test(joined)) continue;
+    if (cnRe.test(src)) return true;
+  }
+  // 复合名（aiBeanCount）各段都能在原文找到对应概念时也算有依据
+  if (parts.length >= 2) {
+    const hit = parts.every((p) => {
+      const idx = CN_CONCEPT_KEYS.findIndex((re) => re.test(p));
+      return idx >= 0 && CN_FIELD_CONCEPTS[idx][1].test(src);
+    });
+    if (hit) return true;
+  }
+  return false;
+}
+
 export function checkInventedFieldNames(cases, original, opts = {}) {
   const list = Array.isArray(cases) ? cases : [];
   const empty = { fieldNames: [], invented: [], ratio: 0, hot: [], overLimit: false };
@@ -2025,6 +2100,20 @@ export function checkInventedFieldNames(cases, original, opts = {}) {
     if (srcLower.includes(low)) continue;
     // camelCase → 原文可能写成全大写常量或带连字符
     if (srcLower.includes(low.replace(/([A-Z])/g, '-$1').toLowerCase())) continue;
+    /**
+     * 中文概念 → 英文字段名 的翻译不算编造（2026-12-10）
+     *
+     * 现场：生产任务 0b17c7fc 的用例写 `phone=13800138000`、`aiBeanCount=100`、
+     * `jumpUrl=https://…`，而原文只有「手机号 / AI豆数量 / 跳转链接」——
+     * `phone` 在原文出现 0 次，于是被判「编造字段名」，40 条用例因此不可用。
+     * 但对中文需求来说，把中文字段翻译成英文是**正常且必要**的做法：
+     * 不翻译就得用中文做字段名，接口根本发不出去。
+     *
+     * 判据：字段名（含驼峰拆分）的英文语义能对应到原文出现过的中文概念 → 算有依据。
+     * 只收**高置信度**的常用对照，避免把真编造（如 requirement、
+     * 或原文根本没有的物理字段）也放过。
+     */
+    if (hasChineseConceptFor(name, src)) continue;
     if (isTestDataIdentifier(name)) continue;
     invented.push(name);
   }
@@ -2633,12 +2722,41 @@ export function checkCaseDataConsistency(cases) {
      */
     const PER_REQUEST_FIELD = /^(?:traceid|requestid|reqid|nonce|sign|signature|timestamp|ts|servertime|service_time)$/i;
 
+    /**
+     * 边界用例的「输入 vs 前置」本来就该不同（2026-12-10）
+     *
+     * 现场：生产任务 0b17c7fc 的 DC-002/003/006 被判「三处数据不一致」：
+     *   前置 phone=13800138000（合法基准账号）
+     *   输入 phone="1380013800"（10 位，故意越界）
+     * 可这**正是边界用例的定义**：用合法账号做前置，把被测字段换成越界值。
+     * 判它不一致等于要求「边界用例不许用不同的边界值」，与九维/黑盒方法论直接冲突。
+     *
+     * 注意区分（同一批数据里的真缺陷）：
+     *   DC-008 输入 phone="13800138000"（合法），步骤却写 phone="AAAAAAAAAAA" ——
+     *   输入列没说越界，步骤却换成占位串，这才是真矛盾（已经由 placeholderInput 抓）。
+     *
+     * 判据：层级=边界，或用例名含边界/超长/过短/合法长度等词 → 只比「输入 vs 步骤」
+     * （这两处必须一致），不与前置条件比。
+     */
+    const isBoundaryCase = /^(?:边界)$/.test(String(c.layer || '').trim())
+      || /边界|超长|过短|过长|超限|越界|minLength|maxLength|合法长度/.test(String(c.name || ''));
+
     for (const field of fields) {
       if (PER_REQUEST_FIELD.test(field)) continue;
       const holders = sources.filter((src) => src.map.has(field));
       if (holders.length < 2) continue;
+      /**
+       * 边界用例：前置条件不参与比对
+       *
+       * 前置是「合法基准账号」，输入是「越界的被测值」，两者不同是设计意图。
+       * 但输入与步骤必须一致 —— 同一份数据换个位置就不能变。
+       */
+      const compared = isBoundaryCase
+        ? holders.filter((h) => h.name !== '前置条件')
+        : holders;
+      if (compared.length < 2) continue;
       // 只要任意两处存在「完全不相交」的取值集合，就说明数据对不上
-      const sets = holders.map((h) => ({ name: h.name, vals: [...h.map.get(field)] }));
+      const sets = compared.map((h) => ({ name: h.name, vals: [...h.map.get(field)] }));
       let disjointPair = null;
       for (let i = 0; i < sets.length && !disjointPair; i += 1) {
         for (let j = i + 1; j < sets.length; j += 1) {
@@ -3175,6 +3293,50 @@ export function checkAssertionKindMismatch(cases) {
   const STRONG_UI = /页面(?:加载|渲染|展示|跳转)|元素可见|关键元素|按钮可见可点击|控制台无\s*JS|无\s*JS\s*报错/;
   const UI_ONLY_EXPECT = STRONG_UI;
 
+  /**
+   * 预期里已有硬接口判据时，UI 描述是「附加校验」不是「错配」（2026-12-10）
+   *
+   * 现场：生产任务 0b17c7fc 的 DC-007 被判「测的是接口，预期却只写 UI 语义」，实际预期是
+   *   「三次调用均 resultcode=200；aiBeanCount 依次为 1200、0、0，均为整数型；
+   *     页面展示与接口值一致」
+   * —— 主体是接口断言（码值 + 字段值 + 类型），末尾那句「页面展示与接口值一致」
+   * 是**追加**的一致性校验，不是「只会看页面」。判错配是误杀。
+   *
+   * 同理 DC-034（XSS）：断言「resultcode≠200 或被转义；页面不弹窗；页面渲染为纯文本」
+   * —— 对存到页面上的输入，断言「页面不弹窗」正是安全用例该做的，不是错配。
+   *
+   * 判据要**严**：只有「业务码 / 响应字段赋值 / 具体数值」这类实质接口判据才算，
+   * 单纯的 `200` 不算 ——「页面加载返回 200 且元素可见」是历史上 25 条实测错配的
+   * 典型写法，它写着接口状态码，但整句在讲界面，必须继续判错配。
+   */
+  const hasConcreteApiEvidence = (text) => {
+    const t = String(text || '');
+    // 业务码/错误码（4~8 位数字，排除 2xx/3xx/4xx/5xx 这三位的 HTTP 状态码）
+    if (/\b\d{4,8}\b/.test(t) && /result_?code|业务码|错误码|返回码/i.test(t)) return true;
+    // 响应字段赋值：data.xxx
+    if (/\bdata\.[a-zA-Z]/.test(t)) return true;
+    /**
+     * 字段赋值必须落在**响应/断言语境**里（2026-12-10 二次收紧）
+     *
+     * `interfaceVersion=1.0` 是**输入参数**，不是响应断言。
+     * 第一版只看「xxx=值」就放过，于是
+     * 「interfaceVersion=1.0 组合下页面加载返回 200 且关键元素可见」
+     * 被误认为有接口判据 —— 而这正是历史上 25 条实测错配的典型写法。
+     *
+     * 双重限制：① 整句要有响应语境；② 被赋值的字段不能是已知请求参数名。
+     */
+    const RESPONSE_CONTEXT = /返回|响应|断言|data|字段|取值|结果/;
+    const REQUEST_PARAM = /^(?:interfaceversion|platformtype|authtype|logintype|clientid|sign|timestamp|traceid|appid|nonce|refer|origin|channel|version|type|page|pagesize|pagenum|keyword|query|id)$/i;
+    const assignRe = /([a-zA-Z][a-zA-Z0-9_]{2,})\s*(?:依次为|=|＝|为)\s*[^\s，。；]{1,20}/g;
+    for (const m of t.matchAll(assignRe)) {
+      if (REQUEST_PARAM.test(m[1])) continue;
+      if (RESPONSE_CONTEXT.test(t)) return true;
+    }
+    // 「≠ 某个码」这类否定断言也是接口判据
+    if (/(?:≠|=)\s*\d{3}\b/.test(t)) return true;
+    return false;
+  };
+
   const violations = [];
   let checked = 0;
   for (const c of list) {
@@ -3186,8 +3348,8 @@ export function checkAssertionKindMismatch(cases) {
     const paramHits = new Set([...`${steps} ${String(c.input || '')}`.matchAll(API_PARAM_FIELDS)].map((m) => m[0].toLowerCase()));
     const isApiCase = HTTP_CALL.test(steps) || paramHits.size >= 2;
     if (!isApiCase) continue;
-    // 接口用例的预期里出现强 UI 词 → 错配（不管有没有 HTTP 码）
-    const uiOnly = UI_ONLY_EXPECT.test(expected);
+    // 接口用例的预期里出现强 UI 词 → 错配；但已有硬接口判据时不算（见上）
+    const uiOnly = UI_ONLY_EXPECT.test(expected) && !hasConcreteApiEvidence(expected);
     if (uiOnly) {
       violations.push({
         id: c.id || '',
@@ -4395,6 +4557,60 @@ export function applyGenericAccountRepair(text) {
  * @param {string} text
  * @returns {{ text: string, repaired: number }}
  */
+/**
+ * 确定性替换异域模板词（2026-12-10）
+ *
+ * 现场：生产任务 0b17c7fc 的 PF-002/NW-004/CP-003 分别残留
+ * 「业务码 SOLD_OUT」「EventSource readyState=1」「text/event-stream」，
+ * 而需求（云朵中心签到/AI豆）里没有任何电商或长连接。
+ *
+ * 生成端已修（dimension-cases.js 的 deforeignize 加严），但那只对**新生成**生效；
+ * 已落盘/正在重试的交付物仍带着这些词，门禁每轮判 templateResidue，模型又改不动
+ * （它不知道这几个词的来源），只能整份重生成。这是纯词替换，确定性修掉即可。
+ *
+ * 只在需求本身没有该领域特征时替换（reqContext.hasCommerce/hasStreaming 为假），
+ * 真做电商/长连接的需求不受影响。
+ *
+ * @param {string} text
+ * @param {Object} [reqContext]
+ * @returns {{ text:string, replaced:number }}
+ */
+export function applyTemplateResidueRepair(text, reqContext = {}) {
+  const src = String(text || '');
+  const allowCommerce = !!(reqContext && reqContext.hasCommerce);
+  const allowStreaming = !!(reqContext && reqContext.hasStreaming);
+  let replaced = 0;
+  let out = src;
+
+  const sub = (re, to) => {
+    const before = out;
+    out = out.replace(re, to);
+    if (out !== before) replaced += 1;
+  };
+
+  if (!allowCommerce) {
+    sub(/业务码\s*SOLD_OUT/g, '业务失败码');
+    sub(/\bSOLD_OUT\b/g, '业务失败码');
+    sub(/库存不足/g, '资源不足');
+    sub(/超卖/g, '超量写入');
+    sub(/库存/g, '资源');
+    sub(/优惠券/g, '业务权益');
+    sub(/购物车/g, '待处理清单');
+  }
+  if (!allowStreaming) {
+    sub(/EventSource\s*readyState\s*=\s*\d/g, '连接状态正常');
+    sub(/readyState\s*=\s*\d/g, '连接状态正常');
+    sub(/\breadyState\b/g, '连接状态');
+    sub(/EventSource\s*/g, '');
+    sub(/\bSSE\b/g, '长连接');
+    sub(/响应头[^；;。]*text\/event-stream[^；;。]*/g, '响应正常返回');
+    sub(/text\/event-stream/g, '正常响应');
+    sub(/事件流不重复推送/g, '响应不重复返回');
+    sub(/事件流/g, '响应流');
+  }
+  return { text: out, replaced };
+}
+
 export function applyRepeatedTokenRepair(text) {
   const src = String(text || '');
   const LEGIT_REDUP = /^(?:一对|一步|一个|一条|一天|一遍|一家|一次|一点|一般|一起|一样|一直|一边|一定|一切|一些|一致|一同|一并|一向|一再)$/;
