@@ -172,13 +172,22 @@ console.log('\n-- E. 服务端接线 --');
 
 t('★★ 识别不准时返回 409 + 候选，不创建任务', () => {
   assert.ok(/INTENT_CONFIRM_REQUIRED/.test(SERVER), '缺 INTENT_CONFIRM_REQUIRED 状态码');
-  const idx = SERVER.indexOf('INTENT_CONFIRM_REQUIRED');
-  const body = SERVER.slice(Math.max(0, idx - 600), idx + 600);
-  assert.ok(/candidates:\s*intentInfo\.candidates/.test(body), '没把候选返回给前端');
-  assert.ok(/res\.status\(409\)/.test(body), '不是 409');
+  /**
+   * 2026-12-10：现在有两处返回 409——
+   *   ① 冲突分支（confident 但与下拉框不一致，用户拍板要弹窗确认）
+   *   ② 识别不准分支（原来的）
+   * 原断言只看「第一个 INTENT_CONFIRM_REQUIRED 前后 600 字符」，
+   * 冲突分支插到前面后窗口取不到 ② 的 candidates，测试假失败。
+   * 这里显式定位「识别不准」那一处（以 intentInfo.candidates 为锚）。
+   */
+  const candidatesAt = SERVER.indexOf('candidates: intentInfo.candidates');
+  assert.ok(candidatesAt > 0, '没把候选返回给前端');
+  const body = SERVER.slice(Math.max(0, candidatesAt - 900), candidatesAt + 900);
+  assert.match(body, /res\.status\(409\)/, '不是 409');
+  assert.match(body, /INTENT_CONFIRM_REQUIRED/, '缺确认码');
   // 必须在创建任务之前返回
   const taskCreate = SERVER.indexOf('tasks.set(taskId, task)');
-  assert.ok(idx < taskCreate, '先创建了任务才要求确认，等于白跑一次');
+  assert.ok(candidatesAt < taskCreate, '先创建了任务才要求确认，等于白跑一次');
 });
 
 t('★ 用户选定的智能体提交后不再被二次质询', () => {

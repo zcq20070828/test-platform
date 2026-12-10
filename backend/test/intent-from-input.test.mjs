@@ -56,13 +56,19 @@ t('★★ intentDriven 模式下不把 specifiedAgent 当「用户已确认」',
     'intentDriven 下仍走「指定 agent 优先」，意图识别会被跳过');
 });
 
-t('★★ 内容识别明确时以内容为准（即使与下拉框不同）', () => {
+t('★★ 内容识别明确且与下拉框一致时，以内容为准直接派单', () => {
   const block = dispatchBlock();
   const idx = block.indexOf('intentInfo = analyzeTaskIntent');
   assert.ok(idx > 0, '没调用意图识别');
-  const after = block.slice(idx, idx + 900);
+  // 2026-12-10：中间插入了「冲突时弹窗」分支（约 2KB），窗口要够大才能取到正常派单分支
+  const after = block.slice(idx, idx + 4200);
   assert.ok(/if \(intentInfo\.confident && intentInfo\.agentId\) \{/.test(after), '没有「明确就用内容结果」的分支');
   assert.ok(/targetAgent = intentInfo\.agentId/.test(after), '没把识别结果赋给 targetAgent');
+  // 冲突分支必须在前（用户拍板：不一致时弹窗确认，不静默按内容派单）
+  const conflictIdx = after.indexOf('if (conflictWithPrefer) {');
+  const confidentIdx = after.indexOf('if (intentInfo.confident && intentInfo.agentId) {');
+  assert.ok(conflictIdx > 0 && conflictIdx < confidentIdx,
+    '冲突判定应在正常派单之前，否则不一致时会被静默按内容派单');
 });
 
 t('★★ 内容不明确时回退到 preferAgent（而非直接弹窗）', () => {
