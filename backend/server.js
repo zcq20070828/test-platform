@@ -3726,6 +3726,52 @@ app.post('/api/tasks', authenticate, async (req, res) => {
   if (!targetAgent && enrichedInput) {
     intentInfo = analyzeTaskIntent(enrichedInput, { taskType: type });
     const prefer = preferAgent ? resolveAgentId(preferAgent) : null;
+    /**
+     * 内容「确信」但与下拉框冲突 → 弹窗确认（2026-12-10，用户拍板的方案）
+     *
+     * 背景：用户在界面明确选了「测试需求分析」，但内容识别"确信"地认为该走别的
+     * （生产 73ea6e00/f9cefd35 两起：一次被判成改上文、一次被报告正文的
+     * 「接口测试/接口文档」带到 api-executor）。两次都因为 confident=true
+     * 而静默按下拉框之外的结果派单，用户完全没机会纠正。
+     *
+     * 现在：两者不一致时返回 409 + 候选，让用户点一下确认，而不是替他决定。
+     * 这是「不替用户猜」原则的延伸——内容与用户选择打架时，说明至少有一方是错的。
+     *
+     * 前端已有完整链路：IntentConfirmDialog 弹窗 + 用户点选后带 agent 重新提交
+     * （intentDriven 不传即走「用户明确指定」路径）。
+     */
+    const conflictWithPrefer = !!(
+      prefer
+      && intentInfo.confident
+      && intentInfo.agentId
+      && prefer !== intentInfo.agentId
+    );
+    if (conflictWithPrefer) {
+      const prefName = (AGENTS[prefer] || {}).name || prefer;
+      const contentName = intentInfo.agentName || (AGENTS[intentInfo.agentId] || {}).name || intentInfo.agentId;
+      console.log(`[AutoDispatch] 内容识别为 ${intentInfo.agentId}（${intentInfo.reason}），`
+        + `但下拉框选的是 ${prefer} → 返回候选请用户确认`);
+      return res.status(409).json({
+        error: '需要确认任务类型',
+        code: 'INTENT_CONFIRM_REQUIRED',
+        message: `下拉框选的是「${prefName}」，但输入内容看起来更像是「${contentName}」（${intentInfo.reason}）。请确认要执行哪一类。`,
+        actionKind: intentInfo.actionKind,
+        // 把下拉框选项排在第一：它是用户的显式动作，默认尊重
+        candidates: [
+          { agentId: prefer, agentName: prefName, desc: '你在下拉框中选择的（默认推荐）', score: null, hits: [] },
+          ...(intentInfo.candidates || []).filter((c) => c.agentId !== prefer),
+        ].slice(0, 3),
+        intent: {
+          confident: true,
+          agentId: intentInfo.agentId,
+          agentName: contentName,
+          confidence: intentInfo.confidence,
+        },
+        // 让前端知道这是"冲突"而不是"识别不出"，文案可以区分
+        conflict: { preferAgent: prefer, contentAgent: intentInfo.agentId },
+      });
+    }
+
     if (intentInfo.confident && intentInfo.agentId) {
       targetAgent = intentInfo.agentId;
       console.log(`[AutoDispatch] 意图明确 → ${targetAgent}（${intentInfo.reason}）`
