@@ -122,6 +122,8 @@ import { defineStore } from 'pinia'
 import { summarizeReviewOutput, describeToolCall, summarizeToolResult, skillLabel, summarizeTaskOutput } from '@/utils/tool-summary'
 import { formatFailure } from '@/utils/failure-message'
 import { parseServerTime } from '@/utils/time'
+// 用户级本地缓存清理（登出时按 <userId>: 前缀批量清掉执行器残留的任务/工作流 ID）
+import { cleanupUserStorage } from '@/utils/userScopedStorage'
 import { ref, computed, nextTick, watch } from 'vue'
 import type { Agent, Task, ChatMessage, KnowledgeDoc } from '@/types'
 import { agentApi, taskApi, knowledgeApi, getAuthHeaders } from '@/api'
@@ -249,6 +251,27 @@ export const useMainStore = defineStore('main', () => {
     try {
       setActiveSessionId(null)
     } catch { /* store 尚未初始化时忽略 */ }
+    /**
+     * 🔒 清掉当前用户名下的所有本地缓存（2026-12-10）
+     *
+     * 上面那几行只清了 wf_messages_store 与 activeSessionId，但各执行器还各自
+     * 存了「上一个用的任务/工作流 ID」（script_executor_current_task、
+     * perf_executor_current_wf、domain_executor_current_wf_*、
+     * compat_executor_current_task*、current_workflow_id、selectedAgentId）。
+     * 换人登录后这些 ID 仍在，组件挂载时读到就会去恢复上个用户的面板内容——
+     * 实测就是「换 qiaoqiao 登录后还能看到 admin 的历史输出」。
+     *
+     * 这些 key 已改为 `<userId>:` 前缀（见 utils/userScopedStorage），
+     * 这里按前缀批量清掉；必须放在 setUser(null) 之前调用，
+     * 否则读不到 userId。
+     */
+    try {
+      const removed = cleanupUserStorage()
+      if (removed > 0) console.log(`[User Isolation] 已清理 ${removed} 条用户级本地缓存`)
+    } catch { /* 忽略 */ }
+    try {
+      localStorage.removeItem('selectedAgentId')
+    } catch { /* 忽略 */ }
     // 🔒 重置所有其他 store
     try {
       const { useKnowledgeStore } = await import('./knowledge')

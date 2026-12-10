@@ -6,6 +6,8 @@ import { request } from '@/api'
 import DashboardChatPanel from '@/components/DashboardChatPanel.vue'
 import type { AttachmentFile } from '@/types'
 import { describeAttachments, toAttachmentPayloads } from '@/utils/attachment'
+// 用户隔离：任务 ID 必须按用户存，否则换人登录后挂载时会读到上个用户的任务
+import { scopedGet, scopedSet } from '@/utils/userScopedStorage'
 import MsIcon from '@/components/MsIcon.vue'
 import { scopeMsIcon } from '@/utils/stageIcons'
 
@@ -100,7 +102,7 @@ function findLatestTaskId(): string {
 
 // 组件挂载时恢复上次任务，使实时面板回显历史信息
 onMounted(() => {
-  const saved = localStorage.getItem(TASK_HISTORY_KEY.value) || ''
+  const saved = scopedGet(TASK_HISTORY_KEY.value) || ''
   const live = findLatestTaskId()
   const tid = live || saved
   if (tid) currentTaskId.value = tid
@@ -132,7 +134,7 @@ const currentAgent = computed(() =>
 
 function onTaskCreated(taskId: string) {
   currentTaskId.value = taskId
-  localStorage.setItem(TASK_HISTORY_KEY.value, taskId)
+  scopedSet(TASK_HISTORY_KEY.value, taskId)
   ElMessage.info({ message: '已开始执行，实时处理过程（含交付物）显示在下方面板', duration: 6000 })
 }
 
