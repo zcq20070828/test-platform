@@ -4,6 +4,8 @@ import { defineStore } from 'pinia'
 import { ref, computed, watch } from 'vue'
 import type { WorkflowStep, SSEEvent } from '@/types'
 import { workflowApi } from '@/api'
+// 用户隔离：工作流 ID 必须按用户存，否则换人登录后 store 初始化时会恢复上个用户的工作流
+import { scopedGet, scopedSet, scopedRemove } from '@/utils/userScopedStorage'
 
 export const useWorkflowStore = defineStore('workflow', () => {
   // 状态
@@ -16,7 +18,7 @@ export const useWorkflowStore = defineStore('workflow', () => {
 
   // 持久化 currentWorkflowId 到 localStorage（页面刷新后恢复）
   const WF_ID_STORAGE_KEY = 'current_workflow_id'
-  const savedWfId = localStorage.getItem(WF_ID_STORAGE_KEY)
+  const savedWfId = scopedGet(WF_ID_STORAGE_KEY)
   if (savedWfId) {
     currentWorkflowId.value = savedWfId
   }
@@ -24,9 +26,9 @@ export const useWorkflowStore = defineStore('workflow', () => {
   // 监听变化并持久化
   watch(currentWorkflowId, (newVal) => {
     if (newVal) {
-      localStorage.setItem(WF_ID_STORAGE_KEY, newVal)
+      scopedSet(WF_ID_STORAGE_KEY, newVal)
     } else {
-      localStorage.removeItem(WF_ID_STORAGE_KEY)
+      scopedRemove(WF_ID_STORAGE_KEY)
     }
   })
 

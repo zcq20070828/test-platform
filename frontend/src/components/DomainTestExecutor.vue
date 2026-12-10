@@ -6,6 +6,8 @@ import { securityApi, performanceTestApi, request } from '@/api'
 import DashboardChatPanel from '@/components/DashboardChatPanel.vue'
 import type { AttachmentFile } from '@/types'
 import { describeAttachments, toAttachmentPayloads } from '@/utils/attachment'
+// 用户隔离：工作流 ID 必须按用户存，否则换人登录后挂载时会读到上个用户的工作流
+import { scopedGet, scopedSet } from '@/utils/userScopedStorage'
 import MsIcon from '@/components/MsIcon.vue'
 import { stageMsIcon, workflowMsIcon } from '@/utils/stageIcons'
 
@@ -96,7 +98,7 @@ function findLatestWorkflowId(): string {
 
 // 组件挂载时恢复上次选中的工作流，使实时面板回显历史信息
 onMounted(() => {
-  const saved = localStorage.getItem(WF_HISTORY_KEY) || ''
+  const saved = scopedGet(WF_HISTORY_KEY) || ''
   const live = findLatestWorkflowId()
   const wid = live || saved
   if (wid) currentWorkflowId.value = wid
@@ -125,7 +127,7 @@ const currentAgent = computed(() =>
 
 function onExecute(wfId: string) {
   currentWorkflowId.value = wfId
-  localStorage.setItem(WF_HISTORY_KEY, wfId)
+  scopedSet(WF_HISTORY_KEY, wfId)
   ElMessage.info({ message: '已开始执行，实时处理过程（含交付物）显示在下方面板', duration: 6000 })
 }
 
