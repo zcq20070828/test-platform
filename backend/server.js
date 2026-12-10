@@ -19190,13 +19190,41 @@ async function executeTaskWithReview(task, userId = null) {
      *   · 需求分析按 FR/NFR/API 行数与报告章节判断实质产出，用例类按 TC 行数；
      *   · 任一类有实质产出就放行进入审核。
      */
+    /**
+     * 自述无法产出的判据要区分「整份产出不了」和「某个方法产出不了」（2026-12-10）
+     *
+     * 现场：dev 任务 d0a814d8 的交付物开头是一段方法说明——
+     *   「本次传入的原因/结果虽带业务名称，但规则集最终未能映射到真实入参
+     *     （原文无接口参数名），**无法产出可判定用例**。多条件组合场景改由
+     *     场景法 + 等价类覆盖（TC-105～TC-108、TC-186～TC-187）」
+     * 这是对**因果图法这一种方法**的诚实说明（并给出了替代覆盖），
+     * 却被整段判据当成「整份交付物给不出来」。而这份交付物实际有 341 行用例、
+     * 可用率 92.6%，本该正常进审核。
+     *
+     * 判据收紧：自述词后面紧跟的是**某种方法/某个环节**（用例、用例集之外的
+     * 方法名，或「该方法的」这类限定语）时不算整份失败。
+     * 另外「无法产出」前面若有「未能映射/缺少入参」这类**局部原因**限定，
+     * 也说明说的是局部而非整体。
+     */
     const INCOMPLETE_SELF_REPORT = /(无法(产出|生成|完成)[^\n]{0,10}(交付|报告|用例|结果)|不能(产出|生成)|请(先)?(提供|补充)(完整的?)?需求(文档|原文)?后再)/;
+    /**
+     * 局部说明的识别：出现这些限定语时，自述词说的是「某个方法/某个环节」而非整份
+     * （与上面的注释配套。例如「规则集未能映射到真实入参，无法产出可判定用例」）
+     */
+    const SCOPE_LIMITED = /(本方法|该方法|此方法|规则集|规则未能|未能映射|缺少入参|无接口参数|参数名缺失|这条|该条|部分用例|部分场景|某些场景)/;
     const selfReportHead = String(task.result || '').slice(0, 1200);
-    if (INCOMPLETE_SELF_REPORT.test(selfReportHead)) {
+    const selfReportHit = INCOMPLETE_SELF_REPORT.test(selfReportHead) && !SCOPE_LIMITED.test(selfReportHead);
+    if (selfReportHit) {
       const raw = String(task.result || '');
       const caseRows = (raw.match(/^\|\s*[A-Za-z][\w-]*-\d+\s*\|/gm) || []).length;
       // 需求分析类：FR/NFR/API 需求行 + 是否已有报告主体章节
-      const isRequirementReport = agentId === 'test-requirement-analyzer'
+      //
+      // 用 task.agent 而不是裸 agentId：这个函数作用域里没有 agentId 变量，
+      // c7646d6（12-07）写成 agentId 导致 ReferenceError。
+      // 该错误只在「自述无法产出 + 缺实质内容」同时成立时才触发，
+      // 所以潜伏了 3 天才由 dev 任务 d0a814d8 踩到（任务直接 failed，错误是
+      // 「agentId is not defined」）。
+      const isRequirementReport = task.agent === 'test-requirement-analyzer'
         || /需求分析报告/.test(raw.slice(0, 400));
       const reqRows = (raw.match(/^\|\s*(?:FR|NFR|API|REQ)-\d{1,4}\s*\|/gm) || []).length;
       const hasReportSections = /功能需求清单|非功能需求|接口需求|需求追溯/.test(raw);
