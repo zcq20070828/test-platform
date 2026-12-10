@@ -353,7 +353,10 @@ export const DIMENSION_MATRIX = [
       },
       {
         id: 'C3', layer: '边界', title: '长连接在各浏览器可用',
-        keywords: ['eventsource', 'sse 兼容', '长连接兼容', 'sse 断流'],
+        // 「长连接」这个宽词必须留（2026-12-10）：
+        // 生成侧去异域化会把 SSE/EventSource 换成中性的「长连接」，
+        // 只留「长连接兼容」就匹配不上 → 该必测点被判未覆盖、probeCoverage 假性下降。
+        keywords: ['eventsource', 'sse 兼容', '长连接兼容', 'sse 断流', '长连接'],
         action: '在 Chrome 与 Safari 分别打开 SSE/长连接页面并保持 10 分钟',
         assertion: '两个浏览器均持续收到事件推送（10 分钟内事件条数 ≥ 1），EventSource readyState=1，响应头 content-type 为 text/event-stream，无静默断开',
       },
