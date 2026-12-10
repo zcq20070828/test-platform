@@ -441,15 +441,14 @@ function detectHasUI(text) {
  * 不同分支的成功码可以不同（preAuth 未绑定返回授权页是 103001，
  * 已绑定返回令牌才是 103000）。
  *
- * **2026-12-10 改分段匹配**：第一版按「同一行既有路径又有 resultcode」取，
- * 真实需求里接口地址在第 106 行、返回结果示例的 `"resultCode": "103000"` 在第 162 行，
- * 相隔 50 多行，逐行匹配永远拿不到 → endpointCodes 恒为 {}。
- * 后果不只是「接口级码值」失效：checkEndpointSuccessCodes 直接 skipped='no-endpoint-codes'，
- * 生产任务 5fc4d268 的「同接口出现 103000/103001/103101 三套成功码」只能靠
- * codeConsistency 兜底，而「断言了别的接口的专属码」这条完全没判。
+ * 需求正文有两种常见写法，都要支持：
+ *   A) 「接口地址：/custody/preAuth」独立成行，返回码示例在几十行之后（真实需求文档）。
+ *      第一版按「同一行既有路径又有 resultcode」取，这种写法永远拿不到 →
+ *      endpointCodes 恒为 {} → checkEndpointSuccessCodes 整项 skipped。
+ *   B) 功能需求表格里每行同时给出接口与码（需求分析报告的「功能需求清单」）：
+ *      `| FR-001 | 预凭证—未绑定 | POST /custody/preAuth | ①无绑定记录 → resultcode="103001" |`
  *
- * 新判据：按 `接口地址：<path>` 切段，每段到下一个接口地址为止；
- * 段内出现的 resultcode 取值都算这个接口的（并集，不同分支都算对）。
+ * 两种都按「路径 → 码并集」累计；同一路径多行（不同分支）时取并集，两个都算对。
  *
  * @param {string} text 需求原文
  * @returns {Object} { '/custody/preAuth': ['103001','103000'], ... }
@@ -465,25 +464,42 @@ function extractEndpointCodes(text) {
   // 这也是 endpointCodes 恒为 {} 的第二个原因（2026-12-10）。
   const CODE_RE = /result_?code["”']?\s*[=:：]\s*["“']?(\d{4,8})["”']?/gi;
 
-  let currentPaths = [];
-  for (const line of lines) {
-    // 「接口地址：/xxx」开启新接口段；也支持一行里直接给出路径而无「接口地址」标注
-    const addr = /接口地址\s*[:：]\s*(\/[^\s，。；,;]+)/.exec(line);
-    if (addr) {
-      currentPaths = [addr[1].replace(/[）)]$/, '')];
-    } else {
-      const paths = [...line.matchAll(PATH_IN_LINE)].map((m) => m[1]);
-      // 只有「这一行本身像接口章节标题/条目」时才切换当前段，
-      // 避免步骤正文里顺带提到的路径把码值记到错误的接口名下
-      if (paths.length && /接口名称|接口说明|接口描述/.test(line)) currentPaths = paths;
-    }
-    if (!currentPaths.length) continue;
-    const codes = [...line.matchAll(CODE_RE)].map((m) => m[1]);
-    if (!codes.length) continue;
-    for (const p of currentPaths) {
+  const addCodes = (paths, codes) => {
+    for (const p of paths) {
       if (!map[p]) map[p] = [];
       for (const c of codes) if (!map[p].includes(c)) map[p].push(c);
     }
+  };
+
+  let currentPaths = [];
+  for (const line of lines) {
+    const codes = [...line.matchAll(CODE_RE)].map((m) => m[1]);
+    const addr = /接口地址\s*[:：]\s*(\/[^\s，。；,;]+)/.exec(line);
+
+    if (addr) {
+      // 写法 A：开启新的接口段
+      currentPaths = [addr[1].replace(/[）)]$/, '')];
+      if (codes.length) addCodes(currentPaths, codes);
+      continue;
+    }
+
+    /**
+     * 写法 B：本行自带路径 + 码（表格行 / 需求条目）。
+     *
+     * 必须要求「同一行同时有路径和码」——这正是第一版的判据，
+     * 对写法 A 无效，但对写法 B 是唯一正确的判据。
+     * 放在分段逻辑之前判，避免被 `currentPaths` 覆盖。
+     */
+    const linePaths = [...line.matchAll(PATH_IN_LINE)].map((m) => m[1]);
+    if (linePaths.length && codes.length) {
+      addCodes([...new Set(linePaths)], codes);
+    }
+
+    // 段内码值（写法 A 的后续行）
+    const headingLike = linePaths.length && /接口名称|接口说明|接口描述|接口地址/.test(line);
+    if (headingLike) currentPaths = [...new Set(linePaths)];
+    if (!currentPaths.length || !codes.length) continue;
+    addCodes(currentPaths, codes);
   }
   return map;
 }

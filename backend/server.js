@@ -21045,17 +21045,43 @@ ${reviewContext.caseQuality.summary ? `- 结论：${reviewContext.caseQuality.su
 若填的是「有效等价类 xxx」「边界」这类设计方法标记，或编号在原文不存在，判 traceability 缺陷。
 `;
       } else {
+        /**
+         * 原始需求路径：**整列不审**（2026-12-10 用户再次明确要求）
+         *
+         * 用户原话：「由原始需求生成用例这条路径经审核交付物的时候
+         *   直接就不要审跟原始需求编号的对应」。
+         *
+         * 上一版（2026-12-03）只做到「不要因为它扣分 + 最多按 minor 提一句」，
+         * 结果生产 5fc4d268 的审核仍然产出：
+         *   `[major/traceability] DC-001~DC-197 全部「关联需求」列填「未映射」，
+         *    与本文自建 FR-001~FR-015 体系脱节，无法核验覆盖对象`
+         * —— 注意它拿来当基准的「FR-001~FR-015 体系」是**交付物自己造的**，
+         * 原文一个编号都没有。这是自证循环：用例先自建一套编号，再被要求
+         * 与这套编号对齐，怎么填都可能被判错。
+         *
+         * 所以这版把口子彻底堵上：明确禁止以任何 severity（含 minor）
+         * 把「关联需求列 / 需求编号对应 / 可回溯性」列为问题项，
+         * 并在评分上把 traceability 维度置为不适用（见下面的维度说明）。
+         */
         traceAuditSection = `
-【「关联需求」列的审核口径 —— 本次不看这一列】
-本次输入是**原始产品需求**，正文里没有 FR-001 这类需求编号体系
-（检测到 ${srcReqIds.size} 个编号，不足 2 个）。
-用例生成阶段无从引用不存在的编号，因此：
+【本次不审「关联需求」列 —— 硬性约束】
+本次输入是**原始产品需求**（正文里只有 ${srcReqIds.size} 个 FR/NFR/API 形式编号，不足 2 个，
+不构成需求编号体系）。
 
-- **不要因为「关联需求」列没填 FR 编号、或填了功能点名称/章节标题而扣分**；
-- **不要判「编造需求编号」**——在无编号体系的输入下，自造编号才是错的，留空或写功能点名称是正确处理；
-- 该列填「有效等价类 xxx」这类设计方法标记时，最多按**格式建议**（minor）提一句，不得计入 major；
-- 覆盖完整性请按「功能点/接口/验收标准是否被覆盖」判断，用**功能点名称**指认缺失项，
-  不要要求它给出需求编号。
+**不要审核、不要提及、不要扣分**以下内容：
+- 「关联需求」列填得对不对、填的是编号还是功能点名称还是「未映射」；
+- 用例与需求编号的对应关系、可回溯性、追溯矩阵是否完整；
+- 交付物自建的 FR-xxx 编号是否连续、是否与正文对齐
+  （这些编号是**本份交付物内部派生的**，不是需求基线，拿它当基准属于自证循环）。
+
+理由：原始需求里根本没有编号可引用。要求「关联需求」列有编号，等于逼模型自造编号；
+而自造编号又会被判「编造」。左右都是错，所以这一列本次**整体不评**。
+
+- 这一列**不得**进入 issues，也不得写进 reason / suggestion；
+- **traceability（可回溯性）维度本次不适用**：请照常给出五维 JSON，
+  但 traceability 固定填 100，并在 reason 里说明「原始需求无编号体系，本维度不适用」；
+- 覆盖完整性仍然要审，但按**功能点/接口/验收标准**是否被覆盖来判断，
+  指认缺失项时用功能点名称或原文小节标题，**不要要求给出需求编号**。
 `;
       }
     }
@@ -21175,6 +21201,75 @@ ${reviewExperienceSection}
       console.warn(`[Review] ${reviewerId} 输出无法解析出分数，原文前 2000 字：\n${reviewOutput.slice(0, 2000)}`);
     }
 
+    /**
+     * 原始需求路径：确定性剔除「关联需求 / 需求编号对应」类问题（2026-12-10）
+     *
+     * 提示词里已经明令禁止审这一列，但提示词约束对模型并不总是生效：
+     * 生产 5fc4d268 的提示词已写明「不要因关联需求扣分」，审核仍产出
+     *   `[major/traceability] DC-001~DC-197 全部「关联需求」列填「未映射」，
+     *    与本文自建 FR-001~FR-015 体系脱节`
+     * —— 它拿交付物**自己造的编号**当基准，原文一个编号都没有。
+     *
+     * 所以这里做机械兜底：路径是「原始需求」（无编号体系）时，
+     * 凡是 category=traceability，或描述落在「关联需求/需求编号/可回溯/追溯」上的
+     * issue 一律剔除，并把它从 reason 里也删掉，避免「问题没了但 reason 还写着」。
+     * 同时把 traceability 维度从五维里剔除，不让它继续按 15% 权重压分。
+     *
+     * 这条只在 reviewContext 里明确没有编号体系时生效；
+     * 走「需求分析报告 → 用例」路径时照常审（那时编号是真实基线）。
+     */
+    let filteredIssues = parsed.issues || [];
+    let dimensionsForScore = parsed.dimensions || null;
+    let reasonForScore = parsed.reason || '';
+    const rawOriginalForTrace = String(reviewContext.originalInput || '');
+    const srcIdsForTrace = new Set(
+      [...rawOriginalForTrace.matchAll(/\b((?:FR|NFR|API)-\d{1,4})\b/gi)].map((m) => m[1].toUpperCase()),
+    );
+    const traceNotApplicable = reviewContext.agentId === 'test-case-generator' && srcIdsForTrace.size < 2;
+    if (traceNotApplicable) {
+      const TRACE_TEXT_RE = /关联需求|需求编号|可回溯|追溯|traceability|需求对应/i;
+      const before = filteredIssues.length;
+      filteredIssues = filteredIssues.flatMap((it) => {
+        const cat = String(it.category || '').toLowerCase();
+        const dim = String(it.dimension || '').toLowerCase();
+        // 整条归类为 traceability 的，直接剔除（category 与 dimension 都要看：
+        // 模型有时把分类写进 dimension、category 只写 other）
+        if (cat === 'traceability' || dim === 'traceability') return [];
+        const text = `${it.description || ''} ${it.suggestion || ''}`;
+        if (!TRACE_TEXT_RE.test(text)) return [it];
+        /**
+         * 一条 issue 里既有真实问题、又顺带提了关联需求的（生产实例）
+         *   `TC-074/TC-080「优先级」列填「边界」；DC 系列「关联需求」全为「未映射」…`
+         * 整条剔除会连真实问题一起丢掉，所以按分句切掉追溯部分，保留其余。
+         * 切完若没有实质内容了，才整条丢弃。
+         */
+        const strip = (s) => String(s || '')
+          .split(/(?<=[；;。])/)
+          .filter((seg) => !TRACE_TEXT_RE.test(seg))
+          .join('')
+          .trim();
+        const desc = strip(it.description);
+        const suggestion = strip(it.suggestion);
+        if (!desc && !suggestion) return [];
+        return [{ ...it, description: desc || it.description, suggestion }];
+      });
+      if (filteredIssues.length !== before) {
+        console.log(`[Review] ${reviewerId} 原始需求路径：剔除 ${before - filteredIssues.length} 条关联需求/追溯类问题`);
+      }
+      if (dimensionsForScore && typeof dimensionsForScore === 'object') {
+        const { traceability, ...rest } = dimensionsForScore;
+        dimensionsForScore = rest;
+      }
+      if (reasonForScore && TRACE_TEXT_RE.test(reasonForScore)) {
+        // reason 里若整句都在讲追溯，替换成中性说明；否则只删掉那个分句
+        reasonForScore = reasonForScore
+          .split(/(?<=[；;。])/)
+          .filter((s) => !TRACE_TEXT_RE.test(s))
+          .join('')
+          .trim() || '已按规则完成审核（原始需求无编号体系，不评关联需求与可回溯性）';
+      }
+    }
+
     return {
       reviewerId,
       reviewerName,
@@ -21188,8 +21283,11 @@ ${reviewExperienceSection}
       // 'none' 表示没解析出分数，绝不能当作 0 分去压低通过率。
       scoreSource: parsed.scoreSource || (parsed.parseOk === false ? 'none' : 'json'),
       scoreOk: parsed.scoreOk !== false,
-      reason: parsed.reason || '',
-      issues: parsed.issues || [],
+      reason: reasonForScore,
+      issues: filteredIssues,
+      // dimensions：被剔除 traceability 后的五维（原始需求路径）；
+      // 下游按它合成综合分，避免「不评的维度」继续压分
+      dimensions: dimensionsForScore,
       usabilityEstimate: parsed.usabilityEstimate,
       output: reviewOutput,
       timestamp: new Date().toISOString()
