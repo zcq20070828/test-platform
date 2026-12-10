@@ -43,13 +43,31 @@ t('按原文编号数量判定是否有编号体系（与门禁同口径）', ()
     '门禁侧的跳过判据不是 <2');
 });
 
-t('原始产品需求：明示「不要审关联需求列」', () => {
-  assert.ok(/本次不看这一列/.test(SERVER), '没有「不看这一列」的明确指令');
-  assert.ok(/不要因为「关联需求」列没填 FR 编号/.test(SERVER), '没说明不因缺编号扣分');
-  assert.ok(/不要判「编造需求编号」/.test(SERVER), '没禁止判「编造需求编号」');
-  assert.ok(/最多按\*\*格式建议\*\*（minor）提一句，不得计入 major/.test(SERVER),
-    '没把设计方法标记降级为 minor');
-  assert.ok(/用\*\*功能点名称\*\*指认缺失项/.test(SERVER), '没给出替代的指认方式');
+t('原始产品需求：整列不审（不是「放宽」，是禁止）', () => {
+  // 2026-12-10 用户再次明确要求「直接就不要审跟原始需求编号的对应」。
+  // 上一版只做到「不扣分 + 最多按 minor 提一句」，生产仍产出
+  // [major/traceability]「与本文自建 FR-001~FR-015 体系脱节」。
+  assert.ok(/本次不审「关联需求」列 —— 硬性约束/.test(SERVER), '没有「不审此列」的硬性指令');
+  assert.ok(/不要审核、不要提及、不要扣分/.test(SERVER), '没有三不许的明确表述');
+  assert.ok(/这一列\*\*不得\*\*进入 issues/.test(SERVER), '没禁止该列进入 issues');
+  assert.ok(/traceability（可回溯性）维度本次不适用/.test(SERVER), '没把 traceability 维度置为不适用');
+  assert.ok(/自证循环/.test(SERVER), '没说明为什么（自建编号当基准是自证循环）');
+  assert.ok(/用功能点名称或原文小节标题/.test(SERVER), '没给出替代的指认方式');
+  // 旧口径的「最多按 minor 提一句」必须删掉 —— 它留了口子
+  assert.ok(!/最多按\*\*格式建议\*\*（minor）提一句/.test(SERVER),
+    '仍保留「按 minor 提一句」的口子，审核会继续报 traceability minor');
+});
+
+t('确定性兜底：审核仍报追溯类问题时机械剔除', () => {
+  // 提示词约束对模型不一定生效，必须有机械兜底
+  assert.ok(/原始需求路径：确定性剔除/.test(SERVER), '没有确定性剔除逻辑');
+  assert.ok(/filteredIssues = filteredIssues\.flatMap/.test(SERVER), '没有按 issue 过滤');
+  assert.ok(/if \(cat === 'traceability' \|\| dim === 'traceability'\) return \[\]/.test(SERVER),
+    '没按 category/dimension 剔除');
+  assert.ok(/TRACE_TEXT_RE/.test(SERVER), '没按描述文本识别');
+  // 一条 issue 里混着真实问题时要保留其余部分（生产实例：format issue 里顺带提关联需求）
+  assert.ok(/一条 issue 里既有真实问题、又顺带提了关联需求的/.test(SERVER),
+    '没有分句处理，整条剔除会丢真实问题');
 });
 
 t('测试需求：仍要求引用真实编号', () => {
