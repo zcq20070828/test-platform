@@ -167,6 +167,34 @@ const STRONG_SHORT_WORDS = new Set([
 ]);
 
 /**
+ * 上游产物 → 下游环节的映射（2026-12-10）
+ *
+ * 为什么必须显式给出下游：
+ *
+ * 生产任务 f9cefd35：用户上传《算力大作战活动需求分析报告》，期望生成测试用例，
+ * 实际派给了 **api-executor**。原因是 detectUpstreamArtifacts 只做了「排除产出方」，
+ * 没说下一步做什么，于是报告**正文里的噪声词**决定了结果：
+ *   · 风险清单写「接口测试采用 Mock + 契约校验双轨」→ 命中「接口测试」
+ *   · 待确认事项写「全部接口字段均需接口文档补充」→ 命中「接口文档」×2
+ *   两个都是 4 字词、权重够，把 api-executor 顶到第一，且领先次选 1.7 倍 → 判「确信」。
+ *
+ * 上游产物是**确定性信号**：手里有需求分析报告，下一步就是设计用例（或方案），
+ * 不该再靠关键词投票。这里给出「命中上游产物时应该优先去哪个环节」。
+ *
+ * 只做**优先**而不是硬指定：用户在输入里明确说了别的动作时仍按内容识别走。
+ */
+export const UPSTREAM_NEXT_STAGE = {
+  // 需求分析报告 → 用例生成（最常见的下一步）
+  'test-requirement-analyzer': ['test-case-generator', 'test-scheme-generator'],
+  // 测试方案 → 用例生成
+  'test-scheme-generator': ['test-case-generator', 'test-data-generator'],
+  // 测试用例集 → 执行类（接口/UI）与报告
+  'test-case-generator': ['api-executor', 'ui-e2e-executor', 'test-reporter'],
+  // 测试报告 → 缺陷分析
+  'test-reporter': ['defect-analyzer'],
+};
+
+/**
  * 判断输入是不是「某个智能体已经产出的文档」
  *
  * 实测事故（任务 f9d85b49）：用户上传了上一轮生成的《测试需求分析报告》，
@@ -371,6 +399,104 @@ export function analyzeTaskIntent(input, opts = {}) {
     }
   }
 
+  /**
+   * 上游产物命中时，下一条该走哪由**链路**决定，而不是正文里的噪声词（2026-12-10）
+   *
+   * 生产 f9cefd35：上传需求分析报告 → 报告里「接口测试采用 Mock + 契约校验双轨」
+   * 「接口字段均需接口文档补充」把 api-executor 顶到第一，判「确信」派过去。
+   * 但要拿需求分析报告去做的默认下一步是**生成用例**，不是执行接口测试。
+   *
+   * 判据：只有「输入里没有明确说出别的下游动作」时才用链路覆盖。
+   * 用户写「基于这份报告做测试方案」「按这份报告先出方案」时，内容优先。
+   */
+  let downstreamHint = null;
+  if (excludedUpstream.length) {
+    const namedDownstream = [];
+    for (const prod of excludedUpstream) {
+      for (const next of UPSTREAM_NEXT_STAGE[prod] || []) namedDownstream.push(next);
+    }
+    /**
+     * 判断「用户自己有没有指定下游动作」
+     *
+     * 不能扫全文：报告正文里必然出现「测试方案」「测试用例」这些词
+     * （报告本身就在讨论这些环节），扫全文等于每次都判定「用户指定了」。
+     * 实测 f9cefd35 就因此让 downstreamHint 失效。
+     *
+     * 只看两部分：
+     *   ① 附件声明**之前**的文字（用户写的话通常在开头）；
+     *   ② 附件声明**之后**、正文标题之前的短行（如「基于这份报告生成用例」）。
+     * 纯附件（没有任何用户指令）→ 视为未指定，走链路默认下游。
+     */
+    const attachmentMark = text.search(/【用户上传的文档内容】|^=== 附件[:：]/m);
+    let userWords = '';
+    if (attachmentMark < 0) {
+      // 没有附件：整段都是用户的话
+      userWords = text;
+    } else {
+      userWords = text.slice(0, attachmentMark);
+      // 附件之后紧跟的、正文之前的短行（< 100 字且不是 Markdown 标题/表格）
+      const after = text.slice(attachmentMark);
+      const lines = after.split('\n').slice(0, 6);
+      for (const line of lines) {
+        const s = line.trim();
+        if (!s) continue;
+        if (/^===?\s*附件/.test(s)) continue;
+        if (/^【用户上传的文档内容】/.test(s)) continue;
+        if (/^#{1,4}\s/.test(s)) break;          // 正文开始，后面不算用户的话
+        if (/^\|/.test(s)) break;
+        if (s.length <= 100) userWords += `\n${s}`;
+      }
+    }
+
+    const userSaidScheme = /测试方案|方案设计|制定方案|测试策略|测试计划|测试规划/.test(userWords);
+    const userSaidCase = /测试用例|用例设计|生成用例|设计用例|用例集/.test(userWords);
+    // 「执行接口测试」与「接口测试执行」词序都有人用，两种都要认
+    const userSaidExecute = /执行测试|跑测试|执行接口测试|执行\s*UI\s*测试|接口测试执行|UI\s*测试|端到端/.test(userWords);
+    const userSaidReport = /测试报告|缺陷分析|测试总结/.test(userWords);
+
+    if (namedDownstream.length) {
+      /**
+       * 用户明确说了下游 → 按用户说的走（2026-12-10）
+       *
+       * 不能只是「跳过链路覆盖」——那样仍会落到关键词投票的结果（api-executor）。
+       * 用户的话就是最高优先级的指令，直接切过去。
+       *
+       * 顺序：执行/报告 比 方案/用例 更具体，先判。
+       */
+      let said = null;
+      if (userSaidExecute) said = 'api-executor';
+      else if (userSaidReport) said = 'test-reporter';
+      else if (userSaidScheme) said = 'test-scheme-generator';
+      else if (userSaidCase) said = 'test-case-generator';
+
+      const preferred = said || namedDownstream[0];
+      /**
+       * 链路指定的下游即使**没命中关键词**也要能排到第一（2026-12-10）
+       *
+       * 实测 f9cefd35：需求分析报告的正文里没有「测试用例」这类词
+       * （报告讨论的是需求，不是用例），所以 test-case-generator 不在 ranked 里。
+       * 第一版要求 `hit` 存在才覆盖，于是修复完全失效，仍派给 api-executor。
+       *
+       * 链路是**确定性事实**：手里有需求分析报告，下一步就是设计用例，
+       * 与「正文里有没有出现用例这个词」无关。所以命中不了也要补进来。
+       */
+      const existing = ranked.find((r) => r.agent === preferred);
+      if (existing) {
+        ranked = [existing, ...ranked.filter((r) => r.agent !== preferred)];
+        downstreamHint = preferred;
+      } else {
+        const rule = AGENT_RULES.find((r) => r.agent === preferred);
+        if (rule) {
+          ranked = [
+            { agent: rule.agent, name: rule.name, desc: rule.desc, score: 1, hits: ['(链路指定)'], priority: rule.priority },
+            ...ranked.filter((r) => r.agent !== preferred),
+          ];
+          downstreamHint = preferred;
+        }
+      }
+    }
+  }
+
   if (!ranked.length) {
     // 零命中时也必须给出候选：用户说的是「识别不准就给 3 个选项」，
     // 一个选项都没有等于直接甩给通用智能体，比现在更糟。
@@ -393,17 +519,24 @@ export function analyzeTaskIntent(input, opts = {}) {
   const upstreamNote = excludedUpstream.length
     ? `（输入看起来是已完成的产出物：${excludedUpstream.map((id) => (AGENT_RULES.find((r) => r.agent === id) || {}).name || id).join('、')}，已排除对应智能体）`
     : '';
+  // 链路指定的下游：这是**确定**的，不是关键词猜的，给最高的确定性
+  const nextStageNote = downstreamHint
+    ? `；按上下游链路，上游产出物之后的默认下一步是${(AGENT_RULES.find((r) => r.agent === downstreamHint) || {}).name || downstreamHint}`
+    : '';
 
   // 是否有「长词」支撑：只有短词命中时不敢自动定性
   const hasStrongHit = top.hits.some((kw) => keywordWeight(kw) >= 2.2);
 
-  let confident = hasStrongHit && lead >= 1.5;
+  // 链路指定的下游直接确信：上游产物是明确事实，不需要再靠关键词领先度
+  let confident = downstreamHint ? true : (hasStrongHit && lead >= 1.5);
 
   // 显式 taskType 兜底：前端选了任务类型但输入没关键词时，按类型走
   let agentId = top.agent;
   let agentName = top.name;
   let reason = '';
-  if (confident) {
+  if (downstreamHint) {
+    reason = `识别到上游产出物${upstreamNote}&nbsp;${nextStageNote.replace(/^；/, '，')}`.replace(/&nbsp;/g, ' ');
+  } else if (confident) {
     reason = `命中「${top.hits.slice(0, 3).join('、')}」，领先次选 ${second.score ? `${lead.toFixed(1)} 倍` : '（无竞争）'}${upstreamNote}`;
   } else if (!hasStrongHit) {
     reason = `只命中短词「${top.hits.join('、')}」，不足以确定任务类型${upstreamNote}`;
