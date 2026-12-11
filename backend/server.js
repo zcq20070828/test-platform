@@ -40,6 +40,8 @@ import {
   parseReviewResult,
   decideReviewVerdictByDensity,
   compositeScoreFromDimensions,
+  shouldContinueForScoreTarget,
+  shouldRollbackToBestRound,
 } from './lib/review-verdict.js';
 import { detectScaleDrift, assessDivergence } from './lib/review-scale-drift.js';
 import {
@@ -19654,11 +19656,13 @@ async function executeTaskWithReview(task, userId = null) {
          */
         scoreTargetPending = false;
         if (
-          allPassed
-          && REVIEW_SCORE_TARGET > 0
-          && Number.isFinite(Number(taskVerdict.median))
-          && Number(taskVerdict.median) < REVIEW_SCORE_TARGET
-          && retryCount + 1 < MAX_RETRIES
+          shouldContinueForScoreTarget({
+            passed: allPassed,
+            median: taskVerdict.median,
+            target: REVIEW_SCORE_TARGET,
+            retryCount,
+            maxRetries: MAX_RETRIES,
+          })
         ) {
           scoreTargetPending = true;
           console.log(
@@ -19753,9 +19757,12 @@ async function executeTaskWithReview(task, userId = null) {
      *
      * 只在 allPassed 时做：不通过的任务要保持原语义（交付最后一版供用户修改）。
      */
-    if (REVIEW_SCORE_TARGET > 0 && allPassed && bestRound
-        && Number.isFinite(Number(lastVerdict?.median))
-        && Number(lastVerdict.median) < bestRound.median) {
+    if (shouldRollbackToBestRound({
+      target: REVIEW_SCORE_TARGET,
+      passed: allPassed,
+      lastMedian: lastVerdict?.median,
+      bestMedian: bestRound?.median,
+    })) {
       const fromMedian = Number(lastVerdict.median);
       console.log(
         `[ScoreTarget] ${task.id} 末轮 ${fromMedian} 分 < 历史最高 ${bestRound.median} 分，`
