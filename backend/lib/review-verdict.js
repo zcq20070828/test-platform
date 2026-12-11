@@ -660,10 +660,23 @@ export function decideReviewVerdictByDensity(results, options = {}) {
   // 门禁未达标：客观硬事实优先，用原阈值判定（与历史行为一致）
   if (!gatePassed) {
     if (validScores.length < minValid) {
+      /**
+       * 必须标记 reviewed=false（2026-12-11 补）
+       *
+       * decideReviewVerdict（非密度版）早就有这个字段，但密度版这两条
+       * inconclusive 返回路径漏了。后果不是显示问题，而是**判定失效**：
+       * 调用方（server.js 的重试循环）靠 reviewed===false 识别「本轮审核没跑起来」，
+       * 缺了它就无法区分「跑完说没问题」和「根本没跑」。
+       *
+       * 实测生产任务 66cebca4：第 2 轮 DeepSeek 402 导致三审全空 →
+       * 这里返回 passed=true 但没有 reviewed 字段 → 调用方以为这是有效结论
+       * → 把第 1 轮「2 个 blocker」覆盖成「已放行」。
+       */
       return {
         ...base,
         passed: true,
         verdict: 'inconclusive',
+        reviewed: false,
         reason: `有效审核结果不足（${validScores.length}/${list.length}${reviewerFailures ? `，其中 ${reviewerFailures} 条为审核自身失败` : ''}），门禁未达标但无法据审核判定，已放行并告警`,
       };
     }
@@ -680,6 +693,24 @@ export function decideReviewVerdictByDensity(results, options = {}) {
 
   // 门禁已达标：按问题密度判定（不依赖中位数，因此单审核员跑出结果也能判）
   const enoughForMedian = validScores.length >= minValid;
+
+  /**
+   * 门禁达标 + 三审全挂：不能报成「审核通过」（2026-12-11 补）
+   *
+   * 这是比门禁未达标那条更隐蔽的漏洞：union 里没有任何问题（三审都没输出），
+   * density 自然是 0、blocker 自然是 0，走到下面第一个分支就变成
+   * `verdict: 'passed'` —— 用户看到的是「AI 审核通过」，
+   * 实际是「AI 审核根本没跑」。门禁只是客观检查，不能替代三审。
+   */
+  if (validScores.length === 0 && list.length > 0) {
+    return {
+      ...base,
+      passed: true,
+      verdict: 'inconclusive',
+      reviewed: false,
+      reason: `门禁客观达标，但 ${list.length} 个审核员全部失败（${reviewerFailures} 条为审核自身异常），**未经 AI 质量审核**，请人工复核后使用`,
+    };
+  }
 
   // density 为 null（非用例类交付物）时，文案用绝对条数表达
   const pct = density === null ? null : (density * 100).toFixed(1);

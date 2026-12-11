@@ -19543,9 +19543,42 @@ async function executeTaskWithReview(task, userId = null) {
         } catch (exErr) {
           console.warn(`[TaskWithReview] 豁免清单附加失败: ${exErr.message}`);
         }
-        lastVerdict = taskVerdict;
+        /**
+         * 重试轮三审全挂时，不要用「未经审核」覆盖上一轮的有效结论（2026-12-11）
+         *
+         * 实测生产任务 66cebca4：
+         *   第 1 轮 三审正常 → 61/68/65 分、2 个 blocker、38 条问题 → 判不通过 → 重试
+         *   第 2 轮 DeepSeek 余额不足（402），三审 3 秒内全部返回空
+         *          → validScores=0 → verdict=inconclusive → passed=true
+         * 结果：一份带 2 个 blocker 的交付物因为「审核没跑起来」被判通过，
+         * 而且第 1 轮那些真问题在结论里消失了。
+         *
+         * 这里的取舍：
+         *   · 首轮就全挂（没有更早的结论）→ 仍然 inconclusive 放行并告警，
+         *     这是既定设计（审核服务故障不该由交付物承担后果，见 review-verdict.js）。
+         *   · 重试轮全挂但之前跑出过有效结论 → **保留之前那个结论**。
+         *     因为「上一轮明确说有 2 个 blocker」是客观事实，不会因为
+         *     这一轮 API 挂了就变得不存在。覆盖它等于用「不知道」洗掉了「不合格」。
+         */
+        const noValidReviewThisRound = taskVerdict.reviewed === false;
+        const hasEarlierRealVerdict = lastVerdict && lastVerdict.reviewed !== false;
+        if (noValidReviewThisRound && hasEarlierRealVerdict) {
+          console.warn(
+            `[TaskWithReview] ${task.id} 第 ${retryCount + 1} 轮审核全部失败（${taskVerdict.reason}），`
+            + `保留上一轮有效结论：${lastVerdict.verdict}（${lastVerdict.reason}）`
+          );
+          task.__reviewCarriedOver = true;
+        } else {
+          lastVerdict = taskVerdict;
+        }
         const vetoTriggered = taskVerdict.vetoTriggered;
         allPassed = taskVerdict.passed;
+
+        // 本轮全挂但已有前轮结论时，本次不放行：让循环继续（或走尽重试后
+        // 用保留的结论收尾），避免「一次 API 故障把不合格洗成通过」。
+        if (noValidReviewThisRound && hasEarlierRealVerdict) {
+          allPassed = false;
+        }
 
         if (taskVerdict.verdict === 'inconclusive') {
           console.warn(`[TaskWithReview] ${taskVerdict.reason}`);
@@ -19565,7 +19598,13 @@ async function executeTaskWithReview(task, userId = null) {
 
         if (!allPassed) {
           const scores = reviewResults.map(r => r.score).join(', ');
-          const reason = taskVerdict.reason;
+          // 本轮全挂、但已有前轮有效结论时，失败原因要写**前轮的真问题**，
+          // 不能只写「本轮审核未执行」——否则用户看到的原因是 API 故障，
+          // 而真正该改的是上一轮点出的 blocker。
+          const carried = noValidReviewThisRound && hasEarlierRealVerdict;
+          const reason = carried
+            ? `${lastVerdict.reason}（本轮审核未执行：${taskVerdict.reason}；沿用上一轮结论）`
+            : taskVerdict.reason;
           console.log(`[TaskWithReview] Task ${task.id} review failed: ${reason}`);
           lastError = reason;
 
@@ -19584,6 +19623,19 @@ async function executeTaskWithReview(task, userId = null) {
           });
 
           retryCount++;
+        }
+
+        /**
+         * 本轮三审全挂且有前轮结论 → 直接收尾，不再空转重试（2026-12-11）
+         *
+         * 三审全部失败通常意味着上游不可用（402 余额不足、网关故障），
+         * 紧接着再跑一轮只会同样失败，白等几分钟并把日志刷满。
+         * 有前轮有效结论时结论已经确定，立即结束循环。
+         * 没有前轮结论时保持原行为（继续重试，给上游恢复的机会）。
+         */
+        if (noValidReviewThisRound && hasEarlierRealVerdict) {
+          console.warn(`[TaskWithReview] ${task.id} 本轮审核全挂，结论已定，跳过后继重试`);
+          break;
         }
       } catch (innerErr) {
         console.error(`[TaskWithReview] Task ${task.id} error in retry ${retryCount}:`, innerErr);
