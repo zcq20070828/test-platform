@@ -9065,6 +9065,23 @@ const AGENT_SKILL_MAP = {
 const MAX_RETRIES = 3;
 
 /**
+ * 重试的「综合得分目标」（2026-12-11，dev 试点）
+ *
+ * 用户要求：现在普遍综合得分偏低，设一个标准 —— 综合得分低于目标分时
+ * **把重试次数用完**，看最终交付物的得分能不能更好看。
+ *
+ * 与 REVIEW_PASS_THRESHOLD 的区别（两条线同时生效）：
+ *   · REVIEW_PASS_THRESHOLD（约 70）决定「这份东西能不能交付」；
+ *   · REVIEW_SCORE_TARGET（本项）决定「还要不要继续改进」。
+ *   得分夹在两者之间时：判定上已通过，但仍继续重试提升分数，
+ *   重试用尽后按「通过」交付**当前最优版本**（不会因为没到目标就判不合格）。
+ *
+ * 只影响 dev：默认 0 = 关闭。dev 在 backend/.env 里设 REVIEW_SCORE_TARGET=80；
+ * 生产 .env 不设该项，行为与之前完全一致。
+ */
+const REVIEW_SCORE_TARGET = Number(envConfig.REVIEW_SCORE_TARGET) || 0;
+
+/**
  * 执行全自动工作流 + AI审核
  * 流程(按文档要求):
  * 全自动模式只执行必选阶段: 需求分析 → 用例生成 → UI/E2E测试 → 报告生成
@@ -19316,7 +19333,21 @@ async function executeTaskWithReview(task, userId = null) {
     // 而 verdict 每轮都会重算，循环结束后要拿最后一轮的去写任务结论。
     let lastVerdict = null;
 
-    while (retryCount < MAX_RETRIES && !allPassed) {
+    /**
+     * 「已通过、但综合得分未达目标」时继续重试用的状态（2026-12-11）
+     *
+     * · scoreTargetPending：本轮判定通过、但分数没到 REVIEW_SCORE_TARGET，
+     *   循环要继续跑下一轮提升分数。用独立变量而不是借用 allPassed，
+     *   否则循环末尾的「通过/不通过」收尾分支会把这类任务误判成失败。
+     * · bestRound：记录**历史最高分**的交付物与判定。
+     *   继续重试有把分数改低的风险（越修越差），重试用尽后若当前版本
+     *   不如历史某轮，就回退到那一轮 —— 目标是「最终得分更好看」，
+     *   不能让多跑的两轮把已经更高的版本覆盖掉。
+     */
+    let scoreTargetPending = false;
+    let bestRound = null;
+
+    while (retryCount < MAX_RETRIES && (!allPassed || scoreTargetPending)) {
       try {
         if (retryCount > 0) {
           console.log(`[TaskWithReview] Retrying task ${task.id} (retry ${retryCount}/${MAX_RETRIES})`);
@@ -19326,8 +19357,20 @@ async function executeTaskWithReview(task, userId = null) {
           // 以前把三个人的全部 issues（各 20 条，共 60 条）一次性塞回去，模型为了逐条消除
           // 而重写整份交付物——实测任务 86e2e972 三轮分数 55/75/60 → 74/92/74 → 45+否决，
           // 越改越偏。把人已经给过的分数也去掉，避免模型把「78 分」当目标去凑。
+          /**
+           * 修复依据的分数下限（2026-12-11）
+           *
+           * 普通重试：只取「低于通过线」的审核员（原逻辑）。
+           * 提分重试（scoreTargetPending）：三审可能都在通过线以上、目标线以下
+           * （如 72/75/78，线 70、目标 80），按通过线筛会得到空集，
+           * 外科式修复拿不到任何问题 → 白跑一轮。
+           * 所以这类轮次改用目标分做下限，把「虽及格但仍有意见」的审核员也纳入。
+           */
+          const repairScoreFloor = scoreTargetPending
+            ? Math.max(REVIEW_PASS_THRESHOLD, REVIEW_SCORE_TARGET)
+            : REVIEW_PASS_THRESHOLD;
           const failing = reviewResults
-            .filter((r) => Number(r.score) < REVIEW_PASS_THRESHOLD && !r.error)
+            .filter((r) => Number(r.score) < repairScoreFloor && !r.error)
             .sort((a, b) => Number(a.score) - Number(b.score));
 
           const SEVERITY_RANK = { blocker: 0, major: 1, minor: 2 };
@@ -19574,10 +19617,63 @@ async function executeTaskWithReview(task, userId = null) {
         const vetoTriggered = taskVerdict.vetoTriggered;
         allPassed = taskVerdict.passed;
 
-        // 本轮全挂但已有前轮结论时，本次不放行：让循环继续（或走尽重试后
-        // 用保留的结论收尾），避免「一次 API 故障把不合格洗成通过」。
+        /**
+         * 本轮全挂但已有前轮结论时，用前轮的结论决定放不放行（2026-12-11）
+         *
+         * 原写死 `allPassed = false`（修 402 把不合格洗成通过时加的）。
+         * 但提分重试场景下前轮可能**是通过的**：例如第 1 轮 75 分已通过、
+         * 继续提分，第 2 轮遇到 402 全挂 —— 这时写死 false 会把一份
+         * 已通过的高分交付物判成失败。改为跟随前轮的真实结论。
+         */
         if (noValidReviewThisRound && hasEarlierRealVerdict) {
-          allPassed = false;
+          allPassed = lastVerdict.passed === true;
+        }
+
+        /**
+         * 记录历史最高分版本（2026-12-11）
+         *
+         * 只在「有有效评分」的轮次记录。重试可能把分数改低，
+         * 收尾时若末轮不如历史最高，就回退到最高分那一版。
+         * 交付物文本与判定一起存：回退后结论也要跟着回退，不能错配。
+         */
+        if (!noValidReviewThisRound && Number.isFinite(Number(taskVerdict.median))) {
+          const m = Number(taskVerdict.median);
+          if (!bestRound || m > bestRound.median) {
+            bestRound = { median: m, text: task.result, verdict: taskVerdict };
+          }
+        }
+
+        /**
+         * 综合得分达到目标就停；没达到就把重试次数用完（2026-12-11，dev 试点）
+         *
+         * 只对「判定已通过」的任务生效：
+         *   · 得分 ≥ 目标 → 立即收尾，不多跑；
+         *   · 得分 < 目标 且还有重试 → 继续下一轮提升分数（不改判为失败）；
+         *   · 重试用尽仍未到目标 → 仍按通过交付**最高分那一版**。
+         * 判定不通过的任务走原有失败/重试逻辑，这里的开关不参与。
+         */
+        scoreTargetPending = false;
+        if (
+          allPassed
+          && REVIEW_SCORE_TARGET > 0
+          && Number.isFinite(Number(taskVerdict.median))
+          && Number(taskVerdict.median) < REVIEW_SCORE_TARGET
+          && retryCount + 1 < MAX_RETRIES
+        ) {
+          scoreTargetPending = true;
+          console.log(
+            `[ScoreTarget] ${task.id} 已通过但综合得分 ${taskVerdict.median} < 目标 ${REVIEW_SCORE_TARGET}，`
+            + `继续第 ${retryCount + 1} 轮重试提升分数`
+          );
+          broadcast({
+            type: 'task_progress',
+            taskId: task.id,
+            userId: task.userId || userId,
+            agentId: task.agent,
+            agentName,
+            message: `📈 综合得分 ${taskVerdict.median} 分（目标 ${REVIEW_SCORE_TARGET} 分），继续重试提升质量（第 ${retryCount + 1}/${MAX_RETRIES} 次）`,
+            stillRunning: true,
+          });
         }
 
         if (taskVerdict.verdict === 'inconclusive') {
@@ -19596,7 +19692,7 @@ async function executeTaskWithReview(task, userId = null) {
           });
         }
 
-        if (!allPassed) {
+        if (!allPassed && !scoreTargetPending) {
           const scores = reviewResults.map(r => r.score).join(', ');
           // 本轮全挂、但已有前轮有效结论时，失败原因要写**前轮的真问题**，
           // 不能只写「本轮审核未执行」——否则用户看到的原因是 API 故障，
@@ -19623,6 +19719,10 @@ async function executeTaskWithReview(task, userId = null) {
           });
 
           retryCount++;
+        } else if (scoreTargetPending) {
+          // 已通过、只是分数没到目标：这不算失败，不写 lastError，
+          // 也不发 task_review_failed（发出去前端会显示成「审核未通过」）。
+          retryCount++;
         }
 
         /**
@@ -19642,6 +19742,37 @@ async function executeTaskWithReview(task, userId = null) {
         lastError = innerErr.message || '审核过程异常';
         retryCount++;
       }
+    }
+
+    /**
+     * 收尾前回退到历史最高分版本（2026-12-11，只在开启得分目标时）
+     *
+     * 「综合得分 < 目标就把重试次数用完」的副作用是：后面几轮可能把分数改低。
+     * 用户要的是「最终交付物得分更好看」，所以末轮若不如历史某轮，
+     * 就用历史最高分那一版交付（文本与判定一起回退）。
+     *
+     * 只在 allPassed 时做：不通过的任务要保持原语义（交付最后一版供用户修改）。
+     */
+    if (REVIEW_SCORE_TARGET > 0 && allPassed && bestRound
+        && Number.isFinite(Number(lastVerdict?.median))
+        && Number(lastVerdict.median) < bestRound.median) {
+      const fromMedian = Number(lastVerdict.median);
+      console.log(
+        `[ScoreTarget] ${task.id} 末轮 ${fromMedian} 分 < 历史最高 ${bestRound.median} 分，`
+        + `回退到最高分版本交付`
+      );
+      task.result = bestRound.text;
+      lastVerdict = bestRound.verdict;
+      task.__scoreRollback = { from: fromMedian, to: bestRound.median };
+      broadcast({
+        type: 'task_progress',
+        taskId: task.id,
+        userId: task.userId || userId,
+        agentId: task.agent,
+        agentName,
+        message: `↩️ 后续重试得分更低，已回退到得分最高的版本（${bestRound.median} 分）交付`,
+        stillRunning: true,
+      });
     }
 
     if (allPassed) {
@@ -25609,6 +25740,9 @@ async function start() {
     console.log(`   KB Root: ${KB_ROOT}`);
     console.log(`\n   Agents: ${Object.keys(AGENTS).length}`);
     console.log(`   SSO: ${ssoConfig.enabled ? '已启用' : '未启用'}${ssoConfig.enabled ? ` (${ssoConfig.baseUrl})` : ''}`);
+    // 得分目标开关必须打出来（2026-12-11）：否则「没生效」和「生效但没触发」
+    // 在排查时分不清，只能去翻 .env
+    console.log(`   综合得分目标: ${REVIEW_SCORE_TARGET > 0 ? `${REVIEW_SCORE_TARGET} 分（低于则用完重试次数）` : '未启用'}`);
     console.log(`   Ready to accept connections.\n`);
     cleanupOrphanTasksOnStartup();
   });
