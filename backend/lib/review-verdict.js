@@ -304,6 +304,63 @@ export function parseReviewResult(reviewText, options = {}) {
  * 注意：scoreSource='text'（从正文抽到分数）**不算**失败——分数是模型真实给出的，
  * 只是格式不规范，仍应参与投票。
  */
+/**
+ * 是否继续重试以提升综合得分（2026-12-11，dev 试点）
+ *
+ * 用户要求：综合得分低于目标分就把重试次数用完，让最终交付物得分好看些。
+ *
+ * 抽成纯函数是为了能确定性地测这段状态机边界 —— 真实任务里
+ * 「已通过但分数介于通过线与目标之间」这种局面很难凑，靠等任务跑没法覆盖。
+ *
+ * 判据（必须全部成立才继续）：
+ *   · 本轮判定已通过（不通过走原有的失败重试，不归这里管）
+ *   · 目标分 > 0（未开启时完全不介入，生产行为不变）
+ *   · 中位数可比较且低于目标
+ *   · 还有重试机会
+ *
+ * @param {Object} p
+ * @param {boolean} p.passed - 本轮判定是否通过
+ * @param {number|null|undefined} p.median - 本轮评分中位数
+ * @param {number} p.target - 目标分（0 = 未启用）
+ * @param {number} p.retryCount - 已用重试轮次（从 0 开始）
+ * @param {number} p.maxRetries
+ * @returns {boolean}
+ */
+export function shouldContinueForScoreTarget({ passed, median, target, retryCount, maxRetries }) {
+  const t = Number(target) || 0;
+  if (!passed) return false;
+  if (t <= 0) return false;
+  // 必须显式排除 null/undefined：Number(null) === 0 是有限值，
+  // 会被当成「0 分」而误判为「远低于目标、继续重试」。
+  if (median === null || median === undefined) return false;
+  const m = Number(median);
+  if (!Number.isFinite(m)) return false;
+  if (m >= t) return false;
+  return Number(retryCount) + 1 < Number(maxRetries);
+}
+
+/**
+ * 末轮低于历史最高分时是否回退（2026-12-11，dev 试点）
+ *
+ * @param {Object} p
+ * @param {number} p.target - 目标分（0 = 未启用，不回退）
+ * @param {boolean} p.passed - 最终判定是否通过（不通过时不回退，保留最后一版供用户改）
+ * @param {number|null|undefined} p.lastMedian - 末轮中位数
+ * @param {number|null|undefined} p.bestMedian - 历史最高中位数
+ * @returns {boolean}
+ */
+export function shouldRollbackToBestRound({ target, passed, lastMedian, bestMedian }) {
+  if (!(Number(target) > 0)) return false;
+  if (!passed) return false;
+  // 同 shouldContinueForScoreTarget：null 不能被当成 0 分
+  if (lastMedian === null || lastMedian === undefined) return false;
+  if (bestMedian === null || bestMedian === undefined) return false;
+  const last = Number(lastMedian);
+  const best = Number(bestMedian);
+  if (!Number.isFinite(last) || !Number.isFinite(best)) return false;
+  return last < best;
+}
+
 export function isReviewerFailure(r) {
   if (!r) return true;
   if (r.error) return true;
@@ -773,4 +830,6 @@ export default {
   collectUnionIssues,
   decideReviewVerdictByDensity,
   isReviewerFailure,
+  shouldContinueForScoreTarget,
+  shouldRollbackToBestRound,
 };
