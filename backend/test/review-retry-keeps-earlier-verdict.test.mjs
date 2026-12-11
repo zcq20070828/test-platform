@@ -86,14 +86,16 @@ t('本轮全挂且有前轮结论时不覆盖 lastVerdict', () => {
   assert.ok(/lastVerdict = taskVerdict;/.test(afterElse), 'else 分支里没有赋值 lastVerdict');
 });
 
-t('本轮全挂时必须阻止放行（allPassed = false）', () => {
-  // 从「本轮全挂」判定处到 inconclusive 日志之间找 allPassed = false，
-  // 不能只切固定长度：中间隔着 vetoTriggered / allPassed = taskVerdict.passed
+t('本轮全挂时跟随前轮结论放行（前轮失败→不放行，前轮通过→放行）', () => {
   const start = SERVER.indexOf('const noValidReviewThisRound');
   const end = SERVER.indexOf("if (taskVerdict.verdict === 'inconclusive')", start);
   assert.ok(start > 0 && end > start, '找不到判定区间');
   const seg = SERVER.slice(start, end);
-  assert.ok(/allPassed = false;/.test(seg), '没有阻止放行，402 会把不合格洗成通过');
+  // 2026-12-11 调整：原写死 allPassed=false，但提分重试可能出现
+  // 「前轮已通过、本轮 402 全挂」，写死 false 会把通过的交付物判成失败。
+  // 正确语义是跟随前轮结论：前轮 failed → 不放行（不洗白），前轮 passed → 放行。
+  assert.ok(/allPassed = lastVerdict\.passed === true;/.test(seg),
+    '本轮全挂时没有跟随前轮结论，要么把不合格洗成通过、要么把通过判成失败');
 });
 
 t('失败原因要写前轮真问题，不能只写 API 故障', () => {
