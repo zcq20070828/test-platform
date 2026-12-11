@@ -3,6 +3,12 @@
 -- 用法: mysql -u root -p test_platform < 01-schema-incremental.sql
 -- 幂等安全: 仅补齐缺失的表/列，不删除/重置现有数据。
 -- 说明: 表/列来源为本地 dev 数据库真实结构（含所有开发期运行时 ALTER 演进）。
+--
+-- 2026-12-11 修正：本脚本原有 18 处把列定义成 `text`（7 处建表 + 11 处运行期
+-- ALTER ADD COLUMN），而 00-schema-full.sql 与 dev 库实际都是 `mediumtext`。
+-- text 上限 65535 字节，交付物/报告写超了会报 ER_TRUNCATED_WRONG_VALUE_FOR_FIELD，
+-- 容易被误判成字符集问题。已在构建侧统一改成 mediumtext，两个脚本现在零冲突。
+-- 存量库（如生产）已是 text 的列，用 18-fix-text-columns-to-mediumtext.sql 修正。
 
 USE test_platform;
 
@@ -42,7 +48,7 @@ CREATE TABLE IF NOT EXISTS `agent_learned_knowledge` (
   `doc_path` varchar(500) NOT NULL COMMENT 'æ–‡æ¡£ç›¸å¯¹è·¯å¾„',
   `doc_hash` varchar(64) NOT NULL COMMENT 'æ–‡æ¡£å†…å®¹SHA256å“ˆå¸Œ(ç”¨äºŽæ£€æµ‹å˜åŒ–)',
   `learned_at` timestamp NULL DEFAULT current_timestamp() COMMENT 'å­¦ä¹ æ—¶é—´',
-  `content_preview` text DEFAULT NULL COMMENT 'å†…å®¹é¢„è§ˆ(å‰500å­—ç¬¦ï¼Œç”¨äºŽå¿«é€Ÿæ³¨å…¥)',
+  `content_preview` mediumtext DEFAULT NULL COMMENT 'å†…å®¹é¢„è§ˆ(å‰500å­—ç¬¦ï¼Œç”¨äºŽå¿«é€Ÿæ³¨å…¥)',
   PRIMARY KEY (`id`),
   UNIQUE KEY `uk_user_agent_kb_doc` (`user_id`,`agent_id`,`kb_type`,`doc_path`),
   KEY `idx_user_agent` (`user_id`,`agent_id`),
@@ -56,7 +62,7 @@ CREATE TABLE IF NOT EXISTS `conversation_history` (
   `user_id` varchar(36) NOT NULL,
   `agent_id` varchar(100) NOT NULL,
   `role` enum('user','assistant') NOT NULL,
-  `content` text NOT NULL,
+  `content` mediumtext NOT NULL,
   `turn_index` int(11) DEFAULT 0,
   `created_at` timestamp NULL DEFAULT current_timestamp(),
   PRIMARY KEY (`id`),
@@ -74,7 +80,7 @@ CREATE TABLE IF NOT EXISTS `defects` (
   `defect_type` varchar(32) DEFAULT NULL,
   `module` varchar(128) DEFAULT NULL,
   `title` varchar(255) NOT NULL,
-  `description` text DEFAULT NULL,
+  `description` mediumtext DEFAULT NULL,
   `status` varchar(16) NOT NULL DEFAULT 'open',
   `found_by` varchar(16) NOT NULL DEFAULT 'ai',
   `reporter_id` varchar(64) DEFAULT NULL,
@@ -100,7 +106,7 @@ CREATE TABLE IF NOT EXISTS `evaluation_configs` (
   `agent_id` varchar(50) NOT NULL,
   `enabled` int(11) DEFAULT 1,
   `period` varchar(20) NOT NULL,
-  `scope` text NOT NULL,
+  `scope` mediumtext NOT NULL,
   `last_evaluation_at` varchar(50) DEFAULT NULL,
   `next_evaluation_at` varchar(50) DEFAULT NULL,
   `created_at` timestamp NULL DEFAULT current_timestamp(),
@@ -125,7 +131,7 @@ CREATE TABLE IF NOT EXISTS `kb_chunks` (
   `id` int(11) NOT NULL AUTO_INCREMENT,
   `doc_id` varchar(512) NOT NULL COMMENT 'å…³è”æ–‡æ¡£ID',
   `chunk_index` int(11) NOT NULL COMMENT 'å—ç´¢å¼•',
-  `text` text NOT NULL COMMENT 'å—æ–‡æœ¬å†…å®¹',
+  `text` mediumtext NOT NULL COMMENT 'å—æ–‡æœ¬å†…å®¹',
   `term_count` int(11) DEFAULT 0 COMMENT 'è¯é¡¹æ•°é‡',
   `created_at` timestamp NULL DEFAULT current_timestamp(),
   PRIMARY KEY (`id`),
@@ -177,7 +183,7 @@ CREATE TABLE IF NOT EXISTS `kb_global_terms` (
 CREATE TABLE IF NOT EXISTS `overall_stats` (
   `id` bigint(20) NOT NULL AUTO_INCREMENT,
   `stat_key` varchar(64) NOT NULL,
-  `stat_value` text DEFAULT NULL,
+  `stat_value` mediumtext DEFAULT NULL,
   `updated_at` datetime DEFAULT current_timestamp() ON UPDATE current_timestamp(),
   PRIMARY KEY (`id`),
   UNIQUE KEY `uk_stat_key` (`stat_key`)
@@ -229,7 +235,7 @@ CREATE TABLE IF NOT EXISTS `task_execution_logs` (
   `end_time` datetime DEFAULT NULL,
   `duration_ms` int(11) DEFAULT NULL,
   `status` varchar(16) DEFAULT NULL,
-  `error_message` text DEFAULT NULL,
+  `error_message` mediumtext DEFAULT NULL,
   `created_at` datetime DEFAULT current_timestamp(),
   PRIMARY KEY (`id`),
   KEY `idx_task_id` (`task_id`),
@@ -317,12 +323,12 @@ PREPARE stmt FROM @sql;
 EXECUTE stmt;
 DEALLOCATE PREPARE stmt;
 SELECT COUNT(*) INTO @ce FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA='test_platform' AND TABLE_NAME='evaluation_collected_tasks' AND COLUMN_NAME='input';
-SET @sql = IF(@ce = 0, 'ALTER TABLE `evaluation_collected_tasks` ADD COLUMN `input` text DEFAULT NULL', 'SELECT 1');
+SET @sql = IF(@ce = 0, 'ALTER TABLE `evaluation_collected_tasks` ADD COLUMN `input` mediumtext DEFAULT NULL', 'SELECT 1');
 PREPARE stmt FROM @sql;
 EXECUTE stmt;
 DEALLOCATE PREPARE stmt;
 SELECT COUNT(*) INTO @ce FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA='test_platform' AND TABLE_NAME='evaluation_collected_tasks' AND COLUMN_NAME='output';
-SET @sql = IF(@ce = 0, 'ALTER TABLE `evaluation_collected_tasks` ADD COLUMN `output` text DEFAULT NULL', 'SELECT 1');
+SET @sql = IF(@ce = 0, 'ALTER TABLE `evaluation_collected_tasks` ADD COLUMN `output` mediumtext DEFAULT NULL', 'SELECT 1');
 PREPARE stmt FROM @sql;
 EXECUTE stmt;
 DEALLOCATE PREPARE stmt;
@@ -354,7 +360,7 @@ PREPARE stmt FROM @sql;
 EXECUTE stmt;
 DEALLOCATE PREPARE stmt;
 SELECT COUNT(*) INTO @ce FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA='test_platform' AND TABLE_NAME='evaluation_collection_sessions' AND COLUMN_NAME='agent_ids';
-SET @sql = IF(@ce = 0, 'ALTER TABLE `evaluation_collection_sessions` ADD COLUMN `agent_ids` text DEFAULT NULL', 'SELECT 1');
+SET @sql = IF(@ce = 0, 'ALTER TABLE `evaluation_collection_sessions` ADD COLUMN `agent_ids` mediumtext DEFAULT NULL', 'SELECT 1');
 PREPARE stmt FROM @sql;
 EXECUTE stmt;
 DEALLOCATE PREPARE stmt;
@@ -448,12 +454,12 @@ PREPARE stmt FROM @sql;
 EXECUTE stmt;
 DEALLOCATE PREPARE stmt;
 SELECT COUNT(*) INTO @ce FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA='test_platform' AND TABLE_NAME='evaluation_reports' AND COLUMN_NAME='capability_metrics';
-SET @sql = IF(@ce = 0, 'ALTER TABLE `evaluation_reports` ADD COLUMN `capability_metrics` text DEFAULT NULL', 'SELECT 1');
+SET @sql = IF(@ce = 0, 'ALTER TABLE `evaluation_reports` ADD COLUMN `capability_metrics` mediumtext DEFAULT NULL', 'SELECT 1');
 PREPARE stmt FROM @sql;
 EXECUTE stmt;
 DEALLOCATE PREPARE stmt;
 SELECT COUNT(*) INTO @ce FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA='test_platform' AND TABLE_NAME='evaluation_reports' AND COLUMN_NAME='quality_metrics';
-SET @sql = IF(@ce = 0, 'ALTER TABLE `evaluation_reports` ADD COLUMN `quality_metrics` text DEFAULT NULL', 'SELECT 1');
+SET @sql = IF(@ce = 0, 'ALTER TABLE `evaluation_reports` ADD COLUMN `quality_metrics` mediumtext DEFAULT NULL', 'SELECT 1');
 PREPARE stmt FROM @sql;
 EXECUTE stmt;
 DEALLOCATE PREPARE stmt;
@@ -463,7 +469,7 @@ PREPARE stmt FROM @sql;
 EXECUTE stmt;
 DEALLOCATE PREPARE stmt;
 SELECT COUNT(*) INTO @ce FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA='test_platform' AND TABLE_NAME='evaluation_reports' AND COLUMN_NAME='business_metrics';
-SET @sql = IF(@ce = 0, 'ALTER TABLE `evaluation_reports` ADD COLUMN `business_metrics` text DEFAULT NULL', 'SELECT 1');
+SET @sql = IF(@ce = 0, 'ALTER TABLE `evaluation_reports` ADD COLUMN `business_metrics` mediumtext DEFAULT NULL', 'SELECT 1');
 PREPARE stmt FROM @sql;
 EXECUTE stmt;
 DEALLOCATE PREPARE stmt;
@@ -523,7 +529,7 @@ PREPARE stmt FROM @sql;
 EXECUTE stmt;
 DEALLOCATE PREPARE stmt;
 SELECT COUNT(*) INTO @ce FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA='test_platform' AND TABLE_NAME='evaluation_reports' AND COLUMN_NAME='recommendations';
-SET @sql = IF(@ce = 0, 'ALTER TABLE `evaluation_reports` ADD COLUMN `recommendations` text DEFAULT NULL', 'SELECT 1');
+SET @sql = IF(@ce = 0, 'ALTER TABLE `evaluation_reports` ADD COLUMN `recommendations` mediumtext DEFAULT NULL', 'SELECT 1');
 PREPARE stmt FROM @sql;
 EXECUTE stmt;
 DEALLOCATE PREPARE stmt;
@@ -543,7 +549,7 @@ PREPARE stmt FROM @sql;
 EXECUTE stmt;
 DEALLOCATE PREPARE stmt;
 SELECT COUNT(*) INTO @ce FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA='test_platform' AND TABLE_NAME='evaluation_reports' AND COLUMN_NAME='scope';
-SET @sql = IF(@ce = 0, 'ALTER TABLE `evaluation_reports` ADD COLUMN `scope` text DEFAULT NULL', 'SELECT 1');
+SET @sql = IF(@ce = 0, 'ALTER TABLE `evaluation_reports` ADD COLUMN `scope` mediumtext DEFAULT NULL', 'SELECT 1');
 PREPARE stmt FROM @sql;
 EXECUTE stmt;
 DEALLOCATE PREPARE stmt;
@@ -575,7 +581,7 @@ PREPARE stmt FROM @sql;
 EXECUTE stmt;
 DEALLOCATE PREPARE stmt;
 SELECT COUNT(*) INTO @ce FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA='test_platform' AND TABLE_NAME='evaluation_runs' AND COLUMN_NAME='agent_ids';
-SET @sql = IF(@ce = 0, 'ALTER TABLE `evaluation_runs` ADD COLUMN `agent_ids` text DEFAULT NULL', 'SELECT 1');
+SET @sql = IF(@ce = 0, 'ALTER TABLE `evaluation_runs` ADD COLUMN `agent_ids` mediumtext DEFAULT NULL', 'SELECT 1');
 PREPARE stmt FROM @sql;
 EXECUTE stmt;
 DEALLOCATE PREPARE stmt;
@@ -585,7 +591,7 @@ PREPARE stmt FROM @sql;
 EXECUTE stmt;
 DEALLOCATE PREPARE stmt;
 SELECT COUNT(*) INTO @ce FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA='test_platform' AND TABLE_NAME='evaluation_runs' AND COLUMN_NAME='scope';
-SET @sql = IF(@ce = 0, 'ALTER TABLE `evaluation_runs` ADD COLUMN `scope` text NOT NULL', 'SELECT 1');
+SET @sql = IF(@ce = 0, 'ALTER TABLE `evaluation_runs` ADD COLUMN `scope` mediumtext NOT NULL', 'SELECT 1');
 PREPARE stmt FROM @sql;
 EXECUTE stmt;
 DEALLOCATE PREPARE stmt;
@@ -615,7 +621,7 @@ PREPARE stmt FROM @sql;
 EXECUTE stmt;
 DEALLOCATE PREPARE stmt;
 SELECT COUNT(*) INTO @ce FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA='test_platform' AND TABLE_NAME='evaluation_runs' AND COLUMN_NAME='error_message';
-SET @sql = IF(@ce = 0, 'ALTER TABLE `evaluation_runs` ADD COLUMN `error_message` text DEFAULT NULL', 'SELECT 1');
+SET @sql = IF(@ce = 0, 'ALTER TABLE `evaluation_runs` ADD COLUMN `error_message` mediumtext DEFAULT NULL', 'SELECT 1');
 PREPARE stmt FROM @sql;
 EXECUTE stmt;
 DEALLOCATE PREPARE stmt;
