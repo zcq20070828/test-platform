@@ -117,39 +117,59 @@ SELECT w.`table_name`, w.`column_name`, w.`not_null`
  WHERE c.`DATA_TYPE` = 'text';
 
 -- ---------------------------------------------------------------------
--- 生成并执行 MODIFY
+-- 生成并逐条执行 MODIFY
 --
--- 逐列拼语句再 PREPARE 执行（MySQL 不支持在 ALTER 里用变量表示列名）。
+-- 必须**逐条**执行：PREPARE 一次只能跑一条语句，把 33 条 ALTER 拼成
+-- 一个以分号分隔的字符串再 PREPARE，只会执行第一条，其余静默丢失
+-- （2026-12-11 在临时库上验证时发现：33 列只改了 1 列，另有 22 列仍为 text）。
+-- 这里用游标循环，一列一条 ALTER。
+--
 -- 保留 NOT NULL / NULL 语义，不带 COMMENT：
 --   00-schema-full.sql 里的 COMMENT 是从 latin1 库导出的乱码，
 --   照抄会把乱码写进生产列注释，宁可留空也不传播。
 -- ---------------------------------------------------------------------
-SET SESSION group_concat_max_len = 1024 * 1024;
-
 SELECT CONCAT('待扩容列数：', COUNT(*)) AS `before`
   FROM `_text_cols_pending`;
 
-SET @ddl = (
-  SELECT GROUP_CONCAT(
-           CONCAT(
-             'ALTER TABLE `', `table_name`, '` ',
-             'MODIFY COLUMN `', `column_name`, '` mediumtext ',
-             IF(`not_null` = 1, 'NOT NULL', 'NULL DEFAULT NULL'),
-             ';'
-           )
-           ORDER BY `table_name`, `column_name`
-           SEPARATOR '\n'
-         )
-    FROM `_text_cols_pending`
-);
+DELIMITER $$
 
--- 没有待修列时 @ddl 为 NULL，不执行
-SET @ddl = IFNULL(@ddl, 'DO 0');
-SELECT IF(@ddl = 'DO 0', '已是目标类型，无需改动', @ddl) AS `ddl_preview`;
+DROP PROCEDURE IF EXISTS `_widen_text_columns`$$
+CREATE PROCEDURE `_widen_text_columns`()
+BEGIN
+  DECLARE v_done INT DEFAULT 0;
+  DECLARE v_table varchar(64);
+  DECLARE v_col varchar(64);
+  DECLARE v_not_null tinyint(1);
+  DECLARE v_ddl TEXT;
 
-PREPARE stmt FROM @ddl;
-EXECUTE stmt;
-DEALLOCATE PREPARE stmt;
+  DECLARE cur CURSOR FOR
+    SELECT `table_name`, `column_name`, `not_null` FROM `_text_cols_pending`;
+  DECLARE CONTINUE HANDLER FOR NOT FOUND SET v_done = 1;
+
+  OPEN cur;
+  read_loop: LOOP
+    FETCH cur INTO v_table, v_col, v_not_null;
+    IF v_done = 1 THEN
+      LEAVE read_loop;
+    END IF;
+
+    SET v_ddl = CONCAT(
+      'ALTER TABLE `', v_table, '` MODIFY COLUMN `', v_col, '` mediumtext ',
+      IF(v_not_null = 1, 'NOT NULL', 'NULL DEFAULT NULL')
+    );
+    -- 每列单独 PREPARE/EXECUTE，避免多语句被截断
+    SET @one = v_ddl;
+    PREPARE stmt FROM @one;
+    EXECUTE stmt;
+    DEALLOCATE PREPARE stmt;
+  END LOOP;
+  CLOSE cur;
+END$$
+
+DELIMITER ;
+
+CALL `_widen_text_columns`();
+DROP PROCEDURE IF EXISTS `_widen_text_columns`;
 
 -- ---------------------------------------------------------------------
 -- 复核：把仍然小于 mediumtext 的列打出来（应为 0 行）
