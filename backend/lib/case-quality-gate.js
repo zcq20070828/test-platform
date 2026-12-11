@@ -3970,6 +3970,42 @@ export function checkDeliverable(text, options = {}) {
     && sameInputPass && assertionKindPass && credentialsPass
     && signFormatPass && coverageIntegrityPass;
 
+  /**
+   * 没过的检查项名称（2026-12-11）
+   *
+   * 用于 summary 文案：可用率过了但别的项没过时，要能说清是哪一项，
+   * 而不是让「可用率 95.6% 达标」和「未达标」同时出现在一条消息里。
+   */
+  const failedCheckNames = (() => {
+    const map = [
+      [usabilityPass, '可用率'],
+      [dimensionPass, '维度覆盖'],
+      [quantityPass, '数量自相矛盾'],
+      [inventionPass, '疑似编造标识符'],
+      [constraintPass, '约束值无需求依据'],
+      [declaredTotalPass, '自报总数'],
+      [traceabilityPass, '需求可回溯'],
+      [assertionPass, '断言可判定'],
+      [dbObjectPass, '库表真实性'],
+      [endpointCodePass, '接口码值'],
+      [dataConsistencyPass, '输入数据一致性'],
+      [responseFieldPass, '响应字段契约'],
+      [formatSelfPass, '声明格式自洽'],
+      [codeConsistencyPass, '同接口成功码唯一'],
+      [boundaryDistinctPass, '边界取值重复'],
+      [preflightPass, '预检接口'],
+      [templateResiduePass, '模板残留'],
+      [fieldNamesPass, '字段名真实性'],
+      [endpointExistsPass, '接口真实性'],
+      [sameInputPass, '同输入结论一致'],
+      [assertionKindPass, '接口/UI 断言匹配'],
+      [credentialsPass, '无明文凭据'],
+      [signFormatPass, 'sign 格式'],
+      [coverageIntegrityPass, '覆盖表可信'],
+    ];
+    return map.filter(([ok]) => ok === false).map(([, label]) => label);
+  })();
+
   return {
     applicable: true,
     total: results.length,
@@ -4033,6 +4069,8 @@ export function checkDeliverable(text, options = {}) {
       uncoveredProbes,
       targetKind,
       fabrication,
+      overallPass: pass,
+      failedCheckNames,
     }),
   };
 }
@@ -4052,13 +4090,45 @@ const REASON_LABELS = {
   phantomEndpoint: '引用了不存在的接口',
 };
 
-function buildSummary({ total, usable, usabilityRate, byReason, minRate, dimensions, uncoveredProbes, targetKind, fabrication }) {
+/**
+ * 生成给人看的门禁结论
+ *
+ * 文案不能自相矛盾（2026-12-11）
+ * ---------------------------------
+ * 生产截图：同一条消息上半句「152/159 条可用（95.6%）未达标（未过项：数量自相矛盾）」，
+ * 下半句「可用率 95.6% 达标（阈值 95%）」——用户直接指出「上下矛盾」。
+ *
+ * 根因：`verdict` 只比了可用率一项，却写成「达标」这种**整体结论**；
+ * 而整体 pass 还包含数量/编造/字段名等 24 项检查。
+ * 可用率过了、但别的项没过时，两句话就打架。
+ *
+ * 现在的口径：
+ *   · 可用率没过         → 「可用率 X% 未达标（阈值 Y%）」
+ *   · 可用率过了且整体过 → 「可用率 X% 达标（阈值 Y%）」
+ *   · 可用率过了但整体没过 → 「可用率 X% ≥ 阈值 Y%，但整体未达标（未过项：…）」
+ *     —— 绝不在整体没通过时说「达标」。
+ *
+ * @param {Object} p
+ * @param {boolean} [p.overallPass=true] - 整体 pass（24 项 check 的与）
+ * @param {string[]} [p.failedCheckNames] - 未通过的检查项名称
+ */
+function buildSummary({ total, usable, usabilityRate, byReason, minRate, dimensions, uncoveredProbes, targetKind, fabrication, overallPass = true, failedCheckNames = [] }) {
   const parts = Object.entries(byReason)
     .sort((a, b) => b[1] - a[1])
     .map(([k, v]) => `${REASON_LABELS[k] || k} ${v} 条`);
-  const verdict = usabilityRate >= minRate
-    ? `可用率 ${(usabilityRate * 100).toFixed(1)}% 达标（阈值 ${(minRate * 100).toFixed(0)}%）`
-    : `可用率 ${(usabilityRate * 100).toFixed(1)}% 未达标（阈值 ${(minRate * 100).toFixed(0)}%）`;
+  const usabilityOk = usabilityRate >= minRate;
+  const pctText = `${(usabilityRate * 100).toFixed(1)}%`;
+  const minPct = `${(minRate * 100).toFixed(0)}%`;
+  let verdict;
+  if (!usabilityOk) {
+    verdict = `可用率 ${pctText} 未达标（阈值 ${minPct}）`;
+  } else if (overallPass) {
+    verdict = `可用率 ${pctText} 达标（阈值 ${minPct}）`;
+  } else {
+    const names = (failedCheckNames || []).filter(Boolean);
+    verdict = `可用率 ${pctText} ≥ 阈值 ${minPct}，但整体未达标`
+      + (names.length ? `（未过项：${names.slice(0, 6).join('、')}${names.length > 6 ? ` 等 ${names.length} 项` : ''}）` : '');
+  }
   const dimLabel = targetKind === 'ai-app' ? '风险维度覆盖' : '维度覆盖';
   const dimText = dimensions ? `${dimLabel}：${dimensions.text}` : '';
 

@@ -1723,7 +1723,10 @@ export const useMainStore = defineStore('main', () => {
           if (data.quantityPass === false) failedParts.push('数量自相矛盾')
           if (data.inventionPass === false) failedParts.push('疑似编造标识符')
           if (data.constraintPass === false) failedParts.push('约束值无需求依据')
-          const reason = !data.pass && failedParts.length
+          // 后端 summary 里已经带了「但整体未达标（未过项：…）」时不再重复列一遍
+          // （2026-12-11：同一条消息里上下两处都说未过项，读起来像复读）
+          const summaryHasChecks = /未过项/.test(String(data.summary || ''))
+          const reason = !data.pass && failedParts.length && !summaryHasChecks
             ? `（未过项：${failedParts.join('、')}）`
             : ''
           message = `用例质量检查：${data.usable}/${data.total} 条可用（${(Number(data.usabilityRate || 0) * 100).toFixed(1)}%）${data.pass ? '达标' : `未达标${reason}`}`
