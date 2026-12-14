@@ -68,9 +68,12 @@ if command -v node >/dev/null; then
   done
 
   # 真实跑一次：executor 应产出确定性基线用例
+  # 2026-12-14 调整：九维按适用性过滤后，登录类需求会豁免性能/网络/终端/兼容四维
+  # （原文没提这些场景），所以样本改成明确要求多端兼容的版本，
+  # 这样 ④ 用户/数据/流程/操作/安全/终端/兼容 都有用例可验证，条数仍可看 ≥30。
   OUT=$(node --input-type=module -e "
     const { invoke } = await import('$SKILLS/9dem-executor/backend/9dem-invoker.js');
-    const r = await invoke({ task: '用户登录：手机号+密码，密码8-20位，连续5次错误锁定30分钟' });
+    const r = await invoke({ task: '用户登录：手机号+密码，需兼容 Android/iOS 与 Chrome/Safari，密码8-20位，连续5次错误锁定30分钟' });
     console.log(JSON.stringify({ ok: r?.success === true, cases: r?.design?.cases?.length || 0, probes: r?.dimensionCases?.length || 0 }));
   " 2>/dev/null | tail -1)
   if echo "$OUT" | grep -q '"ok":true'; then
@@ -78,7 +81,9 @@ if command -v node >/dev/null; then
     PROBES=$(echo "$OUT" | sed -E 's/.*"probes":([0-9]+).*/\1/')
     ok "9dem_executor 实跑成功：基线用例 ${CASES} 条，九维必测 ${PROBES} 条"
     [ "$PROBES" -ge 30 ] || soft "九维必测点仅 ${PROBES} 条（预期 ≥30，检查 dimension-probes.js 是否最新）"
-    [ "$CASES" -ge 10 ] || soft "基线用例仅 ${CASES} 条（预期 ≥10）"
+    # 基线（黑盒9法）用例数取决于需求给了多少多因子/规则；2026-12-14 起不再
+    # 在因子不足时硬造 platform/network 默认因子，因此样本为 0 条属正常。
+    [ "$CASES" -ge 10 ] || soft "基线用例仅 ${CASES} 条（需求未给多因子/规则时属正常；>0 更佳）"
   else
     bad "9dem_executor 实跑失败（输出：${OUT:-空}）"
   fi
