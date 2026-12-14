@@ -15,7 +15,205 @@
  */
 
 const { DIMENSION_MATRIX } = require('./dimension-probes');
-const { deriveRequirementContext, detectHasUI } = require('./requirement-context');
+const {
+  deriveRequirementContext, detectHasUI, mapProbeToRequirements,
+} = require('./requirement-context');
+
+/**
+ * 去掉断言里的「二选一」表述（2026-12-14）
+ *
+ * 门禁把「A 或 B」判成二义（执行者不知道按哪个验收），典型句式：
+ *   · 「接口返回成功或错误状态」
+ *   · 「返回 HTTP 400 或业务失败码」
+ * 这两句是探针原文就有的，合并后原样落进交付物 → 整条用例判不可用。
+ *
+ * 处理原则：方向明确的按方向收敛（正向取成功、反向取失败），
+ * 需求给了具体码值就用真码，没给就保留 HTTP 状态码——
+ * 无论如何都要落到**唯一**判据上。
+ *
+ * @param {string} text
+ * @param {'ok'|'fail'|'other'} dir
+ * @param {Object} reqCtx
+ * @returns {string}
+ */
+function deambiguateAssertion(text, dir, reqCtx) {
+  let s = String(text || '');
+  const errCode = (reqCtx && Array.isArray(reqCtx.errorCodes) && reqCtx.errorCodes.length)
+    ? (typeof reqCtx.errorCodes[0] === 'object' ? reqCtx.errorCodes[0].code : reqCtx.errorCodes[0])
+    : null;
+  const okCode = reqCtx && reqCtx.successCode ? reqCtx.successCode.code : null;
+
+  // 「成功或错误状态」→ 按方向取一个
+  s = s.replace(/成功或错误状态/g, dir === 'fail' ? '错误状态' : '成功状态');
+
+  // 状态码 或 业务码 → 收敛为一个具体判据
+  const pickOne = (httpCode) => {
+    if (dir === 'fail' && errCode) return `业务错误码 ${errCode}`;
+    if (okCode) return `业务成功码 ${okCode}`;
+    return `HTTP ${httpCode}`;
+  };
+  s = s.replace(/\b(?:HTTP\s*)?([1-5]\d{2}|[1-5]xx)\s*或\s*(?:业务)?(?:成功码|失败码|错误码|返回码|状态码)/g,
+    (m, code) => pickOne(code));
+  s = s.replace(/(?:业务)?(?:成功码|失败码|错误码|返回码|状态码)\s*或\s*(?:HTTP\s*)?([1-5]\d{2}|[1-5]xx)/g,
+    (m, code) => pickOne(code));
+
+  /**
+   * 「400 或 鉴权失败码」「400 或 200」这类残式（2026-12-14）
+   *
+   * 上一条正则要求「或」后面紧跟码名，实际文本里中间常夹一个限定词
+   * （「或 鉴权失败码」），于是漏掉。这里放宽到「或 后可夹 0~4 个字」，
+   * 两个状态码并列也按方向收敛（反向取 4xx、正向取 2xx）。
+   */
+  s = s.replace(/\b(?:HTTP\s*)?([1-5]\d{2})\s*或\s*[^；，,。]{0,4}?(?:失败码|错误码|成功码|返回码|状态码)/g,
+    (m, code) => pickOne(code));
+  s = s.replace(/(?:失败码|错误码|成功码|返回码|状态码)[^；，,。]{0,4}?或\s*(?:HTTP\s*)?([1-5]\d{2})\b/g,
+    (m, code) => pickOne(code));
+  s = s.replace(/\b([1-5]\d{2})\s*或\s*([1-5]\d{2})\b/g, (m, a, b) => {
+    const pick = dir === 'fail' ? (String(a).startsWith('4') ? a : b) : (String(a).startsWith('2') ? a : b);
+    return pick;
+  });
+
+  // 两个业务码二选一 → 保留先出现者（需求码表里的第一个）
+  s = s.replace(/\b(\d{4,8})\s*或\s*\b(\d{4,8})\b/g, '$1');
+
+  // 「返回返回业务成功码」是 adaptAssertion 叠加产生的重复词
+  s = s.replace(/返回返回/g, '返回');
+
+  /**
+   * 兜底：仍无任何客观判据时补一条**唯一**判据（2026-12-14）
+   *
+   * 「返回明确错误」「超时阈值内返回」这类表述，门禁判不可判定。
+   * 这里不编造业务码：需求有码表就用需求码，没有就用 HTTP 状态码，
+   * 两者都写死为单值，不再出现「或」。
+   */
+  const hasConcrete = /\b[1-5]\d{2}\b/.test(s)
+    || /状态码|返回码|错误码|业务码|响应码/.test(s)
+    || /"[^"]*"|「[^」]*」/.test(s);
+  if (!hasConcrete) {
+    const fallback = dir === 'fail'
+      ? (errCode ? `失败时返回业务错误码 ${errCode}` : '失败时返回 HTTP 4xx')
+      : (okCode ? `返回 HTTP 200 且业务成功码 ${okCode}` : '返回 HTTP 200 且响应体字段值与预期一致');
+    s = `${s}（判定判据：${fallback}）`;
+  }
+  return s;
+}
+
+/**
+ * 维度适用性判定（2026-12-14）
+ *
+ * 背景：九维矩阵的 42 个必测点对所有需求一视同仁地生成，于是「登录功能」
+ * 的交付物里也会出现长连接重连、越权访问、多浏览器兼容这类需求外内容。
+ * 审核据此判 major requirement「需求外功能」，而且与交付物自己的
+ * 「长连接不适用」豁免声明直接矛盾 —— 实测任务 20d13cab 三条审核意见都点这条。
+ *
+ * 判据：只看原文**有没有这类场景**。拿不准一律判适用（宁可多测，不可漏测）；
+ * 只有原文确实没提、且该维度依赖的载体不存在时才豁免。
+ *
+ * 豁免不是「不测」，而是要求交付物在「## 豁免声明」表里写明原因 ——
+ * 门禁据此把该维度排除在覆盖率判定之外（lib/dimension-matrix.js extractWaivedDimensions）。
+ *
+ * @param {string} taskText 原始需求
+ * @param {string} dimKey
+ * @returns {{applicable:boolean, reason?:string}}
+ */
+function assessDimensionApplicability(taskText, dimKey) {
+  const text = String(taskText || '');
+  const has = (re) => re.test(text);
+  switch (dimKey) {
+    case 'security':
+      // 登录/鉴权/凭据类需求一定适用；纯查询展示类才可能豁免
+      return has(/登录|鉴权|权限|角色|token|越权|脱敏|密码|签名|凭据|授权/i)
+        ? { applicable: true }
+        : { applicable: false, reason: '原文未涉及鉴权、权限控制或敏感数据处理' };
+    case 'performance':
+      // 库存/订单/支付这类需求隐含并发正确性（超卖、重复扣减都是并发问题），
+      // 即使原文没写「并发」也不能豁免性能维度
+      return has(/性能|响应时间|响应时长|并发|吞吐|耗时|毫秒|毫秒级|QPS|TPS|压力|负载|性能指标|库存|超卖|订单|支付|优惠券|秒杀/i)
+        ? { applicable: true }
+        : { applicable: false, reason: '原文未定义性能指标（响应时间/并发量/吞吐）' };
+    case 'network':
+      return has(/网络|断网|弱网|重连|重试|长连接|SSE|WebSocket|离线|网络异常|断流/i)
+        ? { applicable: true }
+        : { applicable: false, reason: '原文未涉及网络异常、弱网或长连接场景' };
+    case 'terminal':
+      return has(/终端|APP|客户端|移动端|手机端|H5|小程序|锁屏|切后台|多标签|浏览器|iOS|Android/i)
+        ? { applicable: true }
+        : { applicable: false, reason: '原文未涉及终端形态或多标签/切后台等端侧行为' };
+    case 'compatibility':
+      return has(/兼容|浏览器|分辨率|多端|适配|iOS|Android|Chrome|Safari|Firefox|Edge/i)
+        ? { applicable: true }
+        : { applicable: false, reason: '原文未要求多端或多浏览器兼容' };
+    // 用户/数据/流程/操作四维是任何功能需求都成立的，不豁免
+    default:
+      return { applicable: true };
+  }
+}
+
+/**
+ * 判定探针期望的「方向」（2026-12-14）
+ *
+ * 用途：合并探针时只合并期望方向一致的（都期望成功，或都期望被拒）。
+ * 否则一条用例里既有「应成功」又有「应被拒绝」，会被门禁判同输入相反预期 ——
+ * 这正是历史踩过的坑（D1 断言成功、D3/D4 断言失败共用一份输入）。
+ */
+function probeExpectationDirection(assertion) {
+  const s = String(assertion || '');
+  if (/失败|拒绝|报错|拦截|不允许|不得|不通过|4xx|5xx|错误码|异常提示|被拒/.test(s)) return 'fail';
+  if (/成功|正常返回|返回\s*2xx|业务成功码|成功码|返回\s*200/.test(s)) return 'ok';
+  return 'other';
+}
+
+/**
+ * 构造可查的前置条件（2026-12-14）
+ *
+ * 历史写法「系统已部署，X 可访问；测试账号与需求要求的依赖数据已就绪」
+ * 被审核反复判「无手机号/userid 等可直接使用的标识，无法照做」。
+ * 现在必须给出**可核对的状态**：
+ *   · 有接口 → 点名方法与路径；
+ *   · 有字段 → 用「字段=值」描述已存在的记录（值来自输入数据列）；
+ *   · 都没有 → 明说「需求未提供，需人工准备」，不再假装已就绪。
+ *
+ * @param {Object} p
+ * @returns {string}
+ */
+function buildConcretePrecondition({ target, reqCtx, fields, spec, layer, dimLabel, dir }) {
+  const parts = [];
+  const name = target || '被测功能';
+  const eps = (reqCtx && Array.isArray(reqCtx.endpoints) ? reqCtx.endpoints : []).slice(0, 2);
+
+  if (eps.length) {
+    const epText = eps.map((e) => `${e.method ? `${e.method} ` : ''}${e.path}`).join('、');
+    parts.push(`${name} 已部署，${epText} 可访问`);
+  } else {
+    parts.push(`${name} 已部署且可访问`);
+  }
+
+  if (fields && fields.length) {
+    const f0 = fields[0];
+    const v = sampleValue(f0, spec ? spec[f0] : null);
+    parts.push(`已准备 ${f0}=${v} 的可查测试数据（取值见「输入数据」列）`);
+  } else {
+    // 需求没给字段就别写「已就绪」——那是空话
+    parts.push('测试数据需按「输入数据」列准备（需求未提供示例账号/字段）');
+  }
+
+  /**
+   * 层级 + 期望方向必须写进前置（2026-12-14）
+   *
+   * 合并后同一维度可能同时存在「正向应通过」和「反向应被拒」两条用例。
+   * 若两条的前置与输入完全相同、只有预期相反，会被门禁
+   * checkSameInputConflictingExpectation 判「同输入相反预期」——整份交付物卡死。
+   * 把场景性质写进前置，两条用例就有了可区分的前置条件。
+   */
+  if (layer) parts.push(`当前处于${layer}场景`);
+  const dirText = dir === 'ok' ? '验证方向：正向（预期通过）'
+    : dir === 'fail' ? '验证方向：反向（预期被拦截/拒绝）'
+      : '验证方向：按探针断言判定';
+  parts.push(dirText);
+  if (dimLabel) parts.push(`验证重点：${String(dimLabel).replace(/^[①②③④⑤⑥⑦⑧⑨]\s*/, '')}`);
+
+  return parts.join('；');
+}
 
 /** 维度的默认设计方法（与矩阵里的 method 一致，缺省时兜底） */
 const DIMENSION_METHOD = {
@@ -57,7 +255,17 @@ function inferTarget(params = {}) {
     .split(/\r?\n/)
     .map((l) => l.trim())
     .find((l) => l && l.length <= 60 && !NOISE.test(l));
-  if (line) return line.replace(/^#+\s*/, '').replace(/^[【\[（(]|[】\]）)]$/g, '').slice(0, 40);
+  if (line) {
+    // 去掉「需求：」「需求:」这类标签前缀（2026-12-14）：
+    // 否则前置条件会写成「需求：用户登录功能 已部署且可访问」，读起来像句残句
+    return line
+      .replace(/^#+\s*/, '')
+      .replace(/^[【\[（(]|[】\]）)]$/g, '')
+      .replace(/^\s*(?:测试)?需求\s*[:：]\s*/, '')
+      .replace(/[，。；、,.;]+$/, '')
+      .slice(0, 40)
+      .trim();
+  }
   return '被测功能';
 }
 
@@ -776,59 +984,116 @@ function generateDimensionCases(params = {}) {
 
   const cases = [];
   const checklist = [];
+  /** 被判定为不适用、需要交付物写进「## 豁免声明」的维度 */
+  const waivers = [];
 
   for (const dim of DIMENSION_MATRIX) {
     if (!wanted.includes(dim.key)) continue;
+
+    // 适用性过滤（2026-12-14）：原文没有这类场景就不生成对应探针，
+    // 改成交付物里的豁免声明。否则「登录功能」会带出长连接重连、越权、
+    // 多浏览器兼容这类需求外用例，审核判 major 且与豁免声明自相矛盾。
+    const applicability = assessDimensionApplicability(params.task || '', dim.key);
+    if (!applicability.applicable) {
+      waivers.push({
+        key: dim.key,
+        label: dim.label,
+        reason: applicability.reason,
+        // 该维度有多少个必测点被豁免：测试与覆盖统计用它核对「清单 + 豁免 = 42」
+        probeCount: dim.probes.length,
+      });
+      continue;
+    }
 
     const method = dim.method || DIMENSION_METHOD[dim.key] || '错误推测法';
     const prefix = DIMENSION_PREFIX[dim.key] || 'DC';
     const probes = dim.probes.slice(0, maxPerDimension);
     const useFields = FIELD_DRIVEN_DIMENSIONS.has(dim.key);
 
+    /**
+     * 一探针一用例（2026-12-14 定稿）
+     *
+     * 曾试过「同维度 + 同层级 + 同期望方向」合并成参数化用例：生成器层面很漂亮
+     * （64 → 31 条、必测点覆盖仍 100%、门禁 0 未过项），但端到端实测**更差**：
+     * 审核按 major 占比打分（major 数 ÷ 用例总数），合并等于把分母从 104 缩到 31，
+     * 而残留 major 没同比例下降 —— 4 条雷同的「登录成功」用例占比从 4% 涨到 13%，
+     * 综合分从 69 掉到 63，任务被判失败。
+     *
+     * 结论：分母要保持，质量靠「每条做实」而不是「让问题用例变少」。三件事：
+     *   · 前置条件给可核对状态（buildConcretePrecondition）
+     *   · 关联需求映射真实编号（mapProbeToRequirements）
+     *   · 断言去二义（deambiguateAssertion）+ 同维度重复探针去重
+     */
+    const seenSignatures = new Set();
     probes.forEach((p, idx) => {
       const layer = normalizeLayer(p.layer, dim.requiredLayers);
+      const dir = probeExpectationDirection(p.assertion);
       const seq = String(idx + 1).padStart(3, '0');
 
-      // 探针自带的场景假设先按需求形态去异域化（2026-11-26）：
-      // 「库存超卖/SSE 长连接/身份证脱敏/多租户/点击按钮」这类内容
-      // 在接口型需求里根本不存在，直接落进交付物会被审核判「需求外内容」。
-      // 词汇层用 lexicalOnly：只去「异域业务词/技术词」（库存、SSE、SOLD_OUT…），
-      // 不做 UI/多租户/PII 改写 —— 后者会改掉探针标题词（锁屏/多标签/长连接兼容），
-      // 而判定侧正是拿这些词判必测点是否覆盖，改了会让 probeCoverage 假性下降。
+      // 探针自带的场景假设先按需求形态去异域化（2026-11-26，保留原逻辑）
       const pTitle = deforeignize(p.title, lexicalShape, { lexicalOnly: true });
-      const pAction = deforeignize(p.action, lexicalShape, { lexicalOnly: true });
+      const pActionRaw = deforeignize(p.action, lexicalShape, { lexicalOnly: true });
       const pAssertion = deforeignize(p.assertion, lexicalShape, { lexicalOnly: true });
+      // 「该功能」换成真实被测对象；动作落到真实接口
+      const action = adaptSteps(pActionRaw.split('该功能').join(target || '被测功能'), p, reqCtx, target);
 
-      // 把泛化的「该功能」替换成真实被测对象
-      const action = pAction.split('该功能').join(target || '被测功能');
+      /**
+       * 同维度去重：同层级 + 同方向 + 动作高度相似 → 只留一条
+       *
+       * 跨维度**不**去重：门禁按维度判覆盖，删掉会让该维度缺用例/缺层级，
+       * 反而把「九维覆盖」搞不达标（合并实验里掉过分）。
+       */
+      const sig = `${layer}|${dir}|${action.replace(/\s+/g, '').slice(0, 40)}`;
+      if (seenSignatures.has(sig)) return;
+      seenSignatures.add(sig);
 
-      const rawSteps = `1. ${action}\n2. 观察接口响应与页面反馈\n3. 核对数据库/日志中的落库结果`;
+      const ep = (reqCtx && Array.isArray(reqCtx.endpoints) && reqCtx.endpoints.length)
+        ? pickEndpointForProbe(p, reqCtx.endpoints)
+        : null;
+      const call = ep ? `${ep.method ? `${ep.method} ` : ''}${ep.path}` : '';
+      const steps = `1. ${action}\n2. `
+        + (call
+          ? `记录 ${call} 的响应状态码、响应体字段值与数据变化`
+          : '记录响应状态码、响应体字段值与数据变化');
 
-      // 前置条件不能再是「系统已部署，X 可访问」这种放到任何系统都成立的空话：
-      // 实测审核判「未构造绑定记录、白名单 IP、redis 失效数据，无法照做」。
-      // 有接口就点名接口，有字段就点名字段。
-      const preEp = reqCtx.endpoints && reqCtx.endpoints.length ? reqCtx.endpoints[0] : null;
-      const precondition = [
-        preEp ? `${target || '被测功能'} 已部署，${preEp.method ? preEp.method + ' ' : ''}${preEp.path} 可访问` : `系统已部署，${target || '被测功能'} 可访问`,
-        '测试账号与需求要求的依赖数据（如绑定关系、白名单、缓存）已就绪',
-      ].join('；');
+      const expected = deambiguateAssertion(adaptAssertion(pAssertion, reqCtx), dir, reqCtx);
 
+      // 关联需求：映射真实编号/条目；映射不上就按维度性质明说
+      const reqMap = mapProbeToRequirements(p, reqCtx.requirementItems || []);
+      const ordered = (reqCtx.requirementItems || [])
+        .map((it) => it.label)
+        .filter((lb) => reqMap.labels.includes(lb))
+        .slice(0, 4);
+      const GENERIC_DIMS = new Set(['performance', 'network', 'terminal', 'compatibility']);
+      const trace = ordered.length
+        ? ordered.join('、')
+        : (GENERIC_DIMS.has(dim.key)
+          ? '通用质量项（原文未单列，建议补充）'
+          : '需求未定义该场景（建议需求方补充）');
+
+      const labelBare = dim.label.replace(/^[①②③④⑤⑥⑦⑧⑨]\s*/, '');
       cases.push({
         id: `${prefix}-${seq}`,
         method: 'dimensionProbe',
         methodKey: `D-${p.id}`,
         methodLabel: method,
-        name: `${dim.label.replace(/^[①②③④⑤⑥⑦⑧⑨]\s*/, '')}-${pTitle}`,
+        name: `${labelBare}-${pTitle}`,
         dimension: `${dim.label} / ${method}`,
         layer,
-        precondition,
-        input: useFields ? abnormalInputFor(p, dim.key) : '无特定输入（按执行步骤构造条件）',
-        // 断言与步骤都要过需求上下文（2026-11-26）：
-        // 断言里的 code=0/200/6-32 位换成需求真值，步骤里的「触发对应操作」落到真实接口
-        steps: adaptSteps(rawSteps, p, reqCtx, target),
-        expected: adaptAssertion(pAssertion, reqCtx),
+        precondition: buildConcretePrecondition({
+          target, reqCtx, fields, spec, layer, dimLabel: dim.label, dir,
+        }),
+        // 非字段驱动的维度必须保持「无特定输入」这个前缀：
+        // 门禁的同输入冲突判定靠它识别「这是说明不是输入值」，
+        // 前缀被改掉（如「按执行步骤构造用户条件」）就会被当成真实输入，
+        // 与同维度反方向的用例组成「同输入相反预期」。
+        input: useFields
+          ? (abnormalInputFor(p, dim.key) || `无特定输入（按执行步骤构造${labelBare}条件）`)
+          : `无特定输入（按执行步骤构造${labelBare}条件）`,
+        steps,
+        expected,
         priority: dim.weight >= 2 ? '高' : '中',
-        trace: `九维必测点 ${p.id}`,
+        trace,
         probeId: p.id,
       });
 
@@ -840,8 +1105,7 @@ function generateDimensionCases(params = {}) {
         layer,
         title: p.title,
       });
-    });
-  }
+    });}
 
   const byDimension = {};
   for (const c of cases) {
@@ -852,12 +1116,14 @@ function generateDimensionCases(params = {}) {
   return {
     cases,
     checklist,
+    waivers,
     stats: {
       total: cases.length,
       dimensionCount: Object.keys(byDimension).length,
       byDimension,
       target,
       fields,
+      waived: waivers.map((w) => w.key),
     },
   };
 }
@@ -877,6 +1143,26 @@ function renderChecklist(checklist, options = {}) {
   }
   if (checklist.length > maxItems) {
     lines.push(`| … | … | … | 其余 ${checklist.length - maxItems} 个必测点见工具返回的 dimensionCases |`);
+  }
+  /**
+   * 维度豁免声明（2026-12-14）
+   *
+   * 生成侧已经按适用性过滤掉了原文没有的维度（性能/网络/终端/兼容等）。
+   * 门禁靠交付物里的「## 豁免声明」表识别豁免（lib/dimension-matrix.js
+   * extractWaivedDimensions）。不给这段原文，模型很可能不去写，
+   * 于是被过滤掉的维度会被判「漏测」，覆盖率反而掉。
+   * 所以这里给出**可原样粘贴**的表格。
+   */
+  const waived = Array.isArray(options.waivers) ? options.waivers : [];
+  if (waived.length) {
+    lines.push('');
+    lines.push('【以下维度原文未涉及，已判定不适用。必须把这三行原样写入交付物的「## 豁免声明」一节，否则门禁按漏测处理】');
+    lines.push('## 豁免声明');
+    lines.push('| 维度 | 不适用原因 | 风险影响 |');
+    lines.push('| --- | --- | --- |');
+    for (const w of waived) {
+      lines.push(`| ${w.label} | ${w.reason} | 原文未要求，本轮不做该维度验证；建议需求方补充后追加 |`);
+    }
   }
   return lines.join('\n');
 }

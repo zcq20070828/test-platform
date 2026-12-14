@@ -963,6 +963,29 @@ function genOrthogonal(input) {
   if (names.length < 2) {
     return { cases: [], skipped: true, reason: '有效因子少于 2 个（需要 factors 或 ≥2 个枚举/布尔字段）' };
   }
+
+  /**
+   * 适用性过滤：因子全是「环境类」且原文没要求多端 → 不生成（2026-12-14）
+   *
+   * 实测登录需求产出 36 条「⑨ 兼容性 / 正交试验」：平台 × 浏览器 × 版本全组合，
+   * 审核逐条判「需求外」和「环境不可执行」（Safari 17 × Windows 11）。
+   * 正交试验的价值在**业务因子**的组合覆盖（用户类型 × 状态 × 渠道）；
+   * 纯环境矩阵只有在原文明确要求多端兼容时才有意义。
+   *
+   * 判据：所有因子名都命中环境类关键词，且原文没有兼容/多端/机型/浏览器等要求 → skip。
+   * 只要有一个业务因子（如 status/type/channel），就照常生成。
+   */
+  const ENV_FACTOR_RE = /平台|系统|浏览器|设备|终端|版本|分辨率|机型|网络|platform|browser|device|os|network|version|resolution/i;
+  const allEnv = names.every((n) => ENV_FACTOR_RE.test(n));
+  const reqText = String((input && (input.requirementText || input.task)) || '');
+  const wantsMultiEnv = /兼容|多端|多浏览器|多机型|分辨率|适配|Android|iOS|Chrome|Safari|Firefox|Edge|机型矩阵/i.test(reqText);
+  if (allEnv && !wantsMultiEnv) {
+    return {
+      cases: [],
+      skipped: true,
+      reason: `因子全为环境类（${names.join('/')}）且原文未要求多端兼容，正交组合属需求外内容`,
+    };
+  }
   const levels = names.map((n) => toArray(factors[n]));
   const { rows, mode } = buildCoveringArray(levels, Math.min(MAX_COMBINATIONS, MAX_CASES_PER_METHOD));
   const compatFactor = names.some((n) => /平台|系统|浏览器|设备|终端|版本|分辨率|机型|platform|browser|device|os/i.test(n));

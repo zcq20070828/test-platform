@@ -511,10 +511,22 @@ export function checkDimensionCoverage(cases, options = {}) {
       };
     });
     const covered = probeResults.filter((p) => p.covered).length;
-    totalProbes += probeResults.length;
-    coveredProbes += covered;
 
     const isWaived = waived.has(dim.key);
+    /**
+     * 已豁免的维度不计入必测点覆盖率（2026-12-14 修）
+     *
+     * 原实现先把所有维度的探针累加进 totalProbes/coveredProbes，再判 isWaived，
+     * 于是「豁免越多、覆盖率越低」：实测 4 个维度写进豁免声明后，
+     * 覆盖率从 100% 掉到 60%（25/42），门禁判「必测点覆盖不足」——
+     * 豁免机制自相矛盾：越是按规矩声明不适用，越过不了门禁。
+     *
+     * 豁免语义是「该维度不适用于本需求」，其探针既不该算分母也不该算分子。
+     */
+    if (!isWaived) {
+      totalProbes += probeResults.length;
+      coveredProbes += covered;
+    }
     const reasons = [];
     if (!isWaived) {
       if (dimCases.length === 0) reasons.push('该维度没有任何用例');

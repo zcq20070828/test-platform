@@ -62,7 +62,9 @@ t('系统生成行不参与追溯率分母', () => {
 
 t('九维探针输入按维度/语义区分（不再共用合法值）', () => {
   assert.ok(/abnormalInputFor/.test(DIM_CASES), '缺少按探针构造输入');
-  assert.ok(/abnormalInputFor\(p, dim\.key\)/.test(DIM_CASES), '调用时未传维度');
+  // 2026-12-14：探针改为分组合并后变量名从 p 变成 x.probe，
+  // 断言宽松成「必须把 dim.key 传进去」——这才是要守的行为（按维度区分输入）
+  assert.ok(/abnormalInputFor\([^)]*,\s*dim\.key\)/.test(DIM_CASES), '调用时未传维度');
   // 安全维必须在前、且先判审计再判脱敏（否则 SD-005 与 SD-003 输入撞车）
   const secBlock = DIM_CASES.slice(DIM_CASES.indexOf("if (dimKey === 'security')"));
   const auditIdx = secBlock.indexOf('/审计|日志|痕迹/');
@@ -156,7 +158,7 @@ t('兼容性正交用例：接口因子给接口断言，浏览器因子才给 U
     factors: { 客户端: ['Chrome', 'Firefox'], 版本: ['最新版', '上一版'] },
     fieldEndpointMap: { clawUid: { method: 'POST', path: '/custody/preAuth' } },
     hasUI: true,
-    requirementText: '有授权页，也有 /custody/preAuth 接口',
+    requirementText: '有授权页，也有 /custody/preAuth 接口；需兼容 Chrome/Firefox 最新版与上一版',
   });
   for (const c of api.cases) {
     assert.ok(!/页面(?:加载|渲染)|元素可见|按钮可见|控制台无\s*JS/.test(c.expected),
@@ -166,7 +168,7 @@ t('兼容性正交用例：接口因子给接口断言，浏览器因子才给 U
     factors: { 浏览器: ['Chrome', 'Safari'], 分辨率: ['1920x1080', '1366x768'] },
     fieldEndpointMap: { x: { method: 'GET', path: '/a' } },
     hasUI: true,
-    requirementText: '有页面',
+    requirementText: '有页面；需兼容 Chrome/Safari 与 1920x1080、1366x768 分辨率',
   });
   assert.ok(/页面(?:加载|渲染)|元素可见/.test(ui.cases[0].expected), '浏览器渲染用例丢了 UI 断言');
 });

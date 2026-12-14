@@ -571,6 +571,8 @@ t('正交用例对接口系统不断言页面元素可见', () => {
       inputSpec: { a: { type: 'enum', values: ['x', 'y'] }, b: { type: 'enum', values: ['p', 'q'] } },
       factors: { 平台: ['Android', 'iOS'], 网络: ['WiFi', '4G'] },
       hasUI: false,
+      // 2026-12-14：环境因子只有在原文要求多端兼容时才生成正交用例
+      requirementText: '需兼容 Android 与 iOS，覆盖 WiFi 与 4G 网络场景',
     },
   });
   const orth = out.cases.filter((c) => c.method === 'orthogonal');

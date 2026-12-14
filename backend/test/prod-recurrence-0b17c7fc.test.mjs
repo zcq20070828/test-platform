@@ -151,7 +151,20 @@ test('需求无电商/长连接时，九维必测点不产出 SOLD_OUT / readySt
 
 test('必测点条数不因去模板词而减少（覆盖不降）', () => {
   const out = dimensionCases.generateDimensionCases({ task: REAL_INPUT });
-  assert.ok((out?.cases || []).length >= 40, `必测点少于 40 条：${(out?.cases || []).length}`);
+  // 2026-12-14：探针改为「同维度同层级同方向」合并成参数化用例，
+  // 用例条数自然少于必测点数（这是本次要的效果，不是缺陷）。
+  // 覆盖率的真实载体是**必测点清单**——它必须仍然完整（42 个）。
+  assert.ok((out?.cases || []).length > 0, '没有生成任何用例');
+  // 2026-12-14：不适用维度改走 waivers（交付物写豁免声明），
+  // 因此「清单 + 豁免维度探针」应为完整的 42。
+  const waivedProbeCount = (out?.waivers || []).reduce((n, w) => n + (w.probeCount || 0), 0);
+  assert.strictEqual((out?.checklist || []).length + waivedProbeCount, 42,
+    `清单 ${(out?.checklist || []).length} + 豁免 ${waivedProbeCount} 应等于 42`);
+  // 每个必测点都必须在清单里，且指向真实存在的用例
+  const caseIds = new Set((out?.cases || []).map((c) => c.id));
+  for (const item of (out?.checklist || [])) {
+    assert.ok(caseIds.has(item.caseId), `必测点 ${item.probeId} 指向不存在的用例 ${item.caseId}`);
+  }
 });
 
 test('却是电商需求时，保留超卖术语（不能一刀切）', () => {

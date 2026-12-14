@@ -4690,6 +4690,84 @@ export function applyGenericAccountRepair(text) {
  * @param {Object} [reqContext]
  * @returns {{ text:string, replaced:number }}
  */
+/**
+ * 确定性移除「原文没要求的环境兼容用例」并在豁免声明里登记（2026-12-14）
+ *
+ * 背景：黑盒 9 法的正交试验已按适用性过滤（design-methods.js genOrthogonal），
+ * 但模型仍会自己写一批「⑨ 兼容性 / 正交试验」TC 用例 —— 实测登录需求 33 条，
+ * 内容正是审核点名的「Safari 17 × Windows 11」这类需求外环境组合。
+ *
+ * 这是纯机械判断：原文没提兼容/多端/浏览器/机型，就不该有 ⑨ 兼容性 用例。
+ * 机械判据就用机械修法（与 applyTemplateResidueRepair 同口径）：
+ *   · 删掉 ⑨ 兼容性 的用例行；
+ *   · 在交付物的「## 豁免声明」表里登记该维度不适用，避免门禁判「缺维度」。
+ *
+ * 原文明确要求兼容时**完全不动**（宁可多测，不可漏测）。
+ *
+ * @param {string} text - 交付物正文
+ * @param {string} requirementText - 原始需求
+ * @returns {{text:string, removed:number, waived:boolean, applied:number}}
+ */
+export function applyCompatCaseRepair(text, requirementText) {
+  const src = String(text || '');
+  const req = String(requirementText || '');
+  const WANTS_COMPAT = /兼容|多端|多浏览器|多机型|机型矩阵|分辨率|适配|Android|iOS|Chrome|Safari|Firefox|Edge|客户端平台/i;
+  if (!req.trim() || WANTS_COMPAT.test(req)) {
+    return { text: src, removed: 0, waived: false, applied: 0 };
+  }
+
+  const lines = src.split('\n');
+  // 按表头定位「维度」列的下标（不同交付物列序可能不同）
+  const headerIdx = lines.findIndex((l) => /^\|\s*用例编号\s*\|/.test(l));
+  if (headerIdx < 0) return { text: src, removed: 0, waived: false, applied: 0 };
+  const headerCells = lines[headerIdx].split('|').map((c) => c.trim());
+  const dimCol = headerCells.findIndex((c) => /^维度/.test(c));
+  if (dimCol < 1) return { text: src, removed: 0, waived: false, applied: 0 };
+
+  const rowRe = /^\|\s*[A-Za-z][\w-]*-\d+\s*\|/;
+  const kept = [];
+  let removed = 0;
+  for (const line of lines) {
+    if (rowRe.test(line)) {
+      const cells = line.split('|').map((c) => c.trim());
+      const dim = cells[dimCol] || '';
+      if (/⑨\s*兼容性|兼容性\s*\/\s*正交/.test(dim)) { removed += 1; continue; }
+    }
+    kept.push(line);
+  }
+  if (!removed) return { text: src, removed: 0, waived: false, applied: 0 };
+
+  // 在「## 豁免声明」表里登记 ⑨ 兼容性（没有该节就新建）
+  const WAIVER_ROW = '| ⑨ 兼容性 | 原文未要求多端/多浏览器兼容，兼容性用例属需求外内容，已移除 | 本轮不做该维度验证；建议需求方补充兼容范围后追加 |';
+  const WAIVER_HEAD = ['## 豁免声明', '| 维度 | 不适用原因 | 风险影响 |', '| --- | --- | --- |'];
+  const out = kept.join('\n');
+  const secIdx = out.split('\n').findIndex((l) => /^#{1,6}\s*豁免声明/.test(l.trim()));
+  let finalText;
+  if (secIdx >= 0) {
+    const arr = out.split('\n');
+    // 找该节内的表格结束位置（连续 | 行 的最后一行）
+    let lastTableLine = -1;
+    let seenTable = false;
+    for (let i = secIdx + 1; i < arr.length; i += 1) {
+      if (/^\s*\|/.test(arr[i])) { seenTable = true; lastTableLine = i; continue; }
+      if (seenTable) break;
+      if (/^#{1,6}\s/.test(arr[i].trim())) break;
+    }
+    if (lastTableLine >= 0) {
+      // 已有表：若已登记兼容性就不再重复
+      const hasCompatRow = arr.slice(secIdx, lastTableLine + 1).some((l) => /兼容性/.test(l));
+      if (!hasCompatRow) arr.splice(lastTableLine + 1, 0, WAIVER_ROW);
+      finalText = arr.join('\n');
+    } else {
+      arr.splice(secIdx + 1, 0, '', ...WAIVER_HEAD.slice(1), WAIVER_ROW);
+      finalText = arr.join('\n');
+    }
+  } else {
+    finalText = `${out.replace(/\s+$/, '')}\n\n${[...WAIVER_HEAD, WAIVER_ROW].join('\n')}\n`;
+  }
+  return { text: finalText, removed, waived: true, applied: 1 };
+}
+
 export function applyTemplateResidueRepair(text, reqContext = {}) {
   const src = String(text || '');
   const allowCommerce = !!(reqContext && reqContext.hasCommerce);

@@ -58,6 +58,7 @@ import {
   applyRepeatedTokenRepair as applyCaseRepeatedTokenRepair,
   applyDataConsistencyRepair as applyCaseDataConsistencyRepair,
   applyTemplateResidueRepair as applyCaseTemplateResidueRepair,
+  applyCompatCaseRepair as applyCaseCompatCaseRepair,
   buildSurgicalRepairPrompt,
   spliceRepairedRows,
   applyLayerColumnRepair as applyCaseLayerRepair,
@@ -16343,6 +16344,19 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
           if (residueWordFix.replaced > 0) {
             text = residueWordFix.text;
             console.log(`[CaseGate] ${agentId} 自动替换异域模板词 ${residueWordFix.replaced} 类`);
+          }
+
+          // 确定性移除「原文没要求的环境兼容用例」（2026-12-14）
+          //
+          // 黑盒 9 法的正交试验已按适用性过滤，但模型自己仍会写一批
+          // 「⑨ 兼容性 / 正交试验」TC 用例（实测登录需求 33 条，
+          // 内容是「Safari 17 × Windows 11」这类需求外环境组合，审核每轮都点名）。
+          // 这是纯机械判断：原文没提兼容/多端/浏览器/机型就不该有兼容性用例。
+          // 删掉后在「## 豁免声明」登记，避免门禁判缺维度。
+          const compatFix = applyCaseCompatCaseRepair(text, gateOriginalInput || '');
+          if (compatFix.removed > 0) {
+            text = compatFix.text;
+            console.log(`[CaseGate] ${agentId} 自动移除需求外的兼容性用例 ${compatFix.removed} 条（原文未要求多端兼容），并登记豁免`);
           }
 
           // 折叠残缺重复串（2026-12-07）

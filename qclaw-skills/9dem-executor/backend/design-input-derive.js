@@ -318,11 +318,18 @@ export function deriveFactors(inputSpec) {
     if (vals && vals.length >= 2) { factors[field] = vals; continue; }
     if (info.type === 'boolean') factors[field] = [true, false];
   }
-  // 少于 2 个因子时，用常见的环境因子补齐（这是测试环境的真实维度，不是编造业务数据）
-  if (Object.keys(factors).length < 2) {
-    factors.platform = ['Android', 'iOS'];
-    factors.network = ['WiFi', '4G'];
-  }
+  /**
+   * 不补「默认环境因子」（2026-12-14 改）
+   *
+   * 原实现在因子不足 2 个时硬塞 platform=[Android,iOS] + network=[WiFi,4G]，
+   * 理由是「这是测试环境的真实维度」。但它违反了两条已经确认的口径：
+   *   · 禁止套用行业默认值（memory: default-value-prohibition-2026-11-26）；
+   *   · 需求没要求多端时，这些因子会生成一批需求外用例——
+   *     实测登录需求产出 36 条「⑨ 兼容性 / 正交试验」，审核判
+   *     「Safari 17 × Windows 11 这类环境组合不可执行，且需求外」。
+   *
+   * 因子不足就让正交试验自己 skip（并给出原因），比编造因子更诚实。
+   */
   return factors;
 }
 
