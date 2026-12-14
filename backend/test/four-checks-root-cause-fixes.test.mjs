@@ -40,7 +40,12 @@ console.log('=== 四项检测的生成端根因修复 单元测试 ===');
 
 t('正交试验兜底分支不再无条件写 UI 断言', () => {
   const out = executeDesignMethods({
-    input: { hasUI: false, factors: { interfaceVersion: ['1.0', '2.0'], platformType: ['139', '云手机'] } },
+    input: {
+      hasUI: false,
+      factors: { interfaceVersion: ['1.0', '2.0'], platformType: ['139', '云手机'] },
+      // 2026-12-14：正交需原文有多环境要求才生成（环境因子不再无条件产出用例）
+      requirementText: '需兼容 139 与云手机两类平台，接口版本 1.0/2.0 均需支持',
+    },
     methods: ['orthogonal'],
   });
   const cases = out?.cases || [];
@@ -52,7 +57,11 @@ t('正交试验兜底分支不再无条件写 UI 断言', () => {
 t('需求有 UI 但组合含接口参数时，该条按接口语义断言', () => {
   // 托管系统就是这种：有授权页（hasUI=true），正交维度却是 interfaceVersion
   const out = executeDesignMethods({
-    input: { hasUI: true, factors: { interfaceVersion: ['1.0', '2.0'], platformType: ['139', '云手机'] } },
+    input: {
+      hasUI: true,
+      factors: { interfaceVersion: ['1.0', '2.0'], platformType: ['139', '云手机'] },
+      requirementText: '有授权页；需兼容 139 与云手机平台，接口版本 1.0/2.0 均需支持',
+    },
     methods: ['orthogonal'],
   });
   const cases = out?.cases || [];

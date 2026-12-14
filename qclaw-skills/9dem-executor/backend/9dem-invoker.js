@@ -384,7 +384,11 @@ async function invoke(params) {
       pairwiseFull,
       dimensionCases: dimensionGen.cases,
       dimensionChecklist: dimensionGen.checklist,
-      dimensionChecklistText: renderChecklist(dimensionGen.checklist),
+      // 不适用的维度（性能/网络/终端/兼容等）：附带可原样粘贴的「## 豁免声明」表。
+      // 不传 waivers 的话 renderChecklist 不会输出豁免段，
+      // 模型很可能不写豁免声明 → 门禁把被过滤的维度判成漏测。
+      dimensionWaivers: dimensionGen.waivers || [],
+      dimensionChecklistText: renderChecklist(dimensionGen.checklist, { waivers: dimensionGen.waivers }),
       dimensionsResult: resultForOutput,
       ...resultForOutput
     };

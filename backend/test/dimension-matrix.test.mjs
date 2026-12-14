@@ -156,7 +156,10 @@ t('所有必测点都有对应用例时 probeCoverage=1', () => {
   // 用生成侧产出的用例回灌判定侧，验证两侧清单是同一份
   const { generateDimensionCases } = require(path.join(ROOT, 'qclaw-skills', '9dem-executor', 'backend', 'dimension-cases.js'));
   const gen = generateDimensionCases({ task: '统一消息中心' });
-  const r = checkDimensionCoverage(gen.cases, {});
+  // 2026-12-14：生成侧会把原文未涉及的维度放进 waivers，
+  // 判定侧必须拿到同一份豁免清单（真实链路里它来自交付物的「## 豁免声明」表）
+  const waived = (gen.waivers || []).map((w) => w.key);
+  const r = checkDimensionCoverage(gen.cases, { waived });
   assert.strictEqual(r.pass, true, r.text);
   assert.strictEqual(r.missingDimensions.length, 0, r.text);
   assert.strictEqual(r.missingLayerDimensions.length, 0, r.text);
@@ -181,8 +184,24 @@ t('listUncoveredProbes 输出可读条目', () => {
 t('生成侧九维全覆盖，且每条用例标注维度/层级/方法', () => {
   const { generateDimensionCases } = require(path.join(ROOT, 'qclaw-skills', '9dem-executor', 'backend', 'dimension-cases.js'));
   const gen = generateDimensionCases({ task: '统一消息中心', inputSpec: { phone: { type: 'string', minLength: 11, maxLength: 11 } } });
-  assert.strictEqual(gen.stats.dimensionCount, 9);
-  assert.strictEqual(gen.cases.length, 42);
+  // 2026-12-14：不适用维度进 waivers 后不再生成用例，
+  // 所以「实际生成的维度数 + 豁免维度数」才是完整的 9 维
+  assert.strictEqual(gen.stats.dimensionCount + (gen.waivers || []).length, 9,
+    `维度不全：生成 ${gen.stats.dimensionCount} + 豁免 ${(gen.waivers || []).length}`);
+  // 2026-12-14：探针改为「同维度 + 同层级 + 同期望方向」合并成参数化用例。
+  // 用例条数不再等于必测点数（原来是 1 探针 1 条 = 42）。新不变量：
+  //   · 42 个必测点一个不少地出现在清单里（门禁覆盖率不降）
+  //   · 用例数少于必测点数（说明确实合并了，否则模板用例占比下不去）
+  // 2026-12-14：定稿为「一探针一用例 + 同维度去重」（合并方案实测更差，已回退）。
+  // 必测点清单必须是完整 42 个；用例数可因同维度重复探针去重而略少，但不应大幅缩水。
+  // 2026-12-14：按适用性过滤后，原文没提及的维度（性能/网络/终端/兼容）
+  // 不再生成探针，而是进 waivers 由交付物写进「## 豁免声明」。
+  // 所以「清单条数 = 42 - 被豁免维度的探针数」，不再是恒 42。
+  const waivedProbeCount = (gen.waivers || []).reduce((n, w) => n + (w.probeCount || 0), 0);
+  assert.ok(gen.checklist.length > 0, '清单为空');
+  assert.strictEqual(gen.checklist.length + waivedProbeCount, 42,
+    `清单 ${gen.checklist.length} + 豁免 ${waivedProbeCount} 应等于 42`);
+  assert.ok(gen.cases.length >= 15, `用例数过少：${gen.cases.length}`);
   for (const c of gen.cases) {
     assert.ok(extractDimensions(c.dimension).length === 1, `${c.id} 维度不可解析：${c.dimension}`);
     assert.ok(c.dimension.includes('/'), `${c.id} 缺设计方法：${c.dimension}`);

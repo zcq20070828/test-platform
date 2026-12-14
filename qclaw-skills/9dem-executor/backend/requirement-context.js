@@ -581,6 +581,134 @@ function extractEndpointResponseFields(text) {
  * @param {string} text
  * @returns {{fields:string[], codes:string[], raw:string[]}}
  */
+/**
+ * 抽取需求条目，供九维必测点做「关联需求」回溯（2026-12-14）
+ *
+ * 为什么需要：必测点用例过去把「关联需求」写成「九维必测点 D1」或「未映射」，
+ * 实测 64/166 条（43%）无法回溯，审核判「跨环节承接整列断裂」。
+ * 但直接把探针硬映射到 FR 编号又会造假 —— 需求里根本没有这些编号。
+ *
+ * 所以分两种口径：
+ *   · 原文有显式编号（FR-/NFR-/API-）→ 用真编号；
+ *   · 原文只有「1. 2. 3.」这种编号列表 → 记为「需求第 N 条」，**不发明 FR 编号**
+ *     （编造的 FR 编号会被门禁判 orphanRequirement，历史踩过）。
+ * 一条都抽不到时返回空数组，调用方据此写「需求未定义该场景」。
+ *
+ * @param {string} text
+ * @returns {Array<{id:string, label:string, kind:'explicit'|'ordinal', text:string}>}
+ */
+function extractRequirementItems(text) {
+  const src = String(text || '');
+  const out = [];
+  const seen = new Set();
+
+  // ① 显式编号：表格行 `| FR-001 | 名称 |` 或列表 `FR-001 名称`
+  const explicitRe = /(?:^|\|)\s*((?:FR|NFR|API)-\d{1,4})\s*(?:\||[:：\s])\s*([^\n|]{2,120})/gi;
+  for (const m of src.matchAll(explicitRe)) {
+    const id = m[1].toUpperCase();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push({ id, label: id, kind: 'explicit', text: String(m[2] || '').trim() });
+  }
+
+  // ② 编号列表：`1. xxx` / `2、xxx`。只在没有显式编号时才用，
+  //    否则同一段需求会出现两套编号，映射结果不稳定。
+  if (!out.length) {
+    const ordinalRe = /^\s*(\d{1,2})\s*[.、)）]\s*([^\n]{6,200})$/gm;
+    for (const m of src.matchAll(ordinalRe)) {
+      const n = Number(m[1]);
+      if (!Number.isFinite(n) || n < 1 || n > 50) continue;
+      const label = `需求第 ${n} 条`;
+      if (seen.has(label)) continue;
+      seen.add(label);
+      out.push({ id: label, label, kind: 'ordinal', text: String(m[2] || '').trim() });
+    }
+  }
+
+  return out;
+}
+
+/**
+ * 必测点语义 → 需求里可能出现的概念词（2026-12-14）
+ *
+ * 为什么不能用字符重合：首版拿探针标题的二元组去 includes 需求条目，
+ * 「合法登录态下的主流程可用」和「未登录访问受限页」都含「登录」，
+ * 于是把主流程挂到了第 5 条（受限页）——词面相近、语义相反，属错误归因。
+ * 反过来换成严格阈值后，带 FR 编号的需求也一条都匹配不上。
+ *
+ * 所以按**测试意图**映射：探针讲了什么概念，就去需求里找承载该概念的那几条。
+ * 命中 2 个及以上概念词才算，且允许一条用例挂多条需求（登录成功确实同时对应
+ * 「正确凭据登录」和「返回 token」两条）。
+ */
+const PROBE_CONCEPTS = [
+  // generic=true：几乎所有用例都会提到登录。一旦命中更具体的概念
+  // （网络/终端/性能/兼容…），就不再采用它，否则「锁屏解锁后会话正确」
+  // 会被挂到「用户名密码登录」那条需求上（实测踩到）
+  { key: 'login', generic: true, probe: /登录|凭证|会话|token|登录态/i, req: ['登录', 'token', '凭据', '认证', '会话', '跳转首页'] },
+  { probe: /密码|锁定|错误次数/, req: ['密码', '锁定', '错误次数', '失败次数'] },
+  { probe: /越权|鉴权|权限|租户|角色/, req: ['权限', '越权', '鉴权', '403', '角色', '只能查看'] },
+  { probe: /状态迁移|状态流转|合法状态|非法状态/, req: ['状态', '流转', '迁移', '已支付', '待支付'] },
+  { probe: /取消|撤销|回滚|幂等|重复操作|重复提交/, req: ['取消', '撤销', '回滚', '幂等', '重复', '只生效一次'] },
+  { probe: /边界|长度|超长|过短|min|max/i, req: ['长度', '字符', '位', '范围', '最多', '上限', '下限', '不得超过'] },
+  { probe: /空值|必填|缺失|为空/, req: ['必填', '为空', '缺失', '非空', '不传'] },
+  { probe: /格式|类型|非法|不合法|合法值/, req: ['格式', '类型', '非法', '合法', '校验'] },
+  { probe: /性能|响应时间|并发|吞吐|大数据量|资源耗尽/, req: ['响应', '秒', '毫秒', '并发', 'TPS', '耗时', '超时'] },
+  { probe: /网络|断网|弱网|超时|重连|长连接/, req: ['网络', '断网', '超时', '重试', '重连', '长连接'] },
+  { probe: /兼容|浏览器|分辨率|终端|锁屏|切后台|多标签|刷新/, req: ['浏览器', '分辨率', '终端', '客户端', 'APP', 'H5', '多端'] },
+  { probe: /库存|订单|金额|优惠|商品|支付/, req: ['库存', '订单', '金额', '优惠', '商品', '支付', '回调', '签名'] },
+  { probe: /脱敏|敏感|隐私|明文/, req: ['脱敏', '敏感', '隐私', '明文', '掩码'] },
+  { probe: /注入|攻击|脚本|payload/i, req: ['注入', '攻击', '转义', '校验', '特殊字符'] },
+];
+
+/**
+ * 把一条必测点映射到相关的需求条目（2026-12-14）
+ *
+ * @param {{title?:string, action?:string, assertion?:string}} probe
+ * @param {Array} items - extractRequirementItems 的输出
+ * @param {Object} [options]
+ * @param {number} [options.maxLabels=3]
+ * @returns {{labels:string[], matched:boolean}}
+ */
+function mapProbeToRequirements(probe, items, options = {}) {
+  const list = Array.isArray(items) ? items : [];
+  const maxLabels = Number(options.maxLabels) > 0 ? Number(options.maxLabels) : 3;
+  if (!list.length) return { labels: [], matched: false };
+
+  const probeText = `${probe?.title || ''} ${probe?.action || ''} ${probe?.assertion || ''}`;
+  const hits = PROBE_CONCEPTS.filter((c) => c.probe.test(probeText));
+  // 专用概念优先（2026-12-14）：「登录」这种通用概念几乎每条用例都沾边，
+  // 一旦同时命中网络/终端/性能/兼容等专用概念，就丢掉通用概念，
+  // 否则「锁屏解锁后会话正确」会被挂到「用户名密码登录」那条需求上。
+  const specific = hits.filter((c) => !c.generic);
+  const chosen = specific.length ? specific : hits;
+  const concepts = new Set();
+  for (const c of chosen) for (const w of c.req) concepts.add(w);
+  if (!concepts.size) return { labels: [], matched: false };
+
+  const scored = [];
+  for (const item of list) {
+    const itemText = String(item.text || '');
+    let score = 0;
+    for (const w of concepts) if (itemText.includes(w)) score += 1;
+    // 需求条目自己提到的接口/字段名命中也算（端点级证据）
+    if (score > 0) scored.push({ item, score });
+  }
+  if (!scored.length) return { labels: [], matched: false };
+
+  scored.sort((a, b) => b.score - a.score);
+  const top = scored[0].score;
+  // 只取与最高分同档的条目，且至少命中 2 个概念词；
+  // 这样「登录」这种高频词单独出现不会把一堆无关条目挂上去
+  if (top < 2) return { labels: [], matched: false };
+  const labels = [];
+  for (const s of scored) {
+    if (s.score < top) break;
+    if (labels.length >= maxLabels) break;
+    if (!labels.includes(s.item.label)) labels.push(s.item.label);
+  }
+  return { labels, matched: labels.length > 0 };
+}
+
 function extractMissingInSource(text) {
   const src = String(text || '');
   const MARK = /未定义|未给出|未提供|待确认|待补充|待澄清|未明确|TBD|文档未给/;
@@ -788,6 +916,9 @@ function deriveRequirementContext(requirementText) {
     endpointResponseFields: extractEndpointResponseFields(text),
     // 原始需求里明确标注缺失的项：这些点上的假设/不断言不算编造
     missingInSource: extractMissingInSource(text),
+    // 需求条目（2026-12-14）：九维必测点的「关联需求」列从这里取真编号，
+    // 取不到就明说「需求未定义」，不再写「未映射」
+    requirementItems: extractRequirementItems(text),
     hasUI: detectHasUI(text),
     stateValues: extractStateValues(text),
     fieldConstraints: extractFieldConstraints(text),
@@ -821,6 +952,8 @@ module.exports = {
   extractEndpointCodes,
   extractEndpointResponseFields,
   extractMissingInSource,
+  extractRequirementItems,
+  mapProbeToRequirements,
   extractStateValues,
   extractFieldConstraints,
   extractSignCompositions,

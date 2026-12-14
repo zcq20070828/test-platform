@@ -74,11 +74,14 @@ t('从箭头链抽出场景（基本流 + 备选流 + 异常流）', () => {
   assert.ok(sc.some((x) => x.type === 'exception' || x.type === 'alternative'), '缺少备选/异常流');
 });
 
-t('正交因子从枚举字段推导，不足 2 个时用环境因子补齐', () => {
+t('正交因子只从真实枚举字段推导，不再硬造环境因子', () => {
   const f1 = D.deriveFactors({ a: { type: 'enum', values: ['x', 'y'] }, b: { type: 'boolean' } });
   assert.ok(Object.keys(f1).length >= 2, '枚举字段未推导为因子');
+  // 2026-12-14 改：空 spec 不再补 platform/network 默认值。
+  // 硬造环境因子会产出需求外的「⑨ 兼容性 / 正交试验」用例
+  // （实测登录需求 36 条，审核逐条判需求外 + 环境不可执行）。
   const f2 = D.deriveFactors({});
-  assert.ok(Object.keys(f2).length >= 2, '空 spec 未补齐环境因子');
+  assert.strictEqual(Object.keys(f2).length, 0, `空 spec 仍硬造了因子：${Object.keys(f2).join(',')}`);
 });
 
 // ---------------- Markdown 表格预处理 ----------------
