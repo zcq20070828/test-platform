@@ -111,6 +111,11 @@ function filterRealFields(spec) {
     // ④ 过长且含空格/标点的，是句子不是字段名
     if (k.length > 24 && /[\s、，,。；;]/.test(k)) { removed.push(key); continue; }
 
+    // ⑤ 文档名/项目名当字段名（2026-12-15）：实测 inputSpec 键是
+    // 「APP-我的界面云朵中心及任务活动需求」→ 前置生成 sample_APP
+    if (/需求|文档|方案|报告|规格|说明书|PRD|user_?story/i.test(k)) { removed.push(key); continue; }
+    if (k.length >= 14 && /[\u4e00-\u9fa5]/.test(k)) { removed.push(key); continue; }
+
     out[key] = val;
   }
   // 全被剔光时不要返回空 spec，让调用方走 designInput / 提示路径

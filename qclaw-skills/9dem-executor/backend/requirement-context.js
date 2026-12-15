@@ -608,7 +608,12 @@ function extractRequirementItems(text) {
     const id = m[1].toUpperCase();
     if (seen.has(id)) continue;
     seen.add(id);
-    out.push({ id, label: id, kind: 'explicit', text: String(m[2] || '').trim() });
+    // 整行文本一并保留（名称 + 描述 + 验收标准）：需求分析报告的表格里
+    // 名称只占 10 来字，探针概念词（如「对账」「越权」「脱敏」）多在描述/验收标准列，
+    // 只取名称会让 42 个必测点映射率只有 6/42（实测）；带上整行后 30/42
+    const line = src.split('\n').find((l) => l.includes(id) && /^\s*\|/.test(l)) || '';
+    const whole = line.replace(/^\s*\||\|\s*$/g, '').split('|').map((x) => x.trim()).filter(Boolean).join(' ');
+    out.push({ id, label: id, kind: 'explicit', text: (whole || String(m[2] || '')).trim() });
   }
 
   // ② 编号列表：`1. xxx` / `2、xxx`。只在没有显式编号时才用，
@@ -916,9 +921,16 @@ function deriveRequirementContext(requirementText) {
     endpointResponseFields: extractEndpointResponseFields(text),
     // 原始需求里明确标注缺失的项：这些点上的假设/不断言不算编造
     missingInSource: extractMissingInSource(text),
-    // 需求条目（2026-12-14）：九维必测点的「关联需求」列从这里取真编号，
-    // 取不到就明说「需求未定义」，不再写「未映射」
+    // 需求条目（2026-12-14）：九维必测点的「关联需求」列从这里取真编号。
+    // 2026-12-15 口径调整（用户要求）：
+    //   · 原始需求（无 FR/NFR/API 编号体系）→ 关联需求列**留空**，审核不审这一列；
+    //   · 测试需求/需求分析报告（有编号体系）→ 正常映射并审核。
     requirementItems: extractRequirementItems(text),
+    // 原文有没有可引用的需求编号体系（≥2 个显式 FR/NFR/API 编号，与门禁同口径）
+    hasIdSystem: (() => {
+      const ids = new Set([...text.matchAll(/\b((?:FR|NFR|API|REQ|UC)-\d{1,4})\b/gi)].map((m) => m[1].toUpperCase()));
+      return ids.size >= 2;
+    })(),
     hasUI: detectHasUI(text),
     stateValues: extractStateValues(text),
     fieldConstraints: extractFieldConstraints(text),

@@ -140,7 +140,11 @@ function assessDimensionApplicability(taskText, dimKey) {
         ? { applicable: true }
         : { applicable: false, reason: '原文未涉及终端形态或多标签/切后台等端侧行为' };
     case 'compatibility':
-      return has(/兼容|浏览器|分辨率|多端|适配|iOS|Android|Chrome|Safari|Firefox|Edge/i)
+      // 2026-12-14：旧判据是裸 `/兼容/`，被「分析范围：功能 / 接口 / 兼容性 / 安全 / 埋点」
+      // 这类套话误命中（实测 066d105a 13 条环境矩阵用例因此留下）。
+      // 必须「兼容/适配 + 环境对象」或直接出现多端/多浏览器/多机型短语才算要求。
+      // 与 lib/case-quality-gate.js 的 wantsEnvCompat 同口径（三处判定保持一致）。
+      return has(/(?:兼容|适配)[^。；;\n]{0,24}(?:浏览器|机型|分辨率|Android|iOS|Chrome|Safari|Firefox|Edge|设备|WebView|平台|客户端|终端)|多端|多浏览器|多机型|机型矩阵|多分辨率|分辨率适配|浏览器兼容|(?:Android|iOS)\s*[与和/、,]\s*(?:Android|iOS)/i)
         ? { applicable: true }
         : { applicable: false, reason: '原文未要求多端或多浏览器兼容' };
     // 用户/数据/流程/操作四维是任何功能需求都成立的，不豁免
@@ -191,7 +195,8 @@ function buildConcretePrecondition({ target, reqCtx, fields, spec, layer, dimLab
   if (fields && fields.length) {
     const f0 = fields[0];
     const v = sampleValue(f0, spec ? spec[f0] : null);
-    parts.push(`已准备 ${f0}=${v} 的可查测试数据（取值见「输入数据」列）`);
+    if (v) parts.push(`已准备 ${f0}=${v} 的可查测试数据（取值见「输入数据」列）`);
+    else parts.push(`测试数据按「输入数据」列准备（${f0} 取值见该列）`);
   } else {
     // 需求没给字段就别写「已就绪」——那是空话
     parts.push('测试数据需按「输入数据」列准备（需求未提供示例账号/字段）');
@@ -289,6 +294,11 @@ function inferFields(inputSpec) {
     if (/[（(]/u.test(s)) return false;
     if (/说明|分区|统计|口径|完整度|要素|矩阵|清单|备注/.test(s)) return false;
     if (s.length > 24 && /[\s、，,。；;]/.test(s)) return false;
+    // 2026-12-15：文档名/项目名被当成字段名（实测 a6f6012d 的 inputSpec 键是
+    // 「APP-我的界面云朵中心及任务活动需求」，于是前置生成
+    // 「已准备 APP-我的界面云朵中心及任务活动需求=sample_APP 的可查测试数据」）
+    if (/需求|文档|方案|报告|规格|说明书|PRD|user_?story/i.test(s)) return false;
+    if (s.length >= 14 && /[\u4e00-\u9fa5]/.test(s)) return false;
     return true;
   };
   return Object.keys(spec)
@@ -307,7 +317,14 @@ function sampleValue(name, spec) {
   if (/手机|phone|mobile/i.test(name)) return '13800138000';
   if (/邮箱|email|mail/i.test(name)) return 'tester@example.com';
   if (/密码|password|pwd/i.test(name)) return 'Abc12345';
-  return `sample_${String(name).replace(/[^\w]/g, '')}`;
+  if (/用户|账号|account|user/i.test(name)) return 'testuser01';
+  if (/任务|task/i.test(name)) return 'T20250813001';
+  if (/版本|version/i.test(name)) return '13.4.3';
+  if (/端|platform|client/i.test(name)) return 'APP';
+  // 2026-12-15：以前兜底返回 `sample_${name}`，被审核判「占位值、无法照做」
+  // （实测 a6f6012d 9 条 UD/DD/PD 用例前置写「…=sample_APP」）。
+  // 拿不到语义值就返回空串，调用方降级成「按输入数据列准备」，不编造。
+  return '';
 }
 
 /** 数据类维度才把真实字段值写进「输入数据」；其余维度由步骤承载构造条件 */
@@ -927,7 +944,10 @@ function generateDimensionCases(params = {}) {
   // 数据/安全维把输入落到真实字段上；其余维度不给「输入数据」，
   // 由执行步骤描述构造条件——否则会出现「输入=按探针要求构造」这种占位描述被门禁判为不合格。
   const fieldInput = fields.length
-    ? fields.map((f) => `${f}=${sampleValue(f, spec[f])}`).join(', ')
+    ? fields.map((f) => {
+      const v = sampleValue(f, spec[f]);
+      return v ? `${f}=${v}` : '';
+    }).filter(Boolean).join(', ')
     : '';
 
   /**
@@ -1058,18 +1078,24 @@ function generateDimensionCases(params = {}) {
 
       const expected = deambiguateAssertion(adaptAssertion(pAssertion, reqCtx), dir, reqCtx);
 
-      // 关联需求：映射真实编号/条目；映射不上就按维度性质明说
-      const reqMap = mapProbeToRequirements(p, reqCtx.requirementItems || []);
-      const ordered = (reqCtx.requirementItems || [])
-        .map((it) => it.label)
-        .filter((lb) => reqMap.labels.includes(lb))
-        .slice(0, 4);
-      const GENERIC_DIMS = new Set(['performance', 'network', 'terminal', 'compatibility']);
-      const trace = ordered.length
-        ? ordered.join('、')
-        : (GENERIC_DIMS.has(dim.key)
-          ? '通用质量项（原文未单列，建议补充）'
-          : '需求未定义该场景（建议需求方补充）');
+      /**
+       * 关联需求（2026-12-15 口径调整，用户要求）
+       *
+       *   · 原始需求（无 FR/NFR/API 编号体系）→ 这一列**留空**。
+       *     原文根本没有编号可引用，写「需求未定义」「通用质量项」都是噪音，
+       *     审核也知道这个路径不审关联需求。
+       *   · 测试需求 / 需求分析报告（有编号体系）→ 正常映射到真实编号。
+       */
+      const hasIdSystem = !!reqCtx.hasIdSystem;
+      let trace = '';
+      if (hasIdSystem) {
+        const reqMap = mapProbeToRequirements(p, reqCtx.requirementItems || []);
+        const ordered = (reqCtx.requirementItems || [])
+          .map((it) => it.label)
+          .filter((lb) => reqMap.labels.includes(lb))
+          .slice(0, 4);
+        trace = ordered.join('、');
+      }
 
       const labelBare = dim.label.replace(/^[①②③④⑤⑥⑦⑧⑨]\s*/, '');
       cases.push({
