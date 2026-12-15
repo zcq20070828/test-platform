@@ -218,6 +218,9 @@ function isRealFieldName(key) {
   if (/[（(]/u.test(k)) return false;                                   // 说明文字
   if (/说明|分区|统计|口径|完整度|要素|矩阵|清单|备注/.test(k)) return false;
   if (k.length > 24 && /[\s、，,。；;]/.test(k)) return false;
+  // 2026-12-15：文档名/项目名不是字段名（实测 inputSpec 键是项目需求全名）
+  if (/需求|文档|方案|报告|规格|说明书|PRD|user_?story/i.test(k)) return false;
+  if (k.length >= 14 && /[\u4e00-\u9fa5]/.test(k)) return false;
   return true;
 }
 
@@ -978,7 +981,9 @@ function genOrthogonal(input) {
   const ENV_FACTOR_RE = /平台|系统|浏览器|设备|终端|版本|分辨率|机型|网络|platform|browser|device|os|network|version|resolution/i;
   const allEnv = names.every((n) => ENV_FACTOR_RE.test(n));
   const reqText = String((input && (input.requirementText || input.task)) || '');
-  const wantsMultiEnv = /兼容|多端|多浏览器|多机型|分辨率|适配|Android|iOS|Chrome|Safari|Firefox|Edge|机型矩阵/i.test(reqText);
+  // 2026-12-14：同 lib/case-quality-gate.js wantsEnvCompat 口径——
+  // 裸 `/兼容/` 会被「分析范围：功能 / 接口 / 兼容性 / 安全 / 埋点」这类套话误命中
+  const wantsMultiEnv = /(?:兼容|适配)[^。；;\n]{0,24}(?:浏览器|机型|分辨率|Android|iOS|Chrome|Safari|Firefox|Edge|设备|WebView|平台|客户端|终端)|多端|多浏览器|多机型|机型矩阵|多分辨率|分辨率适配|浏览器兼容|(?:Android|iOS)\s*[与和/、,]\s*(?:Android|iOS)/i.test(reqText);
   if (allEnv && !wantsMultiEnv) {
     return {
       cases: [],

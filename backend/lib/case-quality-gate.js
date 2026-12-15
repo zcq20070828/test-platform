@@ -4708,13 +4708,166 @@ export function applyGenericAccountRepair(text) {
  * @param {string} requirementText - 原始需求
  * @returns {{text:string, removed:number, waived:boolean, applied:number}}
  */
+/**
+ * 原文是否明确要求「多端 / 多浏览器 / 多分辨率」这类**环境兼容**（2026-12-14 修）
+ *
+ * 旧判据是裸 `/兼容/`——实测被套话误命中：
+ *   「分析范围：功能 / 接口 / 兼容性 / 安全 / 埋点」
+ *   「NFR-002 | 兼容性 | 版本差异化展示…」
+ * 于是 `applyCompatCaseRepair` 以为「需求要兼容」，把整批浏览器/分辨率环境用例
+ * 一条都不删（066d105a 13 条环境矩阵就是这样留下来的）。
+ *
+ * 现在要求「兼容/适配」后面必须跟**环境对象**（浏览器/机型/分辨率/Android/iOS…），
+ * 或直接出现「多端/多浏览器/多机型/浏览器兼容」这类短语。
+ */
+export function wantsEnvCompat(requirementText) {
+  const t = String(requirementText || '');
+  return /(?:兼容|适配)[^。；;\n]{0,24}(?:浏览器|机型|分辨率|Android|iOS|Chrome|Safari|Firefox|Edge|设备|WebView|平台|客户端|终端)|多端|多浏览器|多机型|机型矩阵|多分辨率|分辨率适配|浏览器兼容|(?:Android|iOS)\s*[与和/、,]\s*(?:Android|iOS)/i.test(t);
+}
+
+/**
+ * 原文是否要求「版本兼容 / 版本差异」（2026-12-14）
+ *
+ * 与「环境兼容」分开判：066d105a 的 NFR-002「版本差异化展示（APP13.4.2/13.4.3）」
+ * 是真实的兼容需求 —— 对应的「多版本客户端差异化展示」「版本号枚举」用例应保留；
+ * 而它没有要求多浏览器 / 多分辨率，那些环境矩阵用例属于需求外。
+ */
+export function wantsVersionCompat(requirementText) {
+  const t = String(requirementText || '');
+  return /版本差异|多版本|版本兼容|低版本兼容|版本号(?:入参|枚举)?[^。；;\n]{0,12}(?:枚举|边界|校验)|APP\s*\d+\.\d+(?:\.\d+)?/i.test(t);
+}
+
+/**
+ * 清理被删用例的悬空引用（2026-12-15）
+ *
+ * 兼容性用例被确定性删掉之后，交付物前半部（模型写的）还在引用它们：
+ *   覆盖分析表 `TC-070、TC-071`、维度覆盖矩阵「⑨ 兼容性 | … TC-070」、
+ *   设计方法矩阵「正交试验法 | 3 | TC-070、TC-071、TC-073」、用例统计里的计数。
+ * 实测 a6f6012d 因此被判「覆盖分析引用了不存在的用例：TC-070,TC-071,TC-072」，
+ * 审核也点「豁免声明称兼容性已移除，矩阵仍声称覆盖 5 条」。
+ *
+ * 做法：把所有 `TC-xxx` 引用里属于 removedIds 的拿掉；括号/逗号/顿号清理干净。
+ * 拿掉后某格只剩「已覆盖」没编号的，改成「部分覆盖（兼容性用例已移除）」。
+ * 只做文本层清理，**不动**用例清单本身。
+ *
+ * @param {string} text
+ * @param {string[]} removedIds
+ * @returns {string}
+ */
+/**
+ * 去掉预期结果里的「状态码区间多选」（2026-12-15）
+ *
+ * 门禁把「4xx 或 2xx」判为二义（inspectAssertionAmbiguity：状态码区间多选）。
+ * 实测 066d105a 的 DC-006/DC-008 两条就是这种写法，导致可用率掉 2 条、
+ * 三审每轮都点名。这是纯机械表达：同一句里既有 4xx 又有 2xx 的期望。
+ *
+ * 处理口径（按层级定方向）：
+ *   · 异常层（预期被拒）→ 去掉成功分支，保留 4xx 判据；
+ *   · 其他层 → 去掉失败分支。
+ * 另外把「4xx 状态码或业务错误码」收敛成「4xx 状态码」。
+ * 只有改完能通过 inspectAssertion 才采纳（不改坏原本就对的句子）。
+ *
+ * @param {string} text - 交付物正文
+ * @returns {{text:string, applied:number}}
+ */
+export function applyAmbiguousRangeRepair(text) {
+  const src = String(text || '');
+  const lines = src.split('\n');
+  const headerIdx = lines.findIndex((l) => /^\|\s*用例编号\s*\|/.test(l));
+  if (headerIdx < 0) return { text: src, applied: 0 };
+  const headerCells = lines[headerIdx].split('|').map((c) => c.trim());
+  const expCol = headerCells.findIndex((c) => /^预期结果/.test(c));
+  const layerCol = headerCells.findIndex((c) => /^层级/.test(c));
+  if (expCol < 1) return { text: src, applied: 0 };
+
+  let applied = 0;
+  for (let i = headerIdx + 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!/^\|\s*[A-Za-z][\w-]*-\d+\s*\|/.test(line)) continue;
+    const cells = line.split('|').map((c) => c.trim());
+    const exp = cells[expCol] || '';
+    // 只在同时出现 2xx 与 4xx 时处理（其他区间多选不归这里）
+    if (!/\b4xx\b/.test(exp) || !/\b2xx\b/.test(exp)) continue;
+    const layer = layerCol >= 0 ? String(cells[layerCol] || '') : '';
+    const rejectSide = /异常/.test(layer);
+    let fixed = exp;
+    // ① 「4xx 状态码或业务错误码」→ 「4xx 状态码」
+    fixed = fixed.replace(/([1-5]xx\s*状态码)\s*或\s*(?:业务)?(?:错误码|失败码)/g, '$1');
+    // ② 括号里的「（或…）」备选分支去掉
+    fixed = fixed.replace(/[（(]\s*或[^）)]*[）)]/g, '');
+    if (rejectSide) {
+      // ③ 异常层：去掉「，或返回 2xx …」这一路成功分支（到分号/句号为止）
+      fixed = fixed.replace(/[，,；;]?\s*或\s*(?:按[^，。；;]*)?返回?\s*2xx[^；;。]*/g, '');
+    } else {
+      // 正常/边界层：去掉 4xx 那一路，保留 2xx
+      fixed = fixed.replace(/\b4xx\b[^。；;，,]*?[，,]?\s*或\s*/g, '');
+    }
+    // ④ 残留 2xx → 中性「成功状态」（不再与 4xx 并列成多选）
+    fixed = fixed.replace(/[（(]\s*返回?\s*2xx\s*[）)]/g, '（成功）');
+    fixed = fixed.replace(/\b返回\s*2xx\b/g, '返回成功状态');
+    fixed = fixed.replace(/\b2xx\b/g, '成功状态');
+    if (fixed === exp) continue;
+    // 只在改完确实可判定时采纳
+    const beforeV = inspectAssertion(exp, {}).verifiable;
+    const afterV = inspectAssertion(fixed, {}).verifiable;
+    if (!beforeV && afterV) {
+      cells[expCol] = fixed.replace(/\|/g, '\\|');
+      lines[i] = `| ${cells.join(' | ')} |`;
+      applied += 1;
+    }
+  }
+  return { text: lines.join('\n'), applied };
+}
+
+export function dropDanglingCaseRefs(text, removedIds) {
+  const ids = new Set((Array.isArray(removedIds) ? removedIds : []).map((x) => String(x || '').trim().toUpperCase()).filter(Boolean));
+  if (!ids.size) return String(text || '');
+  const isRemoved = (tok) => ids.has(String(tok || '').trim().toUpperCase());
+  const out = [];
+  for (const line of String(text || '').split('\n')) {
+    // 只处理「引用已删编号」的行。
+    // 跳过**用例行本身**（首列是 TC-/DC-/UD- 等编号），它们的正文不动；
+    // 注意不能用宽泛的 `[A-Za-z]*-\d+` —— 覆盖分析的行首是 FR-015，
+    // 会被当成「用例行」跳过，导致覆盖表里的悬空引用清不掉（实测踩到）。
+    if (!/TC-[A-Za-z0-9]+/.test(line)
+        || /^\|\s*(?:TC|DC|UD|DD|PD|OD|SD|PF|NW|TM|CP|IT)-[A-Za-z0-9]+\s*\|/.test(line)) {
+      out.push(line);
+      continue;
+    }
+    // 逐个把被删编号从列表里剔除：`TC-001、TC-070、TC-002` → `TC-001、TC-002`
+    let l = line;
+    let touched = false;
+    l = l.replace(/TC-[A-Za-z0-9]+/g, (m) => {
+      if (!isRemoved(m)) return m;
+      touched = true;
+      return '';
+    });
+    if (!touched) { out.push(line); continue; }
+    // 清掉留下的空分隔符与括号
+    l = l.replace(/[、,，]\s*(?=[、,，])/g, '')
+      .replace(/[、,，]\s*(?=\|)/g, ' ')
+      .replace(/(\|\s*)[、,，]+\s*/g, '$1')
+      .replace(/[、,，]\s*\|/g, ' |')
+      .replace(/（\s*[、,，\s]*）/g, '')
+      .replace(/（\s*[、,，\s]*/g, '（')
+      .replace(/\s{2,}/g, ' ')
+      .replace(/\|\s*\|/g, '| |');
+    // 「已覆盖」+ 只剩空编号 → 改成部分覆盖说明
+    if (/\|\s*(?:已覆盖|覆盖)\s*\|\s*$/.test(l) && /\|\s*\|\s*已?覆盖/.test(l)) {
+      l = l.replace(/\|\s*(已覆盖|覆盖)\s*\|\s*$/, '| 部分覆盖（相关用例已移除） |');
+    }
+    out.push(l);
+  }
+  return out.join('\n');
+}
+
 export function applyCompatCaseRepair(text, requirementText) {
   const src = String(text || '');
   const req = String(requirementText || '');
-  const WANTS_COMPAT = /兼容|多端|多浏览器|多机型|机型矩阵|分辨率|适配|Android|iOS|Chrome|Safari|Firefox|Edge|客户端平台/i;
-  if (!req.trim() || WANTS_COMPAT.test(req)) {
+  if (!req.trim() || wantsEnvCompat(req)) {
     return { text: src, removed: 0, waived: false, applied: 0 };
   }
+  const versionWanted = wantsVersionCompat(req);
 
   const lines = src.split('\n');
   // 按表头定位「维度」列的下标（不同交付物列序可能不同）
@@ -4724,20 +4877,52 @@ export function applyCompatCaseRepair(text, requirementText) {
   const dimCol = headerCells.findIndex((c) => /^维度/.test(c));
   if (dimCol < 1) return { text: src, removed: 0, waived: false, applied: 0 };
 
+  /**
+   * 「环境矩阵」的强特征（2026-12-15 收紧）
+   *
+   * 原来把裸「设备」「机型」也算环境类，结果 NFR-002 的版本差异用例
+   * （「分别在 3 台设备安装 APP13.4.1/13.4.2/13.4.3」）被当成环境矩阵删掉 ——
+   * 它是原文明确要求的版本兼容，删了之后兼容性维只剩异常层、dimensionPass 不过。
+   * 「设备」只在版本场景里出现时不算环境矩阵；浏览器/分辨率/WebView/端类型才是。
+   */
+  const ENV_TYPE = /浏览器|分辨率|WebView|Windows|macOS|PC ?端|Chrome|Safari|Edge|Firefox|多标签|长连接|平板|缩放|Android|iOS/i;
+  // 是否讲的是「版本差异」（版本号 / 多版本 / 13.4.2 …）
+  const VER_TYPE = /版本号|版本差异|多版本|客户端版本|低版本|\d+\.\d+\.\d+/;
+
   const rowRe = /^\|\s*[A-Za-z][\w-]*-\d+\s*\|/;
   const kept = [];
   let removed = 0;
+  let keptCompat = 0;
+  let removedIds = [];
   for (const line of lines) {
     if (rowRe.test(line)) {
       const cells = line.split('|').map((c) => c.trim());
       const dim = cells[dimCol] || '';
-      if (/⑨\s*兼容性|兼容性\s*\/\s*正交/.test(dim)) { removed += 1; continue; }
+      if (/⑨\s*兼容性|兼容性\s*\/\s*正交/.test(dim)) {
+        const blob = cells.join(' ');
+        // 原文要版本兼容、这条讲的是版本差异（且不是环境矩阵）→ 保留
+        if (versionWanted && VER_TYPE.test(blob) && !ENV_TYPE.test(blob)) {
+          keptCompat += 1;
+          kept.push(line);
+          continue;
+        }
+        removed += 1;
+        removedIds.push(String(cells[1] || '').trim());
+        continue;
+      }
     }
     kept.push(line);
   }
   if (!removed) return { text: src, removed: 0, waived: false, applied: 0 };
+  // 还有版本兼容类代码活着 → 维度仍然适用，不能登记「维度不适用」的豁免
+  const addWaiver = keptCompat === 0;
 
-  // 在「## 豁免声明」表里登记 ⑨ 兼容性（没有该节就新建）
+  // 在「## 豁免声明」表里登记 ⑨ 兼容性（仅当没有任何版本兼容用例存活时）
+  if (!addWaiver) {
+    return {
+      text: dropDanglingCaseRefs(kept.join('\n'), removedIds), removed, waived: false, applied: 1, removedIds, keptCompat,
+    };
+  }
   const WAIVER_ROW = '| ⑨ 兼容性 | 原文未要求多端/多浏览器兼容，兼容性用例属需求外内容，已移除 | 本轮不做该维度验证；建议需求方补充兼容范围后追加 |';
   const WAIVER_HEAD = ['## 豁免声明', '| 维度 | 不适用原因 | 风险影响 |', '| --- | --- | --- |'];
   const out = kept.join('\n');
@@ -4765,7 +4950,7 @@ export function applyCompatCaseRepair(text, requirementText) {
   } else {
     finalText = `${out.replace(/\s+$/, '')}\n\n${[...WAIVER_HEAD, WAIVER_ROW].join('\n')}\n`;
   }
-  return { text: finalText, removed, waived: true, applied: 1 };
+  return { text: dropDanglingCaseRefs(finalText, removedIds), removed, waived: true, applied: 1, removedIds, keptCompat };
 }
 
 export function applyTemplateResidueRepair(text, reqContext = {}) {

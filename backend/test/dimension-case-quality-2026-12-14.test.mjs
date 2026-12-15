@@ -15,6 +15,7 @@
  *   · 前置给可核对状态、关联需求映射真实编号、断言去二义
  */
 import assert from 'node:assert';
+import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -120,34 +121,26 @@ t('需求有显式编号时关联需求用真编号', () => {
     '仍有「九维必测点 X」当关联需求');
 });
 
-t('只有编号列表时用「需求第 N 条」，不发明 FR 编号', () => {
+t('原始需求（无编号体系）：关联需求列留空，不自造编号（2026-12-15 口径）', () => {
   const r = generateDimensionCases({ task: REQ_LOGIN });
   assert.strictEqual(r.cases.filter((c) => /\bFR-\d+/.test(c.trace)).length, 0,
     '原文无 FR 编号却凭空造了');
-  assert.ok(r.cases.some((c) => /需求第 \d+ 条/.test(c.trace)), '编号列表没被识别');
+  assert.ok(r.cases.every((c) => !c.trace),
+    `原始需求路径应留空，实际有 ${r.cases.filter((c) => c.trace).length} 条非空`);
 });
 
-t('通用四维兜底写「通用质量项」，业务维度写「需求未定义」', () => {
-  // 用明确提到长连接/性能的需求：这些维度不会被豁免，才能验证兜底文案
-  const req = '需求：消息推送\n1. 通过长连接接收实时消息；\n2. 接口响应时间 P95 ≤ 500ms。';
-  const r = generateDimensionCases({ task: req });
-  const generic = r.cases.filter((c) => /^(性能|网络环境|终端环境|兼容性)-/.test(c.name));
-  assert.ok(generic.length >= 1, '没有通用维度用例');
-  for (const c of generic) {
-    assert.ok(/通用质量项/.test(c.trace), `${c.id} 通用维度却写「需求未定义」：${c.trace}`);
-  }
-  const r2 = generateDimensionCases({ task: REQ_LOGIN });
-  const biz = r2.cases.filter((c) => /^(用户|流程|操作)-/.test(c.name) && !/需求第|FR-|API-/.test(c.trace));
-  for (const c of biz) {
-    assert.ok(/需求未定义该场景/.test(c.trace), `${c.id} 业务维度兜底文案不对：${c.trace}`);
-  }
-});
-
-t('不再出现「未映射」这种占位写法', () => {
+t('原始需求不再写「未映射」「需求未定义」「通用质量项」占位文案', () => {
   const r = generateDimensionCases({ task: REQ_LOGIN });
   for (const c of r.cases) {
-    assert.ok(!/未映射/.test(c.trace), `${c.id} 仍写「未映射」`);
+    assert.ok(!/未映射|需求未定义该场景|通用质量项/.test(c.trace),
+      `${c.id} 仍写占位文案：${c.trace}`);
   }
+});
+
+t('测试需求（有编号体系）：正常映射到真实编号', () => {
+  const r = generateDimensionCases({ task: REQ_WITH_IDS });
+  assert.ok(r.cases.some((c) => /FR-001|API-001|FR-002/.test(c.trace)), '有编号却没映射上');
+  assert.ok(r.cases.filter((c) => c.trace).length >= 1);
 });
 
 // ---------------------------------------------------------------- 断言
@@ -316,6 +309,91 @@ t('已有「## 豁免声明」时把兼容性追加进表，不丢原表内容',
   const r = gate.applyCompatCaseRepair(md, '需求：用户登录功能');
   assert.ok(/⑦ 网络环境/.test(r.text), '原豁免行被删');
   assert.ok(/⑨ 兼容性/.test(r.text), '兼容性没追加');
+});
+
+// ---------------------------------------------------------------- 2026-12-15 收尾
+t('兼容性判定收紧：套话「分析范围：…兼容性…」不算要求多端兼容', () => {
+  const gate = require(path.join(ROOT, 'backend', 'lib', 'case-quality-gate.js'));
+  assert.strictEqual(gate.wantsEnvCompat('分析范围：功能 / 接口 / 兼容性 / 安全 / 埋点'), false,
+    '套话被误判成要求兼容');
+  assert.strictEqual(gate.wantsEnvCompat('NFR-002 | 兼容性 | 版本差异化展示'), false,
+    '版本兼容不该触发环境兼容');
+  assert.strictEqual(gate.wantsEnvCompat('需兼容 Chrome 与 Safari'), true);
+  assert.strictEqual(gate.wantsEnvCompat('需兼容 Android 与 iOS 两类平台'), true);
+});
+
+t('原文要求版本兼容时：保留版本差异用例，删环境矩阵用例', () => {
+  const gate = require(path.join(ROOT, 'backend', 'lib', 'case-quality-gate.js'));
+  const req = '需求：我的界面\n- 版本号：APP13.4.2、APP13.4.3\n- NFR-002 | 兼容性 | 版本差异化展示\n分析范围：功能 / 接口 / 兼容性 / 安全';
+  const md = [
+    '| 用例编号 | 所属模块 | 用例名称 | 维度 | 层级 | 前置条件 | 输入数据 | 执行步骤 | 预期结果 | 优先级 | 关联需求 |',
+    '|---|---|---|---|---|---|---|---|---|---|---|',
+    '| TC-001 | 我的 | 正常展示 | ③ 流程 / 场景法 | 正常 | x | x | y | 返回 200 | 高 | FR-001 |',
+    '| TC-082 | 我的 | 浏览器下领奖H5渲染一致 | ⑨ 兼容性 / 正交试验法 | 边界 | x | 浏览器=Chrome/Safari | y | 一致 | 中 |  |',
+    '| TC-086 | 我的 | 多版本客户端差异化展示 | ⑨ 兼容性 / 正交试验法 | 边界 | x | 版本号=13.4.1/13.4.2/13.4.3 | y | 差异化展示 | 高 | NFR-002 |',
+  ].join('\n');
+  const r = gate.applyCompatCaseRepair(md, req);
+  assert.ok(/TC-082/.test(r.removedIds), '环境矩阵用例应被移除');
+  assert.ok(/TC-086/.test(r.text), '版本差异用例被误删');
+  assert.strictEqual(r.waived, false, '还有版本兼容用例，不应登记维度豁免');
+});
+
+t('删掉兼容性用例后，覆盖分析里的悬空引用一并清理', () => {
+  const gate = require(path.join(ROOT, 'backend', 'lib', 'case-quality-gate.js'));
+  const req = '需求：用户登录功能\n1. 用户名密码登录。';
+  const md = [
+    '| 用例编号 | 所属模块 | 用例名称 | 维度 | 层级 | 前置条件 | 输入数据 | 执行步骤 | 预期结果 | 优先级 | 关联需求 |',
+    '|---|---|---|---|---|---|---|---|---|---|---|',
+    '| TC-001 | 登录 | 正确凭据登录 | ③ 流程 / 场景法 | 正常 | x | x | y | 返回 200 | 高 |  |',
+    '| TC-106 | 登录 | 登录-兼容性 | ⑨ 兼容性 / 正交试验 | 边界 | x | 浏览器=Chrome | y | 返回 200 | 中 |  |',
+    '',
+    '### 覆盖分析',
+    '| 需求编号 | 覆盖用例数 | 覆盖状态 |',
+    '|---|---|---|',
+    '| 需求第1条 | TC-001、TC-106 | 已覆盖 |',
+  ].join('\n');
+  const r = gate.applyCompatCaseRepair(md, req);
+  assert.ok(!/TC-106/.test(r.text), '悬空引用没清掉');
+  assert.ok(/TC-001\s*\|\s*已覆盖/.test(r.text), '有效引用被误删');
+  assert.strictEqual(gate.checkCoverageTableIntegrity(r.text, req).overLimit, false,
+    '清理后覆盖表仍判不可信');
+});
+
+t('预期「4xx 或 2xx」区间多选被确定性收敛（异常层保留 4xx）', () => {
+  const gate = require(path.join(ROOT, 'backend', 'lib', 'case-quality-gate.js'));
+  const md = [
+    '| 用例编号 | 所属模块 | 用例名称 | 维度 | 层级 | 前置条件 | 输入数据 | 执行步骤 | 预期结果 | 优先级 | 关联需求 |',
+    '|---|---|---|---|---|---|---|---|---|---|---|',
+    '| DC-006 | 全模块 | 错误推测-全角 | ② 数据 / 错误推测法 | 异常 | x | userId="测试" | y | 返回 4xx 状态码且响应体含错误描述，或返回 2xx 且 userId 一致；不返回 5xx | 中 |  |',
+  ].join('\n');
+  const r = gate.applyAmbiguousRangeRepair(md);
+  assert.strictEqual(r.applied, 1);
+  assert.ok(!/或返回\s*2xx/.test(r.text), '成功分支没去掉');
+  const after = gate.checkDeliverable(r.text, { minUsabilityRate: 0.85, requireDimension: false });
+  assert.strictEqual(after.usable, after.total, `仍不可用：${JSON.stringify((after.cases || []).filter((x) => !x.usable).map((x) => x.reasons))}`);
+});
+
+t('sample_ 占位被消除：项目名不再当字段，sampleValue 拿不到语义值返回空', () => {
+  const mod = require(path.join(SKILL, 'dimension-cases.js'));
+  // 用「项目名当 inputSpec 键」的场景
+  const r = mod.generateDimensionCases({
+    task: '需求：签到功能\n1. 用户每日签到',
+    inputSpec: { 'APP-我的界面云朵中心及任务活动需求': { type: 'string' } },
+  });
+  for (const c of r.cases) {
+    assert.ok(!/sample_APP|APP-我的界面云朵中心及任务活动需求=/.test(c.precondition), `${c.id} 仍有 sample_ 占位：${c.precondition}`);
+  }
+});
+
+t('DC 前置兜底从正文抽接口/手机号，不再写「存在已登录的有效会话」', () => {
+  const src = fs.readFileSync(path.join(ROOT, 'backend', 'server.js'), 'utf8');
+  const idx = src.indexOf('const derivePrecondition = () => {');
+  assert.ok(idx > 0, '找不到 derivePrecondition');
+  const block = src.slice(idx, idx + 3200);
+  assert.ok(!/'存在已登录的有效会话；已准备本例所需的测试数据与可访问的被测页面\/接口'/.test(block),
+    '仍保留旧空话兜底');
+  assert.ok(/接口 \$\{apiRef\} 已部署且可访问/.test(block), '没从正文抽接口编号');
+  assert.ok(/手机号=\$\{phoneRef\}/.test(block), '没从正文抽手机号');
 });
 
 console.log(`\n结果：${pass} 通过 / ${fail} 失败`);
