@@ -203,8 +203,13 @@ export const useMainStore = defineStore('main', () => {
     return avgMin < 1 ? '<1分钟' : `${avgMin}分钟`
   })
 
-  // 当前会话 id：用于判断「完成的任务是不是本会话产出的」，
+  // 当前会话 id（按智能体分开记录）：用于判断「完成的任务是不是本智能体本会话产出的」，
   // 会话内各环节由不同智能体执行，不能只按智能体判断要不要渲染交付物。
+  //
+  // 必须按智能体分开（2026-12-16 修）：原先是单个全局 activeSessionId，切到别的
+  // 智能体后它仍指向上一个智能体刚创建的会话，loadRecentTaskResults 的「会话优先」
+  // 过滤把上一个智能体的任务/交付物恢复进了新智能体的面板 —— 用户截图里下拉框
+  // 选的是「需求分析」，输出区却是「测试用例生成」的 md/docx/xlsx。
   //
   // 必须持久化：这个值原来只活在内存里，刷新页面即丢失。而需求分析 + 三审 + 修复
   // 实测 8~20 分钟，用户十有八九会在中途刷新或换设备，刷新后会话归属就断了，
@@ -214,17 +219,38 @@ export const useMainStore = defineStore('main', () => {
   // 声明位置必须在 resetUserState 之前：登出清理要调 setActiveSessionId，
   // 而 const/ref 不参与函数提升，放后面会触发 TDZ（2026-11-26 那次 TDZ
   // 让每次 invoke 都抛错、600s 超时，全部任务连败，教训见 tdz-broke-all-tasks）。
-  const ACTIVE_SESSION_KEY = 'activeSessionId'
-  const activeSessionId = ref<string>(
-    (typeof localStorage !== 'undefined' && localStorage.getItem(ACTIVE_SESSION_KEY)) || ''
-  )
-  function setActiveSessionId(sid: string | null | undefined) {
-    const v = sid ? String(sid) : ''
-    activeSessionId.value = v
+  const ACTIVE_SESSION_KEY = 'activeSessionIdByAgent'
+  function loadActiveSessions(): Record<string, string> {
     try {
-      if (v) localStorage.setItem(ACTIVE_SESSION_KEY, v)
+      const raw = localStorage.getItem(ACTIVE_SESSION_KEY)
+      if (!raw) return {}
+      const parsed = JSON.parse(raw)
+      return parsed && typeof parsed === 'object' ? parsed : {}
+    } catch { return {} }
+  }
+  const activeSessionsByAgent = ref<Record<string, string>>(loadActiveSessions())
+  function setActiveSessionId(sid: string | null | undefined, agentId?: string | null) {
+    const v = sid ? String(sid) : ''
+    if (!v && !agentId) {
+      // 不带智能体传空 = 清空全部（登出清理用）
+      activeSessionsByAgent.value = {}
+      try { localStorage.removeItem(ACTIVE_SESSION_KEY) } catch { /* 隐私模式写入失败不影响内存态 */ }
+      return
+    }
+    const key = String(agentId || currentAgent.value?.id || '')
+    if (!key) return
+    const next = { ...activeSessionsByAgent.value }
+    if (v) next[key] = v
+    else delete next[key]
+    activeSessionsByAgent.value = next
+    try {
+      if (Object.keys(next).length) localStorage.setItem(ACTIVE_SESSION_KEY, JSON.stringify(next))
       else localStorage.removeItem(ACTIVE_SESSION_KEY)
     } catch { /* 隐私模式写入失败不影响内存态 */ }
+  }
+  function getActiveSessionId(agentId?: string | null): string {
+    const key = String(agentId || currentAgent.value?.id || '')
+    return key ? (activeSessionsByAgent.value[key] || '') : ''
   }
 
   // 🔒 用户隔离：完整清理所有用户级状态（切换/退出登录时调用）
@@ -245,7 +271,7 @@ export const useMainStore = defineStore('main', () => {
       workflowMessages.value = []
       localStorage.removeItem(WF_STORAGE_KEY)
     } catch { /* store 尚未初始化时忽略 */ }
-    // 🔒 同理：activeSessionId 现在也持久化了，不清掉的话 B 登录后会拿着 A 的
+    // 🔒 同理：会话映射（activeSessionIdByAgent）现在也持久化了，不清掉的话 B 登录后会拿着 A 的
     // 会话 id 去恢复历史（loadRecentTaskResults 会话优先），等于把 A 的交付物
     // 恢复进 B 的面板。会话归属是同用户隔离的一部分，必须一起清。
     try {
@@ -254,7 +280,7 @@ export const useMainStore = defineStore('main', () => {
     /**
      * 🔒 清掉当前用户名下的所有本地缓存（2026-12-10）
      *
-     * 上面那几行只清了 wf_messages_store 与 activeSessionId，但各执行器还各自
+     * 上面那几行只清了 wf_messages_store 与会话映射，但各执行器还各自
      * 存了「上一个用的任务/工作流 ID」（script_executor_current_task、
      * perf_executor_current_wf、domain_executor_current_wf_*、
      * compat_executor_current_task*、current_workflow_id、selectedAgentId）。
@@ -1161,16 +1187,21 @@ export const useMainStore = defineStore('main', () => {
       // 会话兜底：刷新后 localStorage 可能没有记录（本次改动之前跑的任务），
       // 但任务自己的 sessionId 是权威事实。取「本智能体最近一个带会话的任务」
       // 反查出会话，再用会话口径收齐同会话的其它环节产物。
-      if (!activeSessionId.value && agentId) {
+      // 2026-12-16：会话按智能体分开取，避免上一个智能体的会话渗进本智能体面板
+      let activeSid = agentId ? getActiveSessionId(agentId) : ''
+      if (!activeSid && agentId) {
         const seed = completedAll.find((t: any) => (t.agentId || t.agent) === agentId && (t as any).sessionId)
-        if (seed) setActiveSessionId((seed as any).sessionId)
+        if (seed) {
+          activeSid = String((seed as any).sessionId)
+          setActiveSessionId(activeSid, agentId)
+        }
       }
 
       const completed = completedAll
-        // 【串台修复】会话内的任务全收；无会话归属的才按智能体过滤
+        // 【串台修复】本智能体会话内的任务全收；无会话归属的才按智能体过滤
         .filter((t: any) => {
           const sid = (t as any).sessionId
-          if (activeSessionId.value && sid && sid === activeSessionId.value) return true
+          if (activeSid && sid && sid === activeSid) return true
           return !agentId || (t.agentId || t.agent) === agentId
         })
         .slice(0, limit)
@@ -1259,7 +1290,9 @@ export const useMainStore = defineStore('main', () => {
       console.log('[Store] createTask result:', res)
       if (res.success && res.task) {
         const sid = (res as any).sessionId || (res.task as any).sessionId || ''
-        if (sid) setActiveSessionId(sid)
+        // 会话记在实际执行的智能体名下（intentDriven 时可能不是下拉框选的那个）
+        const actualAgent = (res.task as any).agentId || (res.task as any).agent || agentId
+        if (sid) setActiveSessionId(sid, actualAgent)
         tasks.value.unshift(res.task)
         addMessage({
           id: Date.now().toString(),
@@ -2073,7 +2106,10 @@ export const useMainStore = defineStore('main', () => {
           // 判据改为「同一会话 OR 同一智能体」，两者满足其一即渲染。
           const taskAgent = taskData.agentId || taskData.agent
           const taskSession = (taskData as any).sessionId
-          const sameSession = !!(activeSessionId.value && taskSession && taskSession === activeSessionId.value)
+          // 2026-12-16：会话按智能体分开查，只看「当前智能体」的活动会话，
+          // 避免别的智能体的会话被当成同一个会话放行
+          const activeSidForCurrent = currentAgent.value ? getActiveSessionId(currentAgent.value.id) : ''
+          const sameSession = !!(activeSidForCurrent && taskSession && taskSession === activeSidForCurrent)
           if (!sameSession && currentAgent.value && taskAgent && taskAgent !== currentAgent.value.id) {
             // 实时渲染跳过，但仍要走轮询兜底：交付物必须能在面板里出现
             // （tasks.value 已在上面更新，任务列表也能看到；这里补聊天面板）
