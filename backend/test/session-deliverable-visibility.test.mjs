@@ -45,7 +45,7 @@ function loadRecentBody() {
 console.log('=== 会话交付物可见性 单元测试 ===');
 
 t('串台保护放行「同会话」任务（不再只看智能体）', () => {
-  assert.ok(/activeSessionId/.test(STORE), '没有跟踪当前会话 id');
+  assert.ok(/activeSessionsByAgent/.test(STORE), '没有跟踪当前会话 id');
   assert.ok(/sameSession/.test(STORE), '没有「同会话」判断');
   assert.ok(/!sameSession && currentAgent\.value/.test(STORE),
     '串台判断仍未以会话为优先');
@@ -64,26 +64,50 @@ t('轮询兜底时长覆盖真实任务耗时（≥20 分钟）', () => {
 });
 
 t('createTask 成功后记录会话 id（走持久化入口）', () => {
-  assert.ok(/if \(sid\) setActiveSessionId\(sid\)/.test(STORE),
+  assert.ok(/if \(sid\) setActiveSessionId\(sid, actualAgent\)/.test(STORE),
     '创建任务后未通过 setActiveSessionId 记录会话 id');
 });
 
-t('activeSessionId 必须持久化，刷新后还能认会话', () => {
+t('会话 id 必须持久化，刷新后还能认会话', () => {
   assert.ok(/ACTIVE_SESSION_KEY/.test(STORE), '没有 localStorage key');
   assert.ok(/localStorage\.getItem\(ACTIVE_SESSION_KEY\)/.test(STORE), '启动时未从 localStorage 恢复');
   assert.ok(/localStorage\.setItem\(ACTIVE_SESSION_KEY/.test(STORE), '写入时未同步到 localStorage');
   // 初始值必须直接由持久化值构造，而不是空串
-  assert.ok(/const activeSessionId = ref<string>\(\s*\n?\s*\(typeof localStorage/.test(STORE),
-    'activeSessionId 初始值没读持久化，刷新后会话归属会断');
+  assert.ok(/const activeSessionsByAgent = ref<Record<string, string>>\(loadActiveSessions\(\)\)/.test(STORE),
+    '会话映射初始值没读持久化，刷新后会话归属会断');
+});
+
+t('会话按智能体分开记录（2026-12-16：切智能体不再带出上一个智能体的交付物）', () => {
+  // 根因：单个全局 activeSessionId 在切到需求分析后仍指向刚才用例生成的会话，
+  // loadRecentTaskResults 的会话优先过滤把用例生成任务恢复进了需求分析面板。
+  assert.ok(/const activeSessionsByAgent = ref<Record<string, string>>/.test(STORE),
+    '会话 id 仍是全局单值，没按智能体分开');
+  assert.ok(/function getActiveSessionId\(agentId\?: string \| null\): string/.test(STORE),
+    '缺少按智能体读取会话的 getActiveSessionId');
+  assert.ok(/function setActiveSessionId\(sid: string \| null \| undefined, agentId\?: string \| null\)/.test(STORE),
+    'setActiveSessionId 没有按智能体写入');
+  // 存储 key 也换掉了：旧的单值 activeSessionId 读进来会串台
+  assert.ok(/const ACTIVE_SESSION_KEY = 'activeSessionIdByAgent'/.test(STORE),
+    '持久化 key 仍是旧的全局单值 activeSessionId');
+  // 历史恢复按当前 agentId 取会话，不能读全局
+  const body = loadRecentBody();
+  assert.ok(/getActiveSessionId\(agentId\)/.test(body), 'loadRecentTaskResults 未按 agentId 取会话');
+  assert.ok(!/activeSessionId\.value/.test(body), 'loadRecentTaskResults 还在读全局会话');
+});
+
+t('task_completed 的 sameSession 也按当前智能体取会话', () => {
+  const start = STORE.indexOf("case 'task_completed'");
+  assert.ok(start > 0, '找不到 task_completed 分支');
+  const block = STORE.slice(start, start + 5000);
+  assert.ok(/getActiveSessionId\(currentAgent\.value\.id\)/.test(block),
+    'sameSession 仍读全局会话，会放行别的智能体的任务');
+  assert.ok(!/activeSessionId\.value/.test(block), 'task_completed 还在读全局会话');
 });
 
 t('刷新后恢复历史：同会话任务不再被智能体过滤丢掉', () => {
   const body = loadRecentBody();
-  assert.ok(/activeSessionId\.value && sid && sid === activeSessionId\.value/.test(body),
+  assert.ok(/if \(activeSid && sid && sid === activeSid\) return true/.test(body),
     '恢复历史的过滤条件里没有「同会话放行」');
-  // 放行必须短路掉智能体判据：会话命中直接 return true
-  assert.ok(/if \(activeSessionId\.value && sid && sid === activeSessionId\.value\) return true/.test(body),
-    '会话命中没有短路放行');
   // 智能体判据必须是「会话未命中后」的兜底 return，而不是与会话并列成 or
   assert.ok(/return !agentId \|\| \(t\.agentId \|\| t\.agent\) === agentId/.test(body),
     '智能体判据应作为兜底 return');
@@ -91,15 +115,15 @@ t('刷新后恢复历史：同会话任务不再被智能体过滤丢掉', () =>
 
 t('会话 id 缺失时按本智能体最近任务反查兜底', () => {
   const body = loadRecentBody();
-  assert.ok(/if \(!activeSessionId\.value && agentId\)/.test(body),
+  assert.ok(/if \(!activeSid && agentId\)/.test(body),
     '没有「会话 id 缺失」的兜底分支');
-  assert.ok(/setActiveSessionId\(\(seed as any\)\.sessionId\)/.test(body),
-    '反查到会话后没有写回');
+  assert.ok(/setActiveSessionId\(activeSid, agentId\)/.test(body),
+    '反查到会话后没有按智能体写回');
 });
 
 t('limit 截断发生在过滤之后，而不是候选集之前', () => {
   const body = loadRecentBody();
-  const idxFilter = body.indexOf('sid === activeSessionId.value');
+  const idxFilter = body.indexOf('sid === activeSid');
   const idxSlice = body.lastIndexOf('.slice(0, limit)');
   assert.ok(idxFilter > 0 && idxSlice > idxFilter,
     '.slice(0, limit) 必须排在会话过滤之后，否则同会话其它环节进不了候选集');
@@ -113,18 +137,18 @@ t('登出清理必须清掉持久化的会话 id（否则 B 登录看到 A 的�
   const next = STORE.indexOf('\n  async function ', start + 10);
   const body = STORE.slice(start, next > start ? next : start + 4000);
   assert.ok(/setActiveSessionId\(null\)/.test(body),
-    'resetUserState 没有清 activeSessionId —— 用户隔离有洞');
+    'resetUserState 没有清会话映射 —— 用户隔离有洞');
 });
 
 t('setActiveSessionId 的依赖必须声明在 resetUserState 之前（TDZ 防线）', () => {
   const idxKey = STORE.indexOf('const ACTIVE_SESSION_KEY');
-  const idxRef = STORE.indexOf('const activeSessionId = ref<string>(');
+  const idxRef = STORE.indexOf('const activeSessionsByAgent = ref<Record<string, string>>(');
   const idxReset = STORE.indexOf('async function resetUserState');
   assert.ok(idxKey > 0 && idxRef > 0 && idxReset > 0, '找不到声明');
   // const/ref 不参与函数提升，声明在后而先被调用就是 TDZ：
   // 2026-11-26 那次 TDZ 让每次 invoke 都抛错、600s 超时，全部任务连败。
   assert.ok(idxKey < idxReset, 'ACTIVE_SESSION_KEY 声明在 resetUserState 之后，会 TDZ');
-  assert.ok(idxRef < idxReset, 'activeSessionId 声明在 resetUserState 之后，会 TDZ');
+  assert.ok(idxRef < idxReset, 'activeSessionsByAgent 声明在 resetUserState 之后，会 TDZ');
 });
 
 // ---- 审核员的原始 JSON 不得冒充用户交付物 ----
