@@ -4,10 +4,7 @@ import { useMainStore } from '@/stores/main'
 import { ElMessage } from 'element-plus'
 import type { Agent, ChatMessage, AttachmentFile } from '@/types'
 import VoiceInput from '@/components/VoiceInput.vue'
-import hljs from 'highlight.js'
-import 'highlight.js/styles/github-dark.css'
-import { Marked } from 'marked'
-import { sanitizeHtml, renderMarkdownSafe, escapeHtml } from '@/utils/safe-html'
+import { sanitizeHtml, escapeHtml } from '@/utils/safe-html'
 import MsIcon from '@/components/MsIcon.vue'
 import ChangePlanCard from '@/components/ChangePlanCard.vue'
 import ArtifactCard from '@/components/ArtifactCard.vue'
@@ -115,112 +112,6 @@ const fileInput = ref<HTMLInputElement | null>(null)
 const isDragOver = ref(false)
 const attachments = ref<AttachmentFile[]>([])
 const isVoiceActive = ref(false)
-
-// 预览弹窗状态
-const previewVisible = ref(false)
-const previewArtifact = ref<any>(null)
-const previewRenderedContent = ref('')
-const previewObjectUrl = ref('')
-
-function revokePreviewObjectUrl() {
-  if (previewObjectUrl.value) {
-    URL.revokeObjectURL(previewObjectUrl.value)
-    previewObjectUrl.value = ''
-  }
-}
-
-async function openPreview(artifact: any) {
-  previewArtifact.value = artifact
-  revokePreviewObjectUrl()
-
-  const fname = (artifact.name || '').toLowerCase()
-  const _token_ = localStorage.getItem('token')
-  const authHeaders: Record<string, string> = _token_ ? { Authorization: `Bearer ${_token_}` } : {}
-
-  // 截图等图片证据：拉取 blob 后内联展示（<img> 无法携带 Authorization）
-  const previewableImages = ['.png', '.jpg', '.jpeg', '.webp', '.gif']
-  if (previewableImages.some(ext => fname.endsWith(ext)) && artifact.downloadUrl) {
-    try {
-      const response = await fetch(artifact.downloadUrl, { headers: authHeaders })
-      if (!response.ok) throw new Error(`加载失败(${response.status})`)
-      const blob = await response.blob()
-      previewObjectUrl.value = URL.createObjectURL(blob)
-      previewRenderedContent.value = `<div style="text-align:center;"><img src="${previewObjectUrl.value}" style="max-width:100%;border-radius:8px;box-shadow:0 1px 6px rgba(0,0,0,.12);" /></div>`
-    } catch (err: any) {
-      previewRenderedContent.value = `<p style="color:#f56c6c;text-align:center;">预览失败：${escapeHtml(err?.message || String(err))}</p>`
-    }
-    previewVisible.value = true
-    return
-  }
-
-  // 支持在线预览的二进制格式(docx/xlsx -> HTML),走后端预览接口
-  const previewableBin = ['.docx', '.xlsx']
-  if (previewableBin.some(ext => fname.endsWith(ext)) && artifact.downloadUrl) {
-    try {
-      const previewUrl = artifact.downloadUrl.replace(/\/download$/, '/preview')
-      const response = await fetch(previewUrl, { headers: authHeaders })
-      if (!response.ok) throw new Error(`预览生成失败(${response.status})`)
-      // 后端 pandoc/mammoth 转换出的 HTML 同样可能带脚本,统一清洗
-      previewRenderedContent.value = sanitizeHtml(await response.text())
-    } catch (err: any) {
-      const msg = (err && err.message) ? err.message : String(err)
-      previewRenderedContent.value = `<p style="color:#f56c6c;text-align:center;">预览失败：${escapeHtml(msg)}</p>`
-    }
-    previewVisible.value = true
-    return
-  }
-  // 其余二进制格式仍不支持在线预览
-  const otherBin = ['.pdf', '.zip', '.doc', '.xls', '.ppt', '.pptx']
-  if (otherBin.some(ext => fname.endsWith(ext))) {
-    previewRenderedContent.value = `<div style="text-align:center;padding:40px 20px;color:#909399;">
-      <MsIcon name="description" :size="48" style="margin-bottom:16px;" />
-      <p style="font-size:16px;margin-bottom:8px;">该文件格式不支持在线预览</p>
-      <p style="font-size:13px;color:#C0C4CC;margin-bottom:20px;">${escapeHtml(artifact.name || '')}</p>
-      <p style="font-size:13px;">请点击「下载」按钮，用对应软件打开查看</p>
-    </div>`
-    previewVisible.value = true
-    return
-  }
-  
-  // 加载内容
-  let content = artifact.content
-  if (!content && artifact.downloadUrl) {
-    try {
-      const _token_ = localStorage.getItem('token'); const response = await fetch(artifact.downloadUrl, { headers: _token_ ? { 'Authorization': `Bearer ${_token_}` } : {} })
-      if (!response.ok) throw new Error('加载失败')
-      content = await response.text()
-    } catch (err: any) {
-      previewRenderedContent.value = `<p style="color:#f56c6c;text-align:center;">加载失败：${escapeHtml(err.message)}</p>`
-      previewVisible.value = true
-      return
-    }
-  }
-  
-  // 使用局部 marked 渲染 markdown + highlight.js 代码高亮,输出统一清洗
-  if (content) {
-    const previewMarked = new Marked({ breaks: true, gfm: true })
-    previewMarked.use({
-      renderer: {
-        code({ text, lang }: { text: string; lang?: string }) {
-          const language = lang || ''
-          let highlighted: string
-          try {
-            highlighted = (language && hljs.getLanguage(language))
-              ? hljs.highlight(text, { language }).value
-              : hljs.highlightAuto(text).value
-          } catch {
-            highlighted = escapeHtml(text)
-          }
-          return `<div class="code-block-wrapper"><div class="code-block-header"><span class="code-block-lang">${escapeHtml(language || 'code')}</span></div><pre class="code-block-pre"><code class="hljs language-${escapeHtml(language)}">${highlighted}</code></pre></div>`
-        },
-      },
-    })
-    previewRenderedContent.value = renderMarkdownSafe(content, previewMarked)
-  } else {
-    previewRenderedContent.value = '<p style="color:#999;text-align:center;">无预览内容</p>'
-  }
-  previewVisible.value = true
-}
 
 /**
  * 用作输入（2026-11-25 重构）
@@ -476,17 +367,6 @@ function userFacingArtifacts(artifacts: any[] | undefined): any[] {
   return (Array.isArray(artifacts) ? artifacts : []).filter((a: any) => a && a.type !== 'evidence')
 }
 
-// 格式化文件大小
-function formatFileSize(bytes: number): string {
-  if (bytes === 0) return '0 B'
-  const units = ['B', 'KB', 'MB', 'GB']
-  const i = Math.floor(Math.log(bytes) / Math.log(1024))
-  return parseFloat((bytes / Math.pow(1024, i)).toFixed(2)) + ' ' + units[i]
-}
-
-// 预览输出物
-// （escapeHtml 已由 @/utils/safe-html 提供，删掉本地重复实现）
-
 // 代码块「复制」按钮:事件委托,替代原先的内联 onclick
 function onMessageAreaClick(e: MouseEvent) {
   const target = e.target as HTMLElement | null
@@ -513,79 +393,6 @@ function getPhaseName(phase: string): string {
     'summary': '总结报告'
   }
   return phaseMap[phase] || phase
-}
-
-// 复制输出物内容
-async function copyArtifactContent(artifact: any) {
-  // 【修复】docx/xlsx 等二进制格式不支持复制
-  const binExts = ['.docx', '.xlsx', '.pdf', '.zip', '.doc', '.xls', '.ppt', '.pptx']
-  const fname = (artifact.name || '').toLowerCase()
-  if (binExts.some(ext => fname.endsWith(ext))) {
-    ElMessage.info('Word/Excel 文件不支持复制内容，请下载后打开查看')
-    return
-  }
-  try {
-    let content = ''
-    
-    if (artifact.content) {
-      content = artifact.content
-    } else if (artifact.downloadUrl) {
-      // 从 URL 加载内容
-      const _token_ = localStorage.getItem('token'); const response = await fetch(artifact.downloadUrl, { headers: _token_ ? { 'Authorization': `Bearer ${_token_}` } : {} })
-      if (!response.ok) throw new Error('加载失败')
-      content = await response.text()
-    } else {
-      ElMessage.warning('该输出物没有可复制的内容')
-      return
-    }
-    
-    await navigator.clipboard.writeText(content)
-    ElMessage.success('已复制到剪贴板')
-  } catch (err: any) {
-    ElMessage.error(`复制失败：${err.message}`)
-  }
-}
-
-// 下载输出物
-async function downloadArtifact(artifact: any) {
-  try {
-    let blob: Blob
-    let filename = artifact.name
-    
-    if (artifact.content) {
-      // 文本内容：创建 Blob 下载
-      blob = new Blob([artifact.content], { type: artifact.contentType || 'text/plain;charset=utf-8' })
-    } else if (artifact.downloadUrl) {
-      // 文件URL：用 fetch 带认证头下载
-      const token = localStorage.getItem('token')
-      const res = await fetch(artifact.downloadUrl, {
-        headers: token ? { 'Authorization': `Bearer ${token}` } : {}
-      })
-      if (!res.ok) {
-        const errText = await res.text()
-        ElMessage.error(`下载失败：${errText}`)
-        return
-      }
-      blob = await res.blob()
-    } else {
-      ElMessage.warning('该输出物没有可下载的内容')
-      return
-    }
-    
-    // 创建下载链接
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = filename
-    document.body.appendChild(link)
-    link.click()
-    document.body.removeChild(link)
-    URL.revokeObjectURL(url)
-    
-    ElMessage.success(`已下载：${filename}`)
-  } catch (err: any) {
-    ElMessage.error(`下载失败：${err.message}`)
-  }
 }
 
 async function handleDecision(msg: any, decision: 'continue' | 'manual_edit' | 'retry' | 'stop') {
@@ -901,39 +708,6 @@ onMounted(() => { scrollToBottom() })
     </div>
   </div>
 
-  <!-- 输出物预览弹窗 -->
-  <el-dialog
-    v-model="previewVisible"
-    :title="previewArtifact?.name || '输出物预览'"
-    width="800px"
-    :destroy-on-close="true"
-    class="artifact-preview-dialog"
-    @closed="revokePreviewObjectUrl"
-  >
-    <div class="preview-meta" v-if="previewArtifact">
-      <el-tag size="small" type="info">{{ previewArtifact.type?.toUpperCase() }}</el-tag>
-      <span class="preview-size" v-if="previewArtifact.size">{{ formatFileSize(previewArtifact.size) }}</span>
-      <div class="preview-actions">
-        <el-button size="small" type="success" plain @click="onUseAsInput(previewArtifact)">
-          <MsIcon name="arrow_forward" /> 用作输入
-        </el-button>
-        <el-button size="small" type="primary" plain @click="downloadArtifact(previewArtifact)">
-          <MsIcon name="download" /> 下载
-        </el-button>
-        <el-button size="small" plain @click="copyArtifactContent(previewArtifact)">
-          <MsIcon name="content_copy" /> 复制
-        </el-button>
-      </div>
-    </div>
-    <div class="preview-content" v-html="previewRenderedContent"></div>
-    <template #footer>
-      <el-button @click="previewVisible = false">关闭</el-button>
-      <el-button type="success" @click="onUseAsInput(previewArtifact)">
-        <MsIcon name="arrow_forward" /> 用作输入
-      </el-button>
-    </template>
-  </el-dialog>
-
   <!-- 选择历史任务继续对话（方案 A：弹表格 + 搜索/筛选/分页）-->
   <el-dialog v-model="chatDialogVisible" title="选择历史任务继续对话" width="820px" :destroy-on-close="true">
     <div class="chat-history-filter">
@@ -1233,47 +1007,6 @@ onMounted(() => { scrollToBottom() })
 @keyframes pulse {
   0%, 100% { opacity: 1; transform: scale(1); }
   50% { opacity: 0.5; transform: scale(0.8); }
-}
-
-/* 预览弹窗样式 */
-.preview-meta {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding-bottom: 12px;
-  border-bottom: 1px solid var(--el-border-color-lighter);
-  margin-bottom: 12px;
-}
-.preview-size { color: var(--el-text-color-secondary); font-size: 12px; }
-.preview-actions { margin-left: auto; display: flex; gap: 6px; }
-
-/* 预览内容 - markdown 渲染 */
-.preview-content {
-  max-height: 60vh;
-  overflow-y: auto;
-  line-height: 1.7;
-  font-size: 14px;
-}
-.preview-content :deep(h1) { font-size: 1.4em; margin: 12px 0 6px; font-weight: 700; border-bottom: 1px solid var(--el-border-color-lighter); padding-bottom: 6px; }
-.preview-content :deep(h2) { font-size: 1.2em; margin: 10px 0 5px; font-weight: 600; }
-.preview-content :deep(h3) { font-size: 1.05em; margin: 8px 0 4px; font-weight: 600; }
-.preview-content :deep(p) { margin: 8px 0; }
-.preview-content :deep(ul), .preview-content :deep(ol) { padding-left: 20px; margin: 6px 0; }
-.preview-content :deep(li) { margin: 3px 0; }
-.preview-content :deep(table) { border-collapse: collapse; width: 100%; margin: 8px 0; }
-.preview-content :deep(th), .preview-content :deep(td) { border: 1px solid var(--el-border-color); padding: 6px 12px; text-align: left; }
-.preview-content :deep(th) { background: var(--el-fill-color-light); font-weight: 600; }
-.preview-content :deep(code) { background: var(--el-fill-color); padding: 1px 5px; border-radius: 3px; font-size: 0.88em; font-family: 'Courier New', monospace; }
-.preview-content :deep(.hljs) { background: #0d1117; border-radius: 6px; padding: 14px; overflow-x: auto; font-size: 13px; }
-.preview-content :deep(pre) { margin: 8px 0; }
-.preview-content :deep(blockquote) { border-left: 3px solid var(--el-color-primary-light-5); padding-left: 12px; color: var(--el-text-color-secondary); margin: 8px 0; }
-.preview-content :deep(a) { color: var(--el-color-primary); }
-.preview-content :deep(strong) { font-weight: 700; }
-.preview-content :deep(hr) { border: none; border-top: 1px solid var(--el-border-color-light); margin: 12px 0; }
-
-/* 预览弹窗内代码块 */
-:deep(.artifact-preview-dialog .preview-content .hljs) {
-  border-radius: 6px;
 }
 
 /* artifact-card 样式增强 */

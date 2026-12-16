@@ -72,6 +72,8 @@ const SERVER_PREVIEW_EXTS = /\.(docx|xlsx|png|jpe?g|webp|gif)$/
 
 const fname = computed(() => String(props.artifact?.name || '').toLowerCase())
 const isBinary = computed(() => BIN_EXTS.some((ext) => fname.value.endsWith(ext)))
+/** Markdown 交付物：非工作流模式下不提供「用作输入」（2026-12-16 用户要求） */
+const isMarkdownArtifact = computed(() => /\.(md|markdown)$/.test(fname.value))
 
 /**
  * 展示类型：后端一律标 type:'file'，按扩展名细化才能区分报告/表格
@@ -166,15 +168,14 @@ const canPreview = computed(() => {
 const canCopy = computed(() => hasContent.value && !isBinary.value)
 
 /**
- * 用作输入是否可用（2026-11-26 收紧）
+ * 用作输入是否可用（2026-12-16 调整）
  *
- * 这个操作要把交付物内容填进提交框，必须由前端读到**文本**。
- * docx/xlsx/pdf 是二进制，按 utf-8 读是乱码 —— 之前用 hasContent 判断，
- * 结果二进制文件也显示「用作输入」，点下去把乱码塞进输入框。
- *
- * 这里与「复制」用同一判据（都要文本），与「预览」区分开（预览走服务端转换）。
+ * 1. 必须是可读文本：docx/xlsx/pdf 是二进制，按 utf-8 读是乱码，不提供
+ *    （与「复制」同一判据，与「预览」区分开——预览走服务端转换）。
+ * 2. md 交付物不提供「用作输入」：非工作流模式下用户明确要求去掉该按钮
+ *    （2026-12-16）。工作流模式已从前端屏蔽，因此统一在判据里排除。
  */
-const canUseAsInput = computed(() => hasContent.value && !isBinary.value)
+const canUseAsInput = computed(() => hasContent.value && !isBinary.value && !isMarkdownArtifact.value)
 
 function visible(action: ArtifactAction): boolean {
   if (!props.show.includes(action)) return false
