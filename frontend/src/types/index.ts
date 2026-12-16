@@ -17,7 +17,8 @@ export interface Agent {
 }
 
 // 任务状态
-export type TaskStatus = 'pending' | 'running' | 'completed' | 'failed' | 'cancelled'
+// reviewing = 执行已完成、正在 AI 审核（2026-12-10 起后端会写这个状态）
+export type TaskStatus = 'pending' | 'running' | 'reviewing' | 'completed' | 'failed' | 'cancelled'
 
 // AI审核结果
 export interface ReviewResult {

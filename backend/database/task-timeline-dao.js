@@ -30,6 +30,7 @@ export const RECORD_EVENT_TYPES = new Set([
   'case_quality_gate',
   'case_quality_repair',
   'case_quality_repair_progress',
+  'review_repair_progress',
   'rule_quality_gate',
   'task_review_started',
   'reviewer_started',

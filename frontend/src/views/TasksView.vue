@@ -146,7 +146,8 @@ const pagedTasks = computed(() => {
 // 统计
 const statusStats = computed(() => ({
   total: store.tasks.length,
-  running: store.tasks.filter(t => t.status === 'running').length,
+  // 审核中与执行中同属「进行中」，一起计入进行中卡片（2026-12-16）
+  running: store.tasks.filter(t => t.status === 'running' || t.status === 'reviewing').length,
   completed: store.tasks.filter(t => t.status === 'completed').length,
   failed: store.tasks.filter(t => t.status === 'failed').length,
   cancelled: store.tasks.filter(t => t.status === 'cancelled').length,
@@ -155,7 +156,7 @@ const statusStats = computed(() => ({
 // ===== 辅助函数 =====
 function getStatusType(status: string) {
   const types: Record<string, string> = {
-    pending: 'info', running: 'warning', completed: 'success', failed: 'danger', cancelled: 'warning'
+    pending: 'info', running: 'warning', reviewing: 'warning', completed: 'success', failed: 'danger', cancelled: 'warning'
   }
   return types[status] || 'info'
 }
@@ -201,7 +202,7 @@ function failureHint(row: any): string {
 
 function getStatusText(status: string) {
   const texts: Record<string, string> = {
-    pending: '等待中', running: '执行中', completed: '已完成', failed: '失败', cancelled: '已取消'
+    pending: '等待中', running: '执行中', reviewing: '审核中', completed: '已完成', failed: '失败', cancelled: '已取消'
   }
   return texts[status] || status
 }
@@ -700,6 +701,7 @@ onMounted(() => {
         <el-select v-model="statusFilter" placeholder="状态筛选" clearable style="width: 130px">
           <el-option label="等待中" value="pending" />
           <el-option label="执行中" value="running" />
+          <el-option label="审核中" value="reviewing" />
           <el-option label="已完成" value="completed" />
           <el-option label="失败" value="failed" />
         </el-select>

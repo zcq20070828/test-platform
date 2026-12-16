@@ -19145,14 +19145,62 @@ async function applyReviewIssueSurgicalRepair(task, issues, options = {}) {
   const ids = [...tableRows.keys()];
   let patchedMarkdown = '';
   let failedBatches = 0;
+  const repairAttempt = Number(options.attempt) || 0;
+  const totalBatches = Math.max(1, Math.ceil(ids.length / REPAIR_BATCH));
+  /**
+   * 定点修复每批都要有进度可见（2026-12-16）
+   *
+   * 实测 dev 任务 cd275f1f：两轮重试各在「外科式修复」这一阶段静默
+   * 234 秒 / 139 秒 —— 分批串行调模型，中间没有任何事件广播，
+   * 前端只看到任务停在 reviewing、实时信息一直不动，像卡死一样。
+   * 每批完成广播一次 `review_repair_progress`（前端原地更新一条消息，
+   * 并进时间线白名单，刷新后也能回放）。
+   */
+  let batchesDone = 0;
+  const reportRepairProgress = (batchIndex, ok) => {
+    batchesDone += 1;
+    try {
+      broadcast({
+        type: 'review_repair_progress',
+        taskId: task.id,
+        userId: options.userId || task.userId,
+        agentId: task.agent,
+        attempt: repairAttempt,
+        done: batchesDone,
+        total: totalBatches,
+        failedBatches,
+        batchIndex,
+        ok,
+        message: `定点修复进度 ${batchesDone}/${totalBatches} 批${ok ? '' : '（本批失败）'}`,
+        timestamp: new Date().toISOString(),
+      });
+    } catch (_) { /* 广播失败不影响修复继续 */ }
+  };
+  try {
+    broadcast({
+      type: 'review_repair_progress',
+      taskId: task.id,
+      userId: options.userId || task.userId,
+      agentId: task.agent,
+      attempt: repairAttempt,
+      done: 0,
+      total: totalBatches,
+      failedBatches: 0,
+      batchIndex: 0,
+      message: `正在按审核意见定点修复 ${ids.length} 条用例（共 ${totalBatches} 批）`,
+      timestamp: new Date().toISOString(),
+    });
+  } catch (_) {}
   for (let i = 0; i < ids.length; i += REPAIR_BATCH) {
     const slice = ids.slice(i, i + REPAIR_BATCH);
+    const batchNo = Math.floor(i / REPAIR_BATCH) + 1;
     const body = [
       ...promptHead,
       ...slice.map((id) => tableRows.get(id)),
       '',
       ...promptTail,
     ].join('\n');
+    let batchOk = false;
     try {
       const out = await callDeepSeekRewrite([
         { role: 'system', content: '你是测试用例评审专家，只输出要求格式的 Markdown 表格，不输出任何解释文字。' },
@@ -19164,12 +19212,13 @@ async function applyReviewIssueSurgicalRepair(task, issues, options = {}) {
         task.outputTokens = (Number(task.outputTokens) || 0) + (Number(out.usage.completion_tokens) || 0);
       }
       const content = String(out?.content || '').trim();
-      if (content) patchedMarkdown += `${content}\n`;
+      if (content) { patchedMarkdown += `${content}\n`; batchOk = true; }
       else failedBatches += 1;
     } catch (e) {
       failedBatches += 1;
-      console.warn(`[ReviewRepair] 批次 ${Math.floor(i / REPAIR_BATCH) + 1} 失败: ${e.message}`);
+      console.warn(`[ReviewRepair] 批次 ${batchNo} 失败: ${e.message}`);
     }
+    reportRepairProgress(batchNo, batchOk);
   }
 
   if (!patchedMarkdown.trim()) {
@@ -19493,7 +19542,7 @@ async function executeTaskWithReview(task, userId = null) {
            *     不通过就**保留原版**，绝不用更差的结果覆盖。
            * 修复失败（补丁没匹配上、全部批次超时等）时保留原版继续下一轮审核判断。
            */
-          const repairOutcome = await applyReviewIssueSurgicalRepair(task, allFeedbackIssues, { userId });
+          const repairOutcome = await applyReviewIssueSurgicalRepair(task, allFeedbackIssues, { userId, attempt: retryCount });
           if (repairOutcome.ok) {
             task.result = repairOutcome.text;
             task.retries = (Number(task.retries) || 0) + 1;
