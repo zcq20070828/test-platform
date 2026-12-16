@@ -928,6 +928,14 @@ export const useMainStore = defineStore('main', () => {
           content: `${p.message || '定向修复进行中'}${p.failedBatches ? `，${p.failedBatches} 批失败` : ''}`,
         }
 
+      case 'review_repair_progress':
+        return {
+          ...base,
+          id: `tl-review-repair-progress-${evt.seq}`,
+          agentName: 'AI质量审核',
+          content: `${p.message || '定点修复进行中'}${p.failedBatches ? `（累计 ${p.failedBatches} 批失败）` : ''}`,
+        }
+
       case 'rule_quality_gate':
         return {
           ...base,
@@ -1892,7 +1900,9 @@ export const useMainStore = defineStore('main', () => {
         if (data.taskId) {
           const task = tasks.value.find(t => t.id === data.taskId)
           if (task) {
-            task.status = 'running'
+            // 审核中（reviewing）比「执行中」更准确，不能被普通进度事件打回去
+            // （2026-12-16：重试修复期间会发 task_progress，原先把 reviewing 覆盖成 running）
+            if (task.status !== 'reviewing') task.status = 'running'
             task.progress = data.progress
           }
         }
@@ -2014,6 +2024,29 @@ export const useMainStore = defineStore('main', () => {
             type: 'agent',
             agentName: '用例质量门禁',
             content: pContent,
+            timestamp: eventTime,
+            isStreaming: true,
+          })
+        }
+        return
+      }
+
+      case 'review_repair_progress': {
+        // 审核重试后的外科式定点修复（2026-12-16）：按轮次一条消息原地更新，
+        // 避免 2~4 分钟完全静默让用户以为任务卡死在 reviewing。
+        const rpId = `review-repair-progress-${data.taskId || ''}-a${data.attempt ?? 0}`
+        const rpContent = `${data.message || '定点修复进行中'}${data.failedBatches ? `（累计 ${data.failedBatches} 批失败）` : ''}`
+        const existingRp = messages.value.find(m => m.id === rpId)
+        if (existingRp) {
+          existingRp.content = rpContent
+          existingRp.timestamp = new Date().toISOString()
+        } else {
+          writeMsg({
+            id: rpId,
+            role: 'assistant',
+            type: 'agent',
+            agentName: 'AI质量审核',
+            content: rpContent,
             timestamp: eventTime,
             isStreaming: true,
           })
