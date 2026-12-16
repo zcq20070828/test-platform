@@ -336,6 +336,7 @@ function escapeHtml(text: string): string {
  *
  * 内容由 ArtifactCard 取好后传进来，这里不再自己 fetch——
  * 取内容（含认证头、downloadUrl 兜底）的逻辑现在只有组件里一份。
+ * md 交付物不显示该按钮由 ArtifactCard 按格式统一判定（2026-12-16）。
  */
 function handleUseArtifactAsInput(artifact: any) {
   const content = String(artifact?.content || '')
