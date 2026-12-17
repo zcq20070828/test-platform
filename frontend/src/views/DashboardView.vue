@@ -12,13 +12,15 @@ import MsIcon from '@/components/MsIcon.vue'
 import LocalRunnerPanel from '@/components/LocalRunnerPanel.vue'
 import { getAgentIcon } from '@/utils/agentIcons'
 import { toAttachmentPayloads, describeAttachments, type AttachmentPayload } from '@/utils/attachment'
+import { functionalEntryOf, isFunctionalAgentId, resolveDefaultFunctionalAgent } from '@/utils/functionalEntries'
 
 const store = useMainStore()
 const router = useRouter()
 const route = useRoute()
-// ===== 智能体下拉列表配置 =====
-// 排除:test-master(主控)、ai-quality-reviewer-1/2/3(审核智能体)、ai-evaluation-agent(AI评估,改由「智能评估」菜单承载)、test-script-generator(改由自动化测试tab承载)、compatibility-coordinator(改由兼容性测试菜单承载)
-const EXCLUDED_AGENTS = ['test-master', 'ai-quality-reviewer-1', 'ai-quality-reviewer-2', 'ai-quality-reviewer-3', 'security-sentinel', 'performance-tester', 'test-script-generator', 'compatibility-coordinator', 'ai-evaluation-agent']
+// ===== 功能入口 =====
+// 2026-12-17：各功能入口从工作区「智能体」下拉框改为左侧「功能测试」树形菜单，
+// 路由 /functional/:agentId 决定当前功能；开放清单与菜单同源
+// （utils/functionalEntries.ts），其余功能已从菜单屏蔽并由路由守卫拦截。
 
 // 智能体中文名称映射
 const AGENT_NAME_MAP: Record<string, string> = {
@@ -91,12 +93,6 @@ const AGENT_KEYWORDS: Record<string, { keywords: string[]; description: string }
   }
 }
 
-// 获取智能体中文名称
-function getAgentChineseName(agent: any): string {
-  if (!agent) return ''
-  return AGENT_NAME_MAP[agent.id] || agent.name || agent.id
-}
-
 // 查找与输入文本最匹配的智能体(返回包含最多匹配关键词的智能体)
 function findBestMatchingAgent(inputText: string, excludeAgentId: string) {
   const lowerInput = inputText.toLowerCase()
@@ -118,15 +114,15 @@ function findBestMatchingAgent(inputText: string, excludeAgentId: string) {
   return best
 }
 
-// 可选智能体列表(排除主控和审核)
-const availableAgents = computed(() => {
-  return store.agents.filter((a: any) => !EXCLUDED_AGENTS.includes(a.id))
-})
+// 当前功能（来自路由 /functional/:agentId；非法值由路由守卫兜底重定向）
+function resolveRouteAgentId(): string {
+  const fromRoute = route.params.agentId
+  if (isFunctionalAgentId(fromRoute)) return String(fromRoute)
+  return resolveDefaultFunctionalAgent()
+}
 
-// 当前选中的智能体(从 localStorage 恢复,保持页面切换前的选择)
-const selectedAgentId = ref<string>(
-  localStorage.getItem('selectedAgentId') || 'test-requirement-analyzer'
-)
+// 当前选中的功能/智能体（由左侧树形菜单路由驱动）
+const selectedAgentId = ref<string>(resolveRouteAgentId())
 
 // ── 意图确认（2026-11-20）──
 // 后端判断「这次要做什么」不清楚时不创建任务，返回 3 个候选；
@@ -147,6 +143,15 @@ const lastAskId = ref<string | null>(null)
 const selectedAgent = computed(() => {
   return store.agents.find((a: any) => a.id === selectedAgentId.value) || null
 })
+
+// 当前功能（菜单开放项来自 functionalEntries；对话模式延续旧任务时可能不在白名单内）
+const currentEntry = computed(() => functionalEntryOf(selectedAgentId.value) || null)
+const currentFunctionTitle = computed(() =>
+  currentEntry.value?.title || selectedAgent.value?.name || AGENT_NAME_MAP[selectedAgentId.value] || selectedAgentId.value
+)
+const currentFunctionDesc = computed(() => currentEntry.value?.description || selectedAgent.value?.description || '')
+const currentFunctionIcon = computed(() => currentEntry.value?.msIcon || getAgentIcon(selectedAgentId.value))
+const currentFunctionTone = computed(() => currentEntry.value?.tone || 'indigo')
 
 // 是否有任务正在执行(用于控制智能体选择器禁用状态)
 const hasRunningTask = computed(() => {
@@ -213,6 +218,21 @@ const currentRunningTaskId = ref<string | null>(null)
 // 多轮对话续写模式：{ taskId, taskName } | null
 const chatMode = ref<{ taskId: string; taskName: string } | null>(null)
 
+// 侧边栏切换功能（路由 /functional/:agentId 变化）→ 同步当前功能（2026-12-17）
+// 切换功能时退出上一个任务的对话模式；运行中任务由 App.vue 菜单点击处拦截。
+watch(
+  () => route.params.agentId,
+  (raw) => {
+    const id = String(raw || '')
+    if (!isFunctionalAgentId(id)) return
+    if (chatMode.value) {
+      chatMode.value = null
+      store.clearMessages()
+    }
+    if (selectedAgentId.value !== id) selectedAgentId.value = id
+  }
+)
+
 // 聊天面板引用：变更计划确认后需要回调 markPlanDone 解除 loading（2026-11-25）
 const chatPanelRef = ref<any>(null)
 
@@ -224,7 +244,7 @@ async function enterChatMode(task: any, autoEnter = false) {
   const agentId = task.agent || task.agentId
   const taskName = task.type || task.agent || task.agentId || task.taskName || '历史任务'
   chatMode.value = { taskId, taskName }
-  // 同步智能体下拉锁定到该历史任务的 agent（对话模式不可切换智能体）
+  // 对话模式绑定该历史任务的 agent（对话模式不可切换功能）
   selectedAgentId.value = agentId
   try { localStorage.setItem('selectedAgentId', agentId || '') } catch (_) {}
   // 自动进入（任务刚完成）不清空消息，保留任务输出；手动选历史任务才清空并恢复 chat_history
@@ -282,6 +302,11 @@ async function enterChatMode(task: any, autoEnter = false) {
 function exitChatMode() {
   chatMode.value = null
   store.clearMessages()
+  // 对话对象可能是已屏蔽功能的旧任务；退出后回到当前菜单选中的开放功能
+  const routeAgent = String(route.params.agentId || '')
+  if (isFunctionalAgentId(routeAgent) && selectedAgentId.value !== routeAgent) {
+    selectedAgentId.value = routeAgent
+  }
 }
 
 // 定期检查执行状态,确保与后端同步(防止 SSE 事件丢失导致状态不一致)
@@ -888,32 +913,15 @@ onUnmounted(() => {
     <!-- 【平台瘦身 2026-10-14】顶部统计卡片（Agent总数/执行中/任务总数/已完成/知识库文档/运行时长）已移除。
          恢复方法：见 git 历史 494ef6b 之前的 DashboardView.vue（stats-grid 模板 + stats computed + StatCard）。 -->
 
-    <!-- 智能体选择器 -->
-    <div class="agent-selector pto-card pto-card--dense" :class="{ 'has-running-task': hasRunningTask }">
-      <div class="pto-icon-tile pto-icon-tile--sm pto-icon-tile--indigo">
-        <span class="material-symbols-outlined" style="font-size:16px">smart_toy</span>
+    <!-- 当前功能（由左侧「功能测试」树形菜单选择，2026-12-17；不再使用智能体下拉框） -->
+    <div class="function-header pto-card pto-card--dense" data-testid="function-header">
+      <div class="pto-icon-tile pto-icon-tile--sm" :class="`pto-icon-tile--${currentFunctionTone}`">
+        <MsIcon :name="currentFunctionIcon" :size="16" />
       </div>
-      <span class="selector-label">智能体</span>
-      <el-select
-        v-model="selectedAgentId"
-        placeholder="请选择"
-        class="agent-select"
-        filterable
-        :disabled="hasRunningTask || !!chatMode"
-      >
-        <el-option
-          v-for="agent in availableAgents"
-          :key="agent.id"
-          :label="getAgentChineseName(agent) + ' (' + agent.id + ')'"
-          :value="agent.id"
-        >
-          <div class="agent-option">
-            <span class="agent-icon"><MsIcon :name="getAgentIcon(agent.id) || 'smart_toy'" :size="18" /></span>
-            <span class="agent-name">{{ getAgentChineseName(agent) }}</span>
-            <span class="agent-desc">{{ agent.description || agent.desc || '' }}</span>
-          </div>
-        </el-option>
-      </el-select>
+      <div class="function-heading">
+        <span class="function-title">{{ currentFunctionTitle }}</span>
+        <span class="function-desc">{{ currentFunctionDesc }}</span>
+      </div>
       <!-- 任务执行时显示提示 -->
       <span v-if="hasRunningTask" class="running-hint">
         <span class="pto-badge pto-badge--running">任务执行中</span>
@@ -1000,8 +1008,8 @@ onUnmounted(() => {
 
 /* 【平台瘦身 2026-10-14】顶部统计卡片样式（stats-grid）已随模板一并移除 */
 
-/* 智能体选择器样式 */
-.agent-selector {
+/* 当前功能头部（功能入口在左侧树形菜单，2026-12-17） */
+.function-header {
   display: flex;
   align-items: center;
   gap: 12px;
@@ -1010,78 +1018,34 @@ onUnmounted(() => {
   border: 1px solid var(--border);
   border-radius: var(--radius-card);
   box-shadow: none;
-  position: relative;
-}
-.agent-selector:hover {
-  transform: none;
-  box-shadow: var(--shadow-level-2);
-  border-color: var(--border-strong);
 }
 
-/* 任务执行时禁用智能体选择器 */
-.agent-selector.has-running-task::after {
-  content: '';
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  background: rgba(255, 255, 255, 0.6);
-  border-radius: 8px;
-  z-index: 1;
-  pointer-events: none;
+.function-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
 }
 
-.selector-label {
+.function-title {
   font-weight: 600;
+  font-size: 14px;
   color: var(--el-text-color-primary);
   white-space: nowrap;
 }
 
-.agent-select {
-  flex: 1;
-  max-width: 400px;
-}
-
-.agent-select:disabled {
-  cursor: not-allowed;
-  opacity: 0.7;
+.function-desc {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .running-hint {
   margin-left: auto;
   display: flex;
   align-items: center;
-}
-
-.agent-select {
-  flex: 1;
-  max-width: 500px;
-}
-
-.agent-option {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.agent-option .agent-icon {
-  font-size: 20px;
-}
-
-.agent-option .agent-name {
-  font-weight: 600;
-  color: var(--el-text-color-primary);
-}
-
-.agent-option .agent-desc {
-  font-size: 12px;
-  color: var(--el-text-color-secondary);
-  margin-left: auto;
-  max-width: 200px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .chat-section {
@@ -1148,14 +1112,13 @@ onUnmounted(() => {
 }
 
 @media (max-width: 1200px) {
-  .agent-selector {
-    flex-direction: column;
+  .function-header {
     align-items: flex-start;
+    flex-wrap: wrap;
   }
 
-  .agent-select {
-    max-width: 100%;
-    width: 100%;
+  .function-desc {
+    white-space: normal;
   }
 }
 </style>

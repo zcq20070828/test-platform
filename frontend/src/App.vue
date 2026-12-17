@@ -5,6 +5,7 @@ import { useMainStore } from '@/stores/main'
 import { ElMessageBox, ElMessage } from 'element-plus'
 import SessionTimeoutBar from '@/components/SessionTimeoutBar.vue'
 import MsIcon from '@/components/MsIcon.vue'
+import { FUNCTIONAL_ENTRIES, functionalPathOf } from '@/utils/functionalEntries'
 
 const store = useMainStore()
 const route = useRoute()
@@ -69,14 +70,21 @@ const menuItems = computed(() => {
       msIcon: 'apps',
       tone: 'violet',
       title: '功能测试',
-      children: [
-        { path: '/', icon: 'Odometer', msIcon: 'account_tree', tone: 'indigo', title: '分步测试' }
+      // 功能入口由左侧树形菜单承载（2026-12-17）：不再把全部能力藏进工作区的
+      // 「智能体」下拉框。当前开放项集中定义在 utils/functionalEntries.ts，
+      // 屏蔽/放开发只需改那一处（路由守卫与工作区标题同源）。
+      children: FUNCTIONAL_ENTRIES.map((entry) => ({
+        path: functionalPathOf(entry.agentId),
+        icon: 'Document',
+        msIcon: entry.msIcon,
+        tone: entry.tone,
+        title: entry.title,
+      }))
         // 【平台瘦身 2026-11-20】「测试流水线」入口从菜单移除（页面与路由保留但禁止访问）。
         // 恢复方法：取消下一行注释，并把 router/index.ts 中 /workflow 的
         //          meta.disabled / disabledTip 两行删掉。
         // ,
         // { path: '/workflow', icon: 'Connection', msIcon: 'schema', tone: 'indigo', title: '测试流水线' }
-      ]
     },
     // 【平台瘦身 2026-10-14】「智能体」入口从菜单移除（页面保留、路由保留但禁止访问）。
     // 恢复方法：取消下一行注释即可（同时把 router/index.ts 中 /agents 的 meta.disabled 去掉）。
@@ -127,6 +135,23 @@ function toggleSidebar() {
   isCollapse.value = !isCollapse.value
 }
 
+/**
+ * 侧边栏菜单跳转（2026-12-17）
+ *
+ * 功能项之间切换时，如果当前有运行中的任务（含审核中），先拦截提示——
+ * 原来工作区内的智能体下拉框在任务执行时是禁用的；现在入口移到了侧边栏，
+ * 同样需要守卫，否则切走后看不到实时进度。
+ */
+function handleMenuSelect(index: string) {
+  if (index === route.path) return
+  const switchingFunction = index.startsWith('/functional/') && route.path.startsWith('/functional/')
+  if (switchingFunction && store.runningCount > 0) {
+    ElMessage.warning('当前任务执行中，请等待任务完成后再切换功能')
+    return
+  }
+  router.push(index)
+}
+
 // 顶部用户菜单
 async function handleUserCommand(command: string) {
   if (command === 'logout') {
@@ -169,9 +194,10 @@ watch(() => store.isLoggedIn, (loggedIn) => {
       </div>
       <el-menu
         :default-active="route.path"
+        :default-openeds="['/functional']"
         :collapse="isCollapse"
-        router
         class="sidebar-menu"
+        @select="handleMenuSelect"
       >
         <template v-for="item in menuItems" :key="item.path">
           <el-sub-menu v-if="item.children && item.children.length" :index="item.path">

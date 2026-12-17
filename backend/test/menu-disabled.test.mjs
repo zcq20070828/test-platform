@@ -67,15 +67,23 @@ t('菜单里不再有这 7 个入口（已被注释）', () => {
   }
 });
 
-t('保留项没被误删（分步测试 / 任务 / 系统设置与管理）', () => {
-  assert.ok(/path: '\/'/.test(APP), '分步测试入口丢失');
-  assert.ok(/title: '分步测试'/.test(APP), '分步测试标题丢失');
+t('保留项没被误删（功能测试 / 任务 / 系统设置与管理）', () => {
+  // 2026-12-17：功能测试下的「分步测试」入口拆成按功能开放的树形菜单
+  assert.ok(/title: '功能测试'/.test(APP), '功能测试分组丢失');
+  assert.ok(/FUNCTIONAL_ENTRIES/.test(APP), '功能测试入口没有从统一配置生成');
+  const ENTRIES = fs.readFileSync(path.join(ROOT, 'frontend', 'src', 'utils', 'functionalEntries.ts'), 'utf8');
+  assert.ok(/agentId: 'test-requirement-analyzer'/.test(ENTRIES) && /title: '测试需求分析'/.test(ENTRIES),
+    '测试需求分析入口丢失');
+  assert.ok(/agentId: 'test-case-generator'/.test(ENTRIES) && /title: '测试用例生成'/.test(ENTRIES),
+    '测试用例生成入口丢失');
+  assert.ok(/agentId: 'ui-e2e-executor'/.test(ENTRIES) && /title: 'UI\/E2E测试'/.test(ENTRIES),
+    'UI/E2E测试入口丢失');
   assert.ok(/path: '\/tasks'/.test(APP), '任务入口丢失');
   assert.ok(/path: '\/admin'/.test(APP), '系统设置与管理入口丢失');
 });
 
 t('保留项的路由没有被禁用', () => {
-  for (const kept of ['/', '/tasks', '/admin', '/profile']) {
+  for (const kept of ['/', '/functional/:agentId', '/tasks', '/admin', '/profile']) {
     const idx = ROUTER.indexOf(`path: '${kept}'`);
     if (idx < 0) continue;
     const next = ROUTER.indexOf("path: '", idx + 10);

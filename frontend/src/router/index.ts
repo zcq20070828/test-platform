@@ -1,6 +1,7 @@
-import { createRouter, createWebHistory } from 'vue-router'
+import { createRouter, createWebHistory, type RouteLocationGeneric } from 'vue-router'
 import { useMainStore } from '@/stores/main'
 import { ElMessage } from 'element-plus'
+import { isFunctionalAgentId, functionalPathOf, resolveDefaultFunctionalAgent } from '@/utils/functionalEntries'
 
 // 路由配置
 const routes = [
@@ -23,8 +24,20 @@ const routes = [
     meta: { requiresAuth: false }
   },
   {
+    // 根路径落到「功能测试」默认（或上次使用的）开放功能（2026-12-17）
     path: '/',
     name: 'Dashboard',
+    redirect: (to: RouteLocationGeneric) => ({
+      path: functionalPathOf(resolveDefaultFunctionalAgent()),
+      query: to.query,
+    }),
+    meta: { requiresAuth: true }
+  },
+  {
+    // 功能测试各功能入口：/functional/test-requirement-analyzer 等
+    // 开放白名单见 utils/functionalEntries.ts（路由守卫同步校验）
+    path: '/functional/:agentId',
+    name: 'FunctionalTest',
     component: () => import('@/views/DashboardView.vue'),
     meta: { requiresAuth: true }
   },
@@ -246,6 +259,12 @@ router.beforeEach((to, _from) => {
   if (to.meta.requiresAdmin && !mainStore.isAdmin) {
     ElMessage.error('需要管理员权限')
     return { name: 'Dashboard' }
+  }
+
+  // 功能测试下未开放的子功能：直接输 URL 也拦住，回落到当前开放的默认功能（2026-12-17）
+  if (to.name === 'FunctionalTest' && !isFunctionalAgentId(to.params.agentId)) {
+    ElMessage.warning('该功能暂未开放')
+    return { path: functionalPathOf(resolveDefaultFunctionalAgent()) }
   }
 
   // 已下线模块（平台瘦身）：路由仍存在但禁止进入，直接拦回首页
