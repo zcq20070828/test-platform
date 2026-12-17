@@ -1327,8 +1327,17 @@ export const useMainStore = defineStore('main', () => {
             actionKind: res.details?.actionKind,
           }
         }
+        // 用户任务串行锁冲突：走 TASK_CONFLICT 提示（等上一个任务收尾），
+        // 不要退化成「任务创建失败」的红框报错
+        if (res.code === 'TASK_CONFLICT') {
+          throw {
+            code: 'TASK_CONFLICT',
+            message: res.message || res.error || '同一用户同一时间只能执行一个任务',
+            status: 409,
+          }
+        }
         // 抛出真实后端错误,供调用方展示具体失败原因(而非笼统的"请确认已登录")
-        throw { code: 'CREATE_FAILED', message: res.error || '任务创建失败', status: 500 }
+        throw { code: res.code || 'CREATE_FAILED', message: res.message || res.error || '任务创建失败', status: 500 }
       }
     } catch (error: any) {
       console.error('[Store] createTask error:', error)

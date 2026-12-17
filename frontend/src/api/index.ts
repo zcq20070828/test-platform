@@ -324,7 +324,21 @@ export const taskApi = {
       body: JSON.stringify(body)
     })
     if (res.success) return { task: res.data!, success: true }
-    return { task: undefined, success: false, error: res.error || '创建任务失败' }
+    // 失败时必须透传 code/message/details（2026-12-17）
+    //
+    // request() 已经把结构化字段带出来了，这里原先把它们丢掉只留 error，
+    // 导致 store.createTask 里的 `res.code === 'INTENT_CONFIRM_REQUIRED'` /
+    // `res.details?.candidates` 永远拿不到值 —— 后端「内容与下拉框冲突 → 409
+    // 候选确认」的弹窗链路从未真正生效，用户看到的是
+    // 「任务创建失败：需要确认任务类型」，TASK_CONFLICT 也退化成普通失败提示。
+    return {
+      task: undefined,
+      success: false,
+      error: res.error || '创建任务失败',
+      code: res.code,
+      message: res.message,
+      details: res.details,
+    }
   },
 
   // 获取所有任务

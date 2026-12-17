@@ -23,6 +23,7 @@ import test from 'node:test';
 const ROOT = path.resolve(import.meta.dirname, '..', '..');
 const SERVER = fs.readFileSync(path.join(ROOT, 'backend', 'server.js'), 'utf8');
 const STORE = fs.readFileSync(path.join(ROOT, 'frontend', 'src', 'stores', 'main.ts'), 'utf8');
+const API = fs.readFileSync(path.join(ROOT, 'frontend', 'src', 'api', 'index.ts'), 'utf8');
 const DASH = fs.readFileSync(path.join(ROOT, 'frontend', 'src', 'views', 'DashboardView.vue'), 'utf8');
 
 /** 派单分支：从 analyzeTaskIntent 调用到「串行」之前的那一段 */
@@ -91,4 +92,29 @@ test('前端：409 弹窗选完后带 agent 重提，不再进意图识别', () 
 test('前端：INTENT_CONFIRM_REQUIRED 不被 409 冲突文案吃掉', () => {
   assert.match(STORE, /if \(error\?\.code === 'INTENT_CONFIRM_REQUIRED'\) \{\s*\n\s*throw error/,
     'intent 确认错误被改写成 TASK_CONFLICT，弹窗分支永远不执行');
+});
+
+/**
+ * 2026-12-17 生产事故：上传需求文档 + 下拉框选「需求分析」→ 内容识别为
+ * api-executor → 后端返回 409 + INTENT_CONFIRM_REQUIRED 候选，前端却弹
+ * 「任务创建失败：需要确认任务类型」。
+ * 根因：request() 已透出 code/message/details，但 taskApi.create 失败分支
+ * 重新组装对象时把它们丢了，只留 error → store 的弹窗分支永远不执行。
+ */
+test('前端：taskApi.create 失败时必须透传 code/message/details', () => {
+  const anchor = API.indexOf("console.log('[taskApi.create] Request body:'");
+  assert.ok(anchor > 0, '找不到 taskApi.create 请求位置');
+  const body = API.slice(anchor, anchor + 1200);
+  assert.match(body, /code: res\.code/, '失败返回丢了 code，store 认不出 INTENT_CONFIRM_REQUIRED');
+  assert.match(body, /message: res\.message/, '失败返回丢了 message（确认弹窗的说明文案）');
+  assert.match(body, /details: res\.details/, '失败返回丢了 details（candidates 拿不到）');
+});
+
+test('前端：store 拿 res.code / res.details 组装候选确认错误', () => {
+  assert.match(STORE, /if \(res\.code === 'INTENT_CONFIRM_REQUIRED'\)/,
+    'store 未按 res.code 识别意图待确认');
+  assert.match(STORE, /candidates: res\.details\?\.candidates \|\| \[\]/,
+    'store 没从 res.details 取候选');
+  assert.match(STORE, /if \(res\.code === 'TASK_CONFLICT'\)/,
+    'store 未按 res.code 识别任务锁冲突（会退化成「任务创建失败」）');
 });
