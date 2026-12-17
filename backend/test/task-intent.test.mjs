@@ -119,6 +119,38 @@ t('用户明确指定智能体时不走识别', () => {
   assert.strictEqual(r.agentId, 'test-reporter');
 });
 
+t('★ 需求文档正文的业务词不得把需求分析带偏成 AI质量审核（2026-12-17 生产）', () => {
+  // 生产实测：上传《统一门户敏感词检测需求说明书.docx》+ 下拉框选「需求分析」，
+  // 正文里「敏感词检测×4」把 ai-quality-reviewer-1 顶到 4.66 分 → 与下拉框冲突
+  // → 409 候选确认 → 前端旧封装丢字段后只弹「任务创建失败」。
+  const doc = [
+    '【用户上传的文档内容】',
+    '=== 附件: 统一门户敏感词检测需求说明书.docx (docx, 约 1300 token) ===',
+    '统一门户敏感词检测',
+    '需求说明书',
+    '功能设计',
+    '业务流程图',
+    '数据要素',
+    '原型界面',
+    '提供扁平化的敏感词管理列表，支持批量导入敏感词，帖子提交时进行敏感词检测并提示。',
+  ].join('\n');
+  const r = TI.analyzeTaskIntent(doc, {});
+  assert.strictEqual(r.confident, true, `需求说明书应能自动确认，实际：${r.reason}`);
+  assert.strictEqual(r.agentId, 'test-requirement-analyzer',
+    `需求说明书被带偏成了 ${r.agentId}（${r.reason}）`);
+  // 「敏感词检测」也不再是意图识别关键词（产品功能名，不是「让我做质量审核」）
+  const s = TI.scoreAgents('敏感词检测');
+  assert.ok(!s.some((x) => x.agent === 'ai-quality-reviewer-1' && x.score > 0),
+    '「敏感词检测」仍被当成 AI质量审核 意图');
+});
+
+t('需求文档类关键词可识别：需求说明书/需求文档/PRD', () => {
+  for (const kw of ['需求说明书', '需求文档', '需求规格说明书', '产品需求', 'PRD']) {
+    const r = TI.analyzeTaskIntent(`请基于这份${kw}做测试需求分析`);
+    assert.strictEqual(r.agentId, 'test-requirement-analyzer', `「${kw}」没识别为需求分析：${r.agentId}`);
+  }
+});
+
 // ---------------- C) 候选 ----------------
 console.log('\n-- C. 候选 --');
 
