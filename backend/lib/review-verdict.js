@@ -626,6 +626,10 @@ export function collectUnionIssues(results) {
 export function decideReviewVerdictByDensity(results, options = {}) {
   const list = (Array.isArray(results) ? results : []).filter(Boolean);
   const gatePassed = options.gatePassed === true;
+  // 该交付物是否适用用例门禁（2026-12-17）：需求分析/测试报告等非用例类
+  // 交付物没有用例门禁快照，gatePassed 恒为 false 只是因为「门禁不适用」，
+  // 文案不能写成「门禁客观检查未通过（未过项：…）」误导用户。
+  const gateApplicable = options.gateApplicable !== false;
   const totalCases = Number(options.totalCases) || 0;
   const threshold = Number(options.threshold ?? 80);
   const majorLimit = Number(options.majorDensityLimit ?? 0.03);
@@ -734,7 +738,9 @@ export function decideReviewVerdictByDensity(results, options = {}) {
         passed: true,
         verdict: 'inconclusive',
         reviewed: false,
-        reason: `有效审核结果不足（${validScores.length}/${list.length}${reviewerFailures ? `，其中 ${reviewerFailures} 条为审核自身失败` : ''}），门禁未达标但无法据审核判定，已放行并告警`,
+        reason: gateApplicable
+          ? `有效审核结果不足（${validScores.length}/${list.length}${reviewerFailures ? `，其中 ${reviewerFailures} 条为审核自身失败` : ''}），门禁未达标但无法据审核判定，已放行并告警`
+          : `有效审核结果不足（${validScores.length}/${list.length}${reviewerFailures ? `，其中 ${reviewerFailures} 条为审核自身失败` : ''}），无法据审核判定，已放行并告警`,
       };
     }
     const passed = median != null && median >= threshold;
@@ -743,8 +749,12 @@ export function decideReviewVerdictByDensity(results, options = {}) {
       passed,
       verdict: passed ? 'passed' : 'failed',
       reason: passed
-        ? `门禁客观检查未通过${gateFailText}，但审核中位数 ${median} ≥ ${threshold}（评分 ${validScores.join(', ')}）：按审核结论放行，门禁未过项请人工确认`
-        : `门禁客观检查未通过${gateFailText}，审核中位数 ${median} < ${threshold}（评分 ${validScores.join(', ')}）`,
+        ? (gateApplicable
+          ? `门禁客观检查未通过${gateFailText}，但审核中位数 ${median} ≥ ${threshold}（评分 ${validScores.join(', ')}）：按审核结论放行，门禁未过项请人工确认`
+          : `审核中位数 ${median} ≥ ${threshold}（评分 ${validScores.join(', ')}）：审核通过（该交付物不适用用例门禁）`)
+        : (gateApplicable
+          ? `门禁客观检查未通过${gateFailText}，审核中位数 ${median} < ${threshold}（评分 ${validScores.join(', ')}）`
+          : `审核中位数 ${median} < ${threshold}（评分 ${validScores.join(', ')}）：审核未通过`),
     };
   }
 

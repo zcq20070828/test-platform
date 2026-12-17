@@ -859,6 +859,28 @@ function tableRowsWithAllCells(text, requiredCol) {
   return { header, rows };
 }
 
+/** 解析文档里全部 Markdown 表格（2026-12-17：需求分析的跨表一致性规则需要） */
+function allMarkdownTables(text) {
+  const lines = String(text || '').split(/\r?\n/);
+  const tables = [];
+  for (let i = 0; i < lines.length - 1; i += 1) {
+    if (!/^\s*\|.*\|\s*$/.test(lines[i]) || !/^\s*\|.*\|\s*$/.test(lines[i + 1])) continue;
+    const header = lines[i].trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
+    const sepCells = lines[i + 1].trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
+    if (!sepCells.every((c) => /^:?-{2,}:?$/.test(c.replace(/\s+/g, '')))) continue;
+    const rows = [];
+    let j = i + 2;
+    while (j < lines.length && /^\s*\|.*\|\s*$/.test(lines[j])) {
+      const cells = lines[j].trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
+      if (!/^[-:\s|]+$/.test(cells.join(''))) rows.push(cells);
+      j += 1;
+    }
+    tables.push({ header, rows });
+    i = j - 1;
+  }
+  return tables;
+}
+
 const REQUIREMENT_ANALYSIS_EXTRA_RULES = [
   {
     id: 'testabilityNoOpenCl',
@@ -949,6 +971,101 @@ const REQUIREMENT_ANALYSIS_EXTRA_RULES = [
       if (!declared.length) return true;
       const allowed = Math.max(2, Math.round(actual * 0.05));
       return declared.every((n) => Math.abs(n - actual) <= allowed);
+    },
+  },
+  // ── 以下三条来自 2026-12-17 三个 78 分需求分析任务的审核共识 ──
+  // 三个审核员稳定扣在：接口表没有关联 FR 映射 / 追溯矩阵把 API 合并一行或漏 NFR /
+  // 可测试性整列留空框。均属确定性可判的结构问题，纳入规则门禁守住。
+  {
+    id: 'apiFrMapping',
+    category: 'traceability',
+    severity: 'major',
+    weight: 15,
+    desc: '接口需求清单缺少「关联功能需求」列，或存在未映射 FR 的接口',
+    check: (t) => {
+      const apiTable = allMarkdownTables(t).find((tb) => tb.header.some((c) => c.includes('接口编号')));
+      if (!apiTable || !apiTable.rows.length) return true;
+      const mapIdx = apiTable.header.findIndex((c) => /关联功能需求|对应功能需求|关联\s*FR|对应\s*FR|服务.*功能需求/.test(c));
+      if (mapIdx < 0) return false;
+      return apiTable.rows.every((cells) => {
+        const v = String(cells[mapIdx] || '').trim();
+        return v && !/^(?:待确认|待补充|待定|—|-|\/|无|未映射)$/.test(v);
+      });
+    },
+  },
+  {
+    id: 'nfrFrMapping',
+    category: 'traceability',
+    severity: 'major',
+    weight: 15,
+    desc: '非功能需求清单缺少「关联功能需求」列或未标注约束/验证哪些 FR',
+    check: (t) => {
+      const nfrTable = allMarkdownTables(t).find((tb) => tb.header.some((c) => c.includes('需求编号'))
+        && tb.header.some((c) => c.includes('需求类型'))
+        && !tb.header.some((c) => c.includes('覆盖状态')));
+      if (!nfrTable || !nfrTable.rows.length) return true;
+      const mapIdx = nfrTable.header.findIndex((c) => /关联功能需求|对应功能需求|关联\s*FR|对应\s*FR/.test(c));
+      if (mapIdx < 0) return false;
+      return nfrTable.rows.every((cells) => {
+        const v = String(cells[mapIdx] || '').trim();
+        return v && !/^(?:待确认|待补充|待定|—|-|\/|无|未映射)$/.test(v);
+      });
+    },
+  },
+  {
+    id: 'traceabilityComplete',
+    category: 'traceability',
+    severity: 'major',
+    weight: 15,
+    desc: '需求追溯矩阵未逐条覆盖全部 FR/NFR/API（存在合并行或漏行）',
+    check: (t) => {
+      const tables = allMarkdownTables(t);
+      const ids = new Set();
+      for (const tb of tables) {
+        const isMatrix = tb.header.some((c) => c.includes('测试方案') || c.includes('覆盖状态'));
+        if (isMatrix) continue;
+        const idIdx = tb.header.findIndex((c) => c.includes('需求编号') || c.includes('接口编号'));
+        if (idIdx < 0) continue;
+        for (const cells of tb.rows) {
+          const id = String(cells[idIdx] || '').trim();
+          if (/^(?:FR|NFR|API)-\d+$/.test(id)) ids.add(id);
+        }
+      }
+      if (!ids.size) return true;
+      const matrix = tables.find((tb) => tb.header.some((c) => c.includes('需求编号')) && (tb.header.some((c) => c.includes('测试方案')) || tb.header.some((c) => c.includes('覆盖状态'))));
+      if (!matrix) return false;
+      const matrixIds = new Set();
+      for (const cells of matrix.rows) {
+        const id = String(cells[0] || '').trim();
+        // 合并行（API-001~API-009 / NFR-001～NFR-006）直接判不合格
+        if (/^(?:FR|NFR|API)-\d+\s*[~～\-—至]\s*(?:FR|NFR|API)-\d+$/i.test(id)) return false;
+        if (/^(?:FR|NFR|API)-\d+$/.test(id)) matrixIds.add(id);
+      }
+      for (const id of ids) if (!matrixIds.has(id)) return false;
+      return true;
+    },
+  },
+  {
+    id: 'testabilityChecked',
+    category: 'placeholder',
+    severity: 'major',
+    weight: 15,
+    desc: '功能/非功能需求「可测试性」列缺失或仍是未勾选空框',
+    check: (t) => {
+      const tables = allMarkdownTables(t).filter((tb) => tb.header.some((c) => c.includes('需求编号'))
+        && tb.header.some((c) => c.includes('验收标准'))
+        && !tb.header.some((c) => c.includes('测试方案') || c.includes('覆盖状态')));
+      if (!tables.length) return true;
+      for (const tb of tables) {
+        const idx = tb.header.findIndex((c) => c.includes('可测试性'));
+        if (idx < 0) return false; // NFR 表也必须有可测试性列，与 FR 表同口径
+        for (const cells of tb.rows) {
+          const v = String(cells[idx] || '').trim();
+          const checked = /[☑✓√]/.test(v) || (/可测试|不可测试/.test(v) && !/[□☐]/.test(v));
+          if (!checked) return false;
+        }
+      }
+      return true;
     },
   },
 ];
