@@ -83,6 +83,31 @@ t('sign 值写成「按规则计算」这类说明不误判', () => {
   assert.strictEqual(r.overLimit, false, '说明性取值被误判');
 });
 
+t('异常/边界用例故意用非法 sign 作为输入 → 不误判（实测 7910c01c）', () => {
+  const mk = (id, layer, name, input) => ({
+    ...mkCase(id, input),
+    layer,
+    name,
+    expected: '接口拒绝该非法输入（不返回成功码 103000）',
+  });
+  const cases = [
+    mk('DC-031', '异常', '错误推测-sign-超长输入', 'sign="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef01"'),
+    mk('DC-032', '异常', '错误推测-sign-特殊字符', 'sign="!@#$%^&*()_+<>?/\\~`"'),
+    mk('DC-034', '异常', '错误推测-sign-XSS 载荷', 'sign="<script>alert(1)</script>"'),
+    mk('DC-035', '异常', '错误推测-sign-全角/emoji', 'sign="测试😀ＡＢＣ"'),
+    mk('UD-005', '边界', '用户-会话超时与重复登录被正确处理', 'sign="00000000000000000000000000000000"'),
+  ];
+  const r = checkSignFormat(cases, SRC);
+  assert.strictEqual(r.overLimit, false, `负向用例被误判：${JSON.stringify(r.violations)}`);
+  assert.ok(r.skippedNegative >= 5, `负向用例跳过计数不对：${r.skippedNegative}`);
+});
+
+t('正向用例（正常层）的非法 sign 仍需判违规', () => {
+  const c = { ...mkCase('TC-003', 'sign="!@#$%^&*()_+<>?/\\~`"'), layer: '正常', name: '正常调用' };
+  const r = checkSignFormat([c], SRC);
+  assert.strictEqual(r.overLimit, true, '正常层非法 sign 被放过了');
+});
+
 // ---- ② 覆盖表完整性 ----
 
 t('覆盖表引用了不存在的用例号 → 判不合格', () => {

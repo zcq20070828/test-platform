@@ -662,12 +662,44 @@ function renderRuleConditions(rule, labelMap, withYesNo) {
   }).join(' 且 ');
 }
 
-function renderRuleExpectation(actions, input) {
-  const names = actions.join('、');
+/**
+ * 效果编号 → 业务名称（2026-12-18）
+ *
+ * 模型常把 effects 写成 `{id:'E1', name:'resultcode=130082 clientId 不能为空'}`，
+ * 而 rules 里 actions 只写 `{E1:true}`。旧实现直接拼 actions 的 key，
+ * 预期就成了「产生结果：E1」——执行者不知道 E1 是什么，还会被落地补强
+ * 误追加「业务成功码 103000」，失败规则被断言成成功。
+ * 有 name 时必须用 name；没有 name 才退回编号。
+ */
+function effectLabelMap(effects) {
+  const m = new Map();
+  for (const e of toArray(effects)) {
+    if (!e || e.id == null) continue;
+    const name = String(e.name || e.desc || '').trim();
+    if (name && name !== String(e.id)) m.set(String(e.id), name);
+  }
+  return m;
+}
+
+function resolveRuleActionNames(actions, effectMap) {
+  return (Array.isArray(actions) ? actions : [])
+    .map((a) => {
+      const k = String(a);
+      return (effectMap && effectMap.get(k)) || k;
+    })
+    .filter(Boolean);
+}
+
+function renderRuleExpectation(actions, input, effectMap = null) {
+  const names = resolveRuleActionNames(actions, effectMap).join('、');
   if (!names) return '不产生任何结果';
   const okCode = input && input.successCode && input.successCode.code;
   const isSuccess = /成功|通过|正常|允许|接受|有效/.test(names);
-  const isFail = /失败|拒绝|错误|异常|不允许|拦截|非法/.test(names);
+  const isFail = /失败|拒绝|错误|异常|不允许|拦截|非法|不能为空|缺失|不合法|越界|超限/.test(names);
+  // 效果名称里已写明具体码值（resultcode=130082 / code=103101）时原样保留，
+  // 这是最可判定的断言，不要再补「成功码」。
+  const statedCode = names.match(/(?:result_?code|code)\s*[=:：]\s*["“]?(\d{3,8})["”]?/i);
+  if (statedCode) return `产生结果：${names}（可判定：${statedCode[0]}）`;
   if (isSuccess && okCode) return `产生结果：${names}（resultcode=${okCode}）`;
   if (isFail) {
     return okCode
@@ -702,6 +734,7 @@ function genCauseEffect(input) {
   }
   const cases = [];
   const labelMap = causeLabelMap(causes);
+  const effectMap = effectLabelMap(effects);
   for (const rule of rules) {
     const condText = renderRuleConditions(rule, labelMap, false) || '(无条件)';
     /**
@@ -721,10 +754,10 @@ function genCauseEffect(input) {
       : '条件组合';
     cases.push(makeCase('causeEffect', {
       name: `因果图-规则${rule.id}（${shortName}）`,
-      dimension: /状态|流程|流转|审批/i.test(String(rule.actions.join(''))) ? '③ 流程' : '② 数据',
+      dimension: /状态|流程|流转|审批/i.test(resolveRuleActionNames(rule.actions, effectMap).join('')) ? '③ 流程' : '② 数据',
       layer: '正常',
       input: condText,
-      expected: renderRuleExpectation(rule.actions, input),
+      expected: renderRuleExpectation(rule.actions, input, effectMap),
       priority: '高',
       trace: `因果规则 ${rule.id}`,
       ruleSig: ruleSignature(rule),
@@ -748,7 +781,7 @@ function genCauseEffect(input) {
          * 二选一，执行者不知道该按哪个验收，审核判 assertion major。
          * 改用「不产生本条动作」这个**可观察否证**：本条规则的动作名不在响应里出现。
          */
-        expected: `不产生本条结果：响应/页面中不出现「${rule.actions.join('、') || '本条动作'}」对应的提示或状态变更`,
+        expected: `不产生本条结果：响应中不出现「${resolveRuleActionNames(rule.actions, effectMap).join('、') || '本条动作'}」对应的提示或状态变更`,
         priority: '中',
         trace: `因果规则 ${rule.id} 取反`,
         ruleSig: '',
@@ -775,6 +808,7 @@ function genDecisionTable(input) {
   }
   const cases = [];
   const labelMap = causeLabelMap(input && input.causes);
+  const effectMap = effectLabelMap(input && input.effects);
   for (const rule of rules) {
     const condText = renderRuleConditions(rule, labelMap, true) || '(默认)';
     // 与因果图同理：名称只放条件摘要，完整条件在输入列（2026-12-03）
@@ -786,10 +820,10 @@ function genDecisionTable(input) {
       : '条件组合';
     cases.push(makeCase('decisionTable', {
       name: `判定表-规则${rule.id}（${dtShort}）`,
-      dimension: /状态|流程|流转|审批/i.test(String(rule.actions.join(''))) ? '③ 流程' : '② 数据',
+      dimension: /状态|流程|流转|审批/i.test(resolveRuleActionNames(rule.actions, effectMap).join('')) ? '③ 流程' : '② 数据',
       layer: '正常',
       input: `条件：${condText}`,
-      expected: renderRuleExpectation(rule.actions, input),
+      expected: renderRuleExpectation(rule.actions, input, effectMap),
       priority: '高',
       trace: `判定表规则列 ${rule.id}`,
       ruleSig: ruleSignature(rule),

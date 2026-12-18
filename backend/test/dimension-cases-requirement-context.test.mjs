@@ -192,10 +192,16 @@ t('被测对象名不吃文档包裹标记', () => {
   assert.ok(!/用户上传的文档内容/.test(gen.stats.target), `把标记当成了被测对象：${gen.stats.target}`);
 });
 
-t('服务端在调用 9dem-executor 前注入需求上下文', () => {
+t('服务端在调用 9dem-executor 前注入需求上下文（即使模型自带也要覆盖）', () => {
   const server = fs.readFileSync(path.join(BACKEND, 'server.js'), 'utf8');
-  assert.ok(/skillId === '9dem-executor' && !a\.requirementContext/.test(server),
-    '未注入 requirementContext');
+  assert.ok(/if \(skillId === '9dem-executor'\) \{/.test(server),
+    '未在 9dem-executor 调用前注入 requirementContext');
+  // 2026-12-17：模型自带精简 requirementContext 时曾绕过服务端注入，
+  // 导致维度适用性只拿到模型的一句 task 概述、错误豁免 ⑤ 安全
+  assert.ok(!/skillId === '9dem-executor' && !a\.requirementContext/.test(server),
+    '仍允许模型自带 requirementContext 绕过服务端权威上下文');
+  assert.ok(/a\.requirementContext = \{ \.\.\.modelCtx, \.\.\.ctx \}/.test(server),
+    '服务端上下文未覆盖/合并不完整');
   assert.ok(/deriveRequirementContext/.test(server), '未调用提取器');
   assert.ok(/ctxMod\.default \|\| ctxMod/.test(server), 'CJS 模块未从 default 取函数');
 });
@@ -380,7 +386,7 @@ t('有长度定义时超长用例仍生成且长度合理', () => {
 t('需求上下文在工具调用时就缓存（落地早于门禁循环）', () => {
   const server = fs.readFileSync(path.join(BACKEND, 'server.js'), 'utf8');
   assert.ok(/let toolRequirementContext = null/.test(server), '没有缓存变量');
-  assert.ok(/toolRequirementContext = ctx/.test(server), '工具调用时未保存上下文');
+  assert.ok(/toolRequirementContext = a\.requirementContext/.test(server), '工具调用时未保存上下文');
 });
 
 t('design-methods 的正交断言不再写死 code=0', () => {

@@ -87,7 +87,7 @@ function deambiguateAssertion(text, dir, reqCtx) {
    * 两者都写死为单值，不再出现「或」。
    */
   const hasConcrete = /\b[1-5]\d{2}\b/.test(s)
-    || /状态码|返回码|错误码|业务码|响应码/.test(s)
+    || /状态码|返回码|错误码|业务码|响应码|失败码/.test(s)
     || /"[^"]*"|「[^」]*」/.test(s);
   if (!hasConcrete) {
     const fallback = dir === 'fail'
@@ -161,8 +161,10 @@ function assessDimensionApplicability(taskText, dimKey) {
  * 这正是历史踩过的坑（D1 断言成功、D3/D4 断言失败共用一份输入）。
  */
 function probeExpectationDirection(assertion) {
-  const s = String(assertion || '');
-  if (/失败|拒绝|报错|拦截|不允许|不得|不通过|4xx|5xx|错误码|异常提示|被拒/.test(s)) return 'fail';
+  // 先去「不返回 5xx / 无 5xx」这类否定表述，否则正向断言会被当成失败分支
+  // （PF-003 大数据量正向用例因此被补成「失败时返回错误码」）
+  const s = String(assertion || '').replace(/(?:不返回|不出现|无|非|不得返回)\s*(?:HTTP\s*)?(?:[1-5]\d{2}|[1-5]xx)/g, '');
+  if (/失败|拒绝|报错|拦截|不允许|不得|不通过|4xx|5xx|错误码|失败码|异常提示|被拒|未认证|鉴权失败|401|403/.test(s)) return 'fail';
   if (/成功|正常返回|返回\s*2xx|业务成功码|成功码|返回\s*200/.test(s)) return 'ok';
   return 'other';
 }
@@ -406,6 +408,42 @@ function deforeignize(text, shape, opts = {}) {
   const s = lexicalOnly ? { ...shape, hasUI: true } : shape;
   let out = String(text || '');
   if (!out) return out;
+
+  /**
+   * 接口型需求：先去「编造场景」原句（2026-12-18）
+   *
+   * 必须放在通用的「页面→响应」「401→未认证错误码」之前，否则原句已被改写、
+   * 整句规则永远匹配不上（实测它曾因 lexicalOnly 绕过 !hasUI 分支而整段漏网）。
+   * d7f810e5 三审每轮点名：UD-005 多设备登录/会话超时文案、OD-001 页面提交成功、
+   * SD-001 {"error":"unauthorized"}、PF-003 10000 条分页导出、TM-003 409 冲突。
+   */
+  if (!s.hasUI) {
+    out = out
+      .replace(/页面跳转至登录页；接口返回 401，响应体为 \{"error":"未认证"\}，不返回任何业务数据/g,
+        '接口返回未认证错误码（鉴权失败），响应体不含任何业务数据')
+      .replace(/响应体为\s*\{"error":"(?:unauthorized|未认证)"\}，不返回任何业务字段/g, '响应体不含任何业务字段')
+      .replace(/响应体为\s*\{"error":"(?:unauthorized|未认证)"\}/g, '响应体不含任何业务字段')
+      .replace(/原设备提示「已在其他设备登录」并跳转登录页；超时后保存返回 401，页面提示「登录已过期」/g,
+        '凭据失效或过期后再次调用接口返回鉴权失败码与明确错误描述，不返回业务数据')
+      .replace(/同一账号在第二台设备登录，然后在原设备继续操作；另在会话超时后再点保存/g,
+        '使用失效或过期凭据再次发起同一接口调用，另在会话超时后重复同一请求')
+      .replace(/使用已登录的普通用户账号访问该功能主页面，并完成一次核心操作/g,
+        '使用有效凭据调用被测接口并完成一次核心操作')
+      .replace(/页面正常加载；接口返回 HTTP 200；核心操作返回业务成功码 code=0，结果列表中包含本次新增的记录/g,
+        '接口返回 HTTP 200 且返回业务成功码；响应体包含本次操作对应的业务字段；数据库对应表记录与输入一致')
+      .replace(/填写合法数据后点击提交按钮，等待页面反馈/g,
+        '按字段规格构造合法请求体并调用被测接口')
+      .replace(/接口返回 200，响应体 code=0，页面提示「提交成功」，数据库新增 1 条记录/g,
+        '接口返回业务成功码，数据库新增 1 条记录且字段值与输入一致')
+      .replace(/提交后立即关闭页面并刷新，然后重新进入该功能查看数据状态/g,
+        '提交后断开并重新调用查询接口查看数据状态')
+      .replace(/重新进入后列表接口返回 HTTP 200 且该条记录仅出现 1 次（记录数=1）；草稿接口返回 200 并带回已填字段值，页面输入框仍保留原内容/g,
+        '重新查询接口返回 HTTP 200 且该条记录仅出现 1 次（记录数=1）；重复提交同一请求不产生重复记录')
+      .replace(/构造 10000 条数据后查询列表第 1 页与第 500 页，并导出全量数据/g,
+        '构造大数据量数据后按分页或批量方式查询，并核对响应与容量上限提示')
+      .replace(/两个标签页各自收到明确结果；数据库产生 2 条独立记录，或返回冲突提示 409，不出现静默覆盖/g,
+        '两次并发请求各自给出明确结果；数据库不出现静默覆盖或重复记录');
+  }
 
   // 交易域
   if (!s.hasCommerce) {
@@ -890,6 +928,21 @@ function generateDimensionCases(params = {}) {
     ? params.requirementContext
     : deriveRequirementContext(params.task || '');
 
+  /**
+   * 维度适用性必须看完整需求原文，而不是模型自己概括的一句 task（2026-12-17）。
+   *
+   * 实测 7910c01c：模型后续调 9dem_executor 时 task 只写了「获取九维必测点」，
+   * 原文里明明有 sign/授权/token，applyDimensionApplicability 却判定「原文未涉及鉴权」
+   * 把 ⑤ 安全维度整维豁免，门禁一直卡在「缺层级 ⑤ 安全」。
+   * 服务端会把完整需求原文塞进 requirementContext.sourceText；优先用它。
+   */
+  const applicabilityText = String(
+    (reqCtx && (reqCtx.sourceText || reqCtx._text))
+    || params.requirementText
+    || params.task
+    || ''
+  );
+
   // 需求形态：决定探针里的场景假设是否成立（2026-11-26）
   //
   // 只在「需求上下文确实可用」时才做改写。信息量极少的输入（如一句
@@ -918,11 +971,20 @@ function generateDimensionCases(params = {}) {
    *     否则交付物里全是别的业务域的词，审核与执行者都无法判断该测什么。
    * 所以词汇改写改用 detectShape 的**实际检测结果**，与 hasAny 无关。
    */
+  /**
+   * 形态检测用完整需求原文（2026-12-18）
+   *
+   * 之前只看 params.task（模型自己写的一句话概述），实测 d7f810e5 后续调用
+   * 的 task 是「托管系统技术方案：网络环境与终端环境九维必测点」：
+   * 一句话里没有接口路径 → detectHasUI 误判为有 UI → UI/页面类断言全部保留。
+   * 服务端会把完整原文放在 requirementContext.sourceText；优先用它。
+   */
+  const shapeSrc = applicabilityText || String(params.task || '');
   const shape = reqCtx && reqCtx.hasAny
-    ? { ...detectShape(params.task || ''), _reqText: String(params.task || '') }
+    ? { ...detectShape(shapeSrc), _reqText: shapeSrc }
     : { ...PERMISSIVE_SHAPE };
   // 词汇层形状：永远按原文实际检测（hasAny=false 时更该做，因为信息更少）
-  const lexicalShape = { ...detectShape(params.task || ''), _reqText: String(params.task || '') };
+  const lexicalShape = { ...detectShape(shapeSrc), _reqText: shapeSrc };
   if (reqCtx && reqCtx.hasAny) {
     // 状态机不能靠关键词判：需求里出现「状态」「流转」字样很常见
     // （「解绑后状态置 0」「状态字段」），但那不是状态机。
@@ -1013,7 +1075,7 @@ function generateDimensionCases(params = {}) {
     // 适用性过滤（2026-12-14）：原文没有这类场景就不生成对应探针，
     // 改成交付物里的豁免声明。否则「登录功能」会带出长连接重连、越权、
     // 多浏览器兼容这类需求外用例，审核判 major 且与豁免声明自相矛盾。
-    const applicability = assessDimensionApplicability(params.task || '', dim.key);
+    const applicability = assessDimensionApplicability(applicabilityText, dim.key);
     if (!applicability.applicable) {
       waivers.push({
         key: dim.key,
@@ -1047,13 +1109,25 @@ function generateDimensionCases(params = {}) {
     const seenSignatures = new Set();
     probes.forEach((p, idx) => {
       const layer = normalizeLayer(p.layer, dim.requiredLayers);
-      const dir = probeExpectationDirection(p.assertion);
       const seq = String(idx + 1).padStart(3, '0');
 
-      // 探针自带的场景假设先按需求形态去异域化（2026-11-26，保留原逻辑）
-      const pTitle = deforeignize(p.title, lexicalShape, { lexicalOnly: true });
-      const pActionRaw = deforeignize(p.action, lexicalShape, { lexicalOnly: true });
-      const pAssertion = deforeignize(p.assertion, lexicalShape, { lexicalOnly: true });
+      // 探针自带的场景假设先按需求形态去异域化（2026-11-26）
+      // 标题必须走 lexicalOnly：判定侧用探针 title 的关键词判覆盖
+      // （「锁屏」「多标签」「长连接」等），整句改写会把关键词改没、覆盖假性下降。
+      // 但动作/断言**不能**走 lexicalOnly —— 否则 !hasUI 的 UI 改写全被跳过，
+      // 接口型需求仍会产出「原设备提示已在其他设备登录」「{"error":"unauthorized"}」
+      // 「构造 10000 条数据分页导出」这类需求外断言（实测 d7f810e5 三审每轮点名）。
+      let pTitle = deforeignize(p.title, lexicalShape, { lexicalOnly: true });
+      if (!lexicalShape.hasUI) {
+        // 标题保留判定关键词（大数据量/批量），去掉接口型需求不存在的「分页导出」场景词
+        pTitle = pTitle.replace(/大数据量与分页导出上限/g, '大数据量与批量处理上限');
+      }
+      const pActionRaw = deforeignize(p.action, lexicalShape);
+      const pAssertion = deforeignize(p.assertion, lexicalShape);
+      const adaptedAssertion = adaptAssertion(pAssertion, reqCtx);
+      // 方向要在改写后判定（2026-12-18）：原文「返回 401 / 未认证」改写为
+      // 「返回鉴权失败码」后，旧方向函数认不出 401 会把它当正向，兜底还追加成功码 103000。
+      const dir = probeExpectationDirection(adaptedAssertion);
       // 「该功能」换成真实被测对象；动作落到真实接口
       const action = adaptSteps(pActionRaw.split('该功能').join(target || '被测功能'), p, reqCtx, target);
 
@@ -1076,7 +1150,7 @@ function generateDimensionCases(params = {}) {
           ? `记录 ${call} 的响应状态码、响应体字段值与数据变化`
           : '记录响应状态码、响应体字段值与数据变化');
 
-      const expected = deambiguateAssertion(adaptAssertion(pAssertion, reqCtx), dir, reqCtx);
+      const expected = deambiguateAssertion(adaptedAssertion, dir, reqCtx);
 
       /**
        * 关联需求（2026-12-15 口径调整，用户要求）
@@ -1195,6 +1269,7 @@ function renderChecklist(checklist, options = {}) {
 
 module.exports = {
   generateDimensionCases,
+  assessDimensionApplicability,
   renderChecklist,
   adaptAssertion,
   adaptSteps,

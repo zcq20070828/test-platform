@@ -14493,6 +14493,75 @@ function reconcileDeclaredTotal(text, actual) {
   return { text: out, patched };
 }
 
+/**
+ * 用例统计分项按实际用例重算（2026-12-18）
+ *
+ * 实测任务 d7f810e5：删掉 12 条兼容性用例后只改了「总计 126」，
+ * 「按设计方法/按维度/高/中/低优先级」分项合计仍是 84，还留着
+ * 「差额 4 条为兼容性维度 12 条」这种自相矛盾的说明——
+ * 审核判 format major「统计 126 与分项 84 不符」。
+ * 只改写「- 按设计方法：…」「- 按维度：…」「- 高优先级：n 个」这几行，
+ * 其余正文不动。
+ */
+function reconcileStatsBreakdown(text, cases) {
+  const list = Array.isArray(cases) ? cases : [];
+  if (!list.length) return { text, patched: 0 };
+  const METHODS = ['等价类划分法', '边界值分析法', '因果图法', '判定表法', '正交试验法', '错误推测法', '场景法', '状态迁移法', '功能图法'];
+  const DIMS = ['① 用户', '② 数据', '③ 流程', '④ 操作', '⑤ 安全', '⑥ 性能', '⑦ 网络环境', '⑧ 终端环境', '⑨ 兼容性'];
+  const methodCount = Object.fromEntries(METHODS.map((m) => [m, 0]));
+  const dimCount = Object.fromEntries(DIMS.map((d) => [d, 0]));
+  const priCount = { 高: 0, 中: 0, 低: 0 };
+  for (const c of list) {
+    const dim = String(c.dimension || '');
+    const markMatch = dim.match(/[①②③④⑤⑥⑦⑧⑨]/);
+    if (markMatch) {
+      const hit = DIMS.find((d) => d.startsWith(markMatch[0]));
+      if (hit) dimCount[hit] += 1;
+    }
+    const after = dim.split('/').slice(1).join('/');
+    const primary = after.split('+')[0].trim();
+    if (primary && primary in methodCount) methodCount[primary] += 1;
+    else if (primary) {
+      const hit = METHODS.find((m) => primary.startsWith(m));
+      if (hit) methodCount[hit] += 1;
+    }
+    const pr = String(c.priority || '').trim();
+    if (pr in priCount) priCount[pr] += 1;
+  }
+  const total = list.length;
+  let patched = 0;
+  let out = String(text || '');
+  // 模型常写「故合计=总数 84」「差额 4 条为…」这类算术自相矛盾的括注，一并纠正
+  out = out.replace(/^([^\n]*(?:总计|合计)[^\n]*)$/m, (m) => {
+    if (/差额/.test(m)) {
+      patched += 1;
+      return m.replace(/[（(][^（()）]*差额[^（()）]*[)）]/, `（去重后 ${total} 条，分项见下）`);
+    }
+    return m;
+  });
+  out = out.replace(/^(- \s*按设计方法[：:]).*$/m, (m, pre) => {
+    patched += 1;
+    return `${pre}${METHODS.map((x) => `${x} ${methodCount[x]} 个`).join(' / ')}（按主方法计，合计 ${total}）`;
+  });
+  out = out.replace(/^(- \s*按维度[：:]).*$/m, (m, pre) => {
+    patched += 1;
+    return `${pre}${DIMS.map((d) => `${d} ${dimCount[d]}`).join(' / ')}`;
+  });
+  out = out.replace(/^(- ?\**高优先级\**[：:]).*$/m, (m, pre) => {
+    patched += 1;
+    return `${pre}${priCount['高']} 个`;
+  });
+  out = out.replace(/^(- ?\**中优先级\**[：:]).*$/m, (m, pre) => {
+    patched += 1;
+    return `${pre}${priCount['中']} 个`;
+  });
+  out = out.replace(/^(- ?\**低优先级\**[：:]).*$/m, (m, pre) => {
+    patched += 1;
+    return `${pre}${priCount['低']} 个`;
+  });
+  return { text: out, patched };
+}
+
 function buildApiTestCasesMarkdown(apis, existingText = '', reqCtx = null) {
   const rows = buildApiTestCaseRows(apis, existingText, reqCtx);
   if (!rows.length) return '';
@@ -14600,6 +14669,16 @@ function strengthenAssertion(expected, c, rowCtx, reqCtx = null) {
    */
   const UI_ASSERT = /页面(?:加载|渲染|展示|跳转)|元素可见|关键元素|按钮可见|控制台无\s*JS|无\s*JS\s*报错/;
   if (UI_ASSERT.test(e)) return e;
+
+  /**
+   * 因果图/判定表用例里只有效果编号（「产生结果：E1」）时，绝不补成功码（2026-12-18）
+   *
+   * 实测任务 d7f810e5：design-methods 旧实现把效果编号当名称输出，
+   * 失败规则（clientId 为空→130082）因此被这里当成正常分支，
+   * 追加「可判定：业务成功码 103000」——失败条件被断言成成功，三审每轮点名。
+   * 生成侧已改用 effects[].name；这里保留兜底：仍是纯符号就不动，避免再编出不可能达成的结论。
+   */
+  if (/(?:产生结果|不产生本条结果)[^\n]{0,20}\bE\d+\b/.test(e)) return e;
 
   // 已经可判定（含状态码/字段名/引号文案/数值变化）→ 原样返回
   if (/HTTP\s*\d{3}|状态码\s*\d{3}|code\s*=\s*\d+|\b\d{3}\b/.test(e)) return e;
@@ -14807,7 +14886,10 @@ function buildRequirementIndex(source) {
     if (seen.has(id)) continue;
     const nameCell = cells.find((c) => c && c !== idCell && /[\u4e00-\u9fa5]{2,}/.test(c)) || '';
     seen.add(id);
-    out.push({ id, name: nameCell, tokens: nameTokens(nameCell) });
+    // 整行正文（含需求描述/验收标准/接口路径/码值）一并留存：
+    // 只存名称时「因果图-规则R1（clientId 为空）」「正交组合-01(full)」这类
+    // DC 用例映射不到任何编号（实测 d7f810e5 47 条 DC 有 39 条关联需求空白）。
+    out.push({ id, name: nameCell, tokens: nameTokens(nameCell), text: cells.join(' ') });
   }
   // 再补正文里的「FR-001 名称」写法
   for (const m of text.matchAll(/\b((?:FR|NFR|US|REQ)-\d{1,4})\b[\s：:、-]*([\u4e00-\u9fa5][^\n|，。；]{2,24})/g)) {
@@ -14887,6 +14969,44 @@ function resolveRequirementTrace(c, index) {
     .filter((id) => list.some((r) => r.id === id));
   if (explicit.length) return explicit.slice(0, 3).join(',');
   const field = String((c && (c.name || '')) + ' ' + (c && (c.input || '')) + ' ' + (c && c.trace || ''));
+  const searchBlob = `${bodyAll} ${c && c.trace || ''}`;
+  /**
+   * 正文里出现接口路径 / 码值 / 请求头字段/签名规则关键词 → 反查需求编号（2026-12-18）
+   *
+   * DC 基线用例名是「因果图-规则R1（请求头 clientId 为空）」「正交组合-01(full)」，
+   * 名称与需求名称毫无共同片段，旧逻辑只认编号与中英字段名 → 39/47 条关联需求空白，
+   * 审核判 traceability major。按证据强弱补三层反查：
+   *   ① 接口路径（/custody/preAuth 等）→ 该路径所在的 FR 与 API 行
+   *   ② 5-6 位业务错误码（130082/103101…）→ 码表所在的 FR 行
+   *   ③ 公共契约关键词（clientId/sign/timestamp/traceId/interfaceVersion）→ 公共契约 FR 行
+   */
+  const pathHits = [...new Set((searchBlob.match(/\/[a-zA-Z][\w-]*\/[\w./-]+/g) || []))]
+    .filter((pp) => list.some((r) => r.text && r.text.includes(pp)));
+  if (pathHits.length) {
+    const ids = new Set();
+    for (const r of list) {
+      if (!r.text) continue;
+      if (pathHits.some((pp) => r.text.includes(pp))) ids.add(r.id);
+    }
+    const frIds = [...ids].filter((id) => /^FR-/.test(id)).slice(0, 2);
+    const apiIds = [...ids].filter((id) => /^API-/.test(id)).slice(0, 1);
+    const picked = [...frIds, ...apiIds];
+    if (picked.length) return picked.join(',');
+  }
+  const codeHits = [...new Set(searchBlob.match(/\b(?:1[0-9]{5}|[1-9][0-9]{5,7}|110044)\b/g) || [])]
+    .filter((code) => list.some((r) => r.text && r.text.includes(code)));
+  if (codeHits.length) {
+    const row = list.find((r) => r.text && /^FR-/.test(r.id) && codeHits.every((code) => r.text.includes(code)))
+      || list.find((r) => r.text && /^FR-/.test(r.id) && codeHits.some((code) => r.text.includes(code)));
+    if (row) return row.id;
+  }
+  const headerKeywords = ['clientId', 'sign', 'traceId', 'timestamp', 'interfaceVersion'];
+  const kwHits = headerKeywords.filter((kw) => new RegExp(`\\b${kw}\\b`, 'i').test(searchBlob));
+  if (kwHits.length >= 2) {
+    const row = list.find((r) => r.text && /^FR-/.test(r.id)
+      && kwHits.every((kw) => r.text.includes(kw)));
+    if (row) return row.id;
+  }
   const fMatch = String(c && c.name || '').match(/^(?:等价类|边界值|错误推测|判定表|场景法|状态迁移|功能图)-([\w\u4e00-\u9fa5]+)-/);
   const testedField = fMatch ? fMatch[1] : '';
   const epPath = c && c.endpoint && c.endpoint.path ? String(c.endpoint.path) : '';
@@ -15184,7 +15304,9 @@ function buildDesignCasesMarkdown(text, designCases, stats, reqCtx = null) {
      * 再用 DC 用例的字段名/接口/用例名去匹配名称，命中就填该编号；
      * 匹配不到就留空（并标注「未映射」），绝不自己编号 —— 自造编号是更严重的缺陷。
      */
-    const trace = resolveRequirementTrace(c, requirementIndex);
+    // 用落地后的字段（补强过的预期/步骤）做映射：原始 c.expected 还是
+    // 「产生结果：E1」这类符号，映射不到任何编号；补强后才有真实码值/接口路径。
+    const trace = resolveRequirementTrace({ ...c, input, steps, expected }, requirementIndex);
     rows.push({ ...c, _id: id, input, steps, expected, precondition, trace });
   }
   if (!rows.length) return { text, added: 0, duplicate };
@@ -15217,7 +15339,7 @@ function buildDesignCasesMarkdown(text, designCases, stats, reqCtx = null) {
   return { text: `${text}\n${lines.join('\n')}`, added: rows.length, duplicate };
 }
 
-function buildDimensionCasesMarkdown(text, dimensionCases, coverage) {
+function buildDimensionCasesMarkdown(text, dimensionCases, coverage, waivers = []) {
   if (!Array.isArray(dimensionCases) || !dimensionCases.length) {
     return { text, added: 0, skipped: 0 };
   }
@@ -15306,9 +15428,27 @@ function buildDimensionCasesMarkdown(text, dimensionCases, coverage) {
     toAdd.push(c);
   }
 
-  if (!toAdd.length) return { text, added: 0, skipped: dimensionCases.length };
-
   const esc = (v) => String(v == null ? '' : v).replace(/\|/g, '\\|').replace(/\r?\n/g, '<br>');
+  const waivedKeys = new Set(Array.isArray(coverage && coverage.waived) ? coverage.waived : []);
+  const needWaivers = (Array.isArray(waivers) ? waivers : []).filter((w) => w && w.key && !waivedKeys.has(w.key));
+  const waiverLines = [];
+  if (needWaivers.length) {
+    // 生成侧已判定「原文未涉及」的维度，如果交付物里没写「## 豁免声明」，
+    // 门禁会按缺维度判死（实测 7910c01c 的 ⑨ 兼容性）。这里确定性补齐，
+    // 不指望模型记得把豁免表粘贴进正文。
+    waiverLines.push('');
+    waiverLines.push('## 豁免声明');
+    waiverLines.push('| 维度 | 不适用原因 | 风险影响 |');
+    waiverLines.push('| --- | --- | --- |');
+    for (const w of needWaivers) {
+      waiverLines.push(`| ${esc(w.label || w.key)} | ${esc(w.reason || '原文未涉及该维度场景')} | 原文未要求，本轮不做该维度验证；建议需求方补充后追加 |`);
+    }
+  }
+  if (!toAdd.length) {
+    if (!waiverLines.length) return { text, added: 0, skipped: dimensionCases.length };
+    return { text: `${text}\n${waiverLines.join('\n')}`, added: 0, skipped: dimensionCases.length, waiversAdded: needWaivers.length };
+  }
+
   const lines = [];
   lines.push('');
   lines.push('## 九维必测点用例（系统按必测矩阵补齐）');
@@ -15320,7 +15460,13 @@ function buildDimensionCasesMarkdown(text, dimensionCases, coverage) {
   for (const c of toAdd) {
     lines.push(`| ${esc(c.id)} | ${esc(c.module || '全模块')} | ${esc(c.name)} | ${esc(c.dimension)} | ${esc(c.layer)} | ${esc(c.precondition)} | ${esc(c.input)} | ${esc(c.steps)} | ${esc(c.expected)} | ${esc(c.priority || '中')} | ${esc(c.trace || '九维必测')} |`);
   }
-  return { text: `${text}\n${lines.join('\n')}`, added: toAdd.length, skipped: dimensionCases.length - toAdd.length };
+  if (waiverLines.length) lines.push(...waiverLines);
+  return {
+    text: `${text}\n${lines.join('\n')}`,
+    added: toAdd.length,
+    skipped: dimensionCases.length - toAdd.length,
+    waiversAdded: needWaivers.length,
+  };
 }
 
 function appendToPrimaryDeliverable(text, extra) {
@@ -15639,6 +15785,7 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
     // 门禁代码在分支之外，走「模型没调工具」的路径时若变量不在作用域内，
     // 就是 ReferenceError: toolDimensionCases is not defined（任务 44dd1eab 实测踩到）。
     let toolDimensionCases = null;
+    let toolDimensionWaivers = [];
 
     // 门禁缺陷汇总（收尾时统一沉淀经验）
     //
@@ -15953,7 +16100,7 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
                   // 但生成了 101 行 code=0 —— 因为探针断言里写死的就是 code=0。
                   // 这里把**服务端手上的完整需求原文**提取成上下文后注入，
                   // 让执行器用真值替换，而不是继续套行业默认值。
-                  if (skillId === '9dem-executor' && !a.requirementContext) {
+                  if (skillId === '9dem-executor') {
                     try {
                       const ctxMod = await import(
                         pathToFileURL(path.join(SKILLS_DIR, '9dem-executor', 'backend', 'requirement-context.js')).href
@@ -15962,15 +16109,29 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
                       const ctxApi = ctxMod.default || ctxMod;
                       const src = taskInput || a.task || '';
                       const ctx = ctxApi.deriveRequirementContext(src);
-                      // 2026-12-15：有需求编号体系（测试需求）时也要保存上下文 ——
-                      // 否则 hasAny=false 会把 reqCtx 丢掉，DC 行的「关联需求」全部
-                      // 映射不上（066d105a 33 条全「未映射」就是这么来的）
-                      if (ctx && (ctx.hasAny || ctx.hasIdSystem)) {
-                        // 需求原文一并带上：接口用例模板要按「鉴权方式」等措辞生成
+                      /**
+                       * 无论模型有没有自带 requirementContext，都要用服务端从完整原文
+                       * 推导的权威上下文覆盖/补齐（2026-12-17）。
+                       *
+                       * 实测 7910c01c：模型在后续调用里自带了一个精简 requirementContext，
+                       * 原来的 `!a.requirementContext` 判断让它绕过了服务端注入；
+                       * 维度适用性只能拿模型的一句 task 概述判断 → 含登录/签名的需求
+                       * 把 ⑤ 安全维度豁免掉了，门禁因此一直判缺维度。
+                       */
+                      if (ctx) {
+                        const modelCtx = a.requirementContext && typeof a.requirementContext === 'object'
+                          ? a.requirementContext
+                          : {};
+                        // 需求原文一并带上：接口用例模板/维度适用性要按原文措辞判断
                         ctx.sourceText = String(src).slice(0, 20000);
-                        a.requirementContext = ctx;
+                        a.requirementContext = { ...modelCtx, ...ctx };
                         // 存一份给基线用例落地用（落地在门禁循环之前）
-                        toolRequirementContext = ctx;
+                        // 2026-12-15：有需求编号体系（测试需求）时也要保存上下文 ——
+                        // 否则 hasAny=false 会把 reqCtx 丢掉，DC 行的「关联需求」全部
+                        // 映射不上（066d105a 33 条全「未映射」就是这么来的）
+                        if (ctx.hasAny || ctx.hasIdSystem || modelCtx.hasAny || modelCtx.hasIdSystem) {
+                          toolRequirementContext = a.requirementContext;
+                        }
                       }
                     } catch (ctxErr) {
                       console.warn(`[9dem] 需求上下文提取失败（降级为通用模板）: ${ctxErr.message}`);
@@ -16042,8 +16203,26 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
                   // pairwiseFull 是「全量组合明细」，给服务端用的（体积可达十几 MB），
                   // 绝不能进 LLM 上下文。下发给模型前剔除，模型看 summary.pairwise 的计数即可。
                   // 9dem-executor 返回的九维必测用例，留一份给门禁后的确定性补齐
+                  // 跨调用合并而不是覆盖：模型常分批调用（按方法/维度取），
+                  // 最后一次可能因模型 task 简述漏掉某维度，覆盖会把前面拿到的
+                  // 安全等维度用例整批丢掉（实测 7910c01c）。
                   if (out && typeof out === 'object' && Array.isArray(out.dimensionCases) && out.dimensionCases.length) {
-                    toolDimensionCases = out.dimensionCases;
+                    const merged = new Map();
+                    for (const c of [...(Array.isArray(toolDimensionCases) ? toolDimensionCases : []), ...out.dimensionCases]) {
+                      const key = String((c && (c.id || c.probeId || c.name)) || JSON.stringify(c || {})).trim();
+                      // 保留首次出现的版本：第一次执行器调用带完整 inputSpec，
+                      // 后续补调可能只传单个维度与少量字段，前置/输入会变差
+                      if (!merged.has(key)) merged.set(key, c);
+                    }
+                    toolDimensionCases = [...merged.values()];
+                  }
+                  if (out && typeof out === 'object' && Array.isArray(out.dimensionWaivers) && out.dimensionWaivers.length) {
+                    const mergedW = new Map();
+                    for (const w of [...toolDimensionWaivers, ...out.dimensionWaivers]) {
+                      const key = String((w && w.key) || '').trim();
+                      if (key) mergedW.set(key, w);
+                    }
+                    toolDimensionWaivers = [...mergedW.values()];
                   }
                   // 基线用例留一份：模型抄不完（工具结果 111~170KB 超窗口会被截断），
                   // 由系统确定性落地（2026-11-20）
@@ -16110,6 +16289,45 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
           accumulateUsage(next?.usage);
           text = (next && next.content) || '';
           toolCalls = (next && next.toolCalls) || [];
+        }
+
+        /**
+         * 工具轮次用尽时必须强制一次「禁止调工具」的收尾生成（2026-12-17）
+         *
+         * 实测任务 7910c01c：测试用例生成连续 7 次模型调用都在调 9dem_executor，
+         * 第 6 轮（MAX_TOOL_ITERS）结束时模型仍返回 toolCalls=1，text 只剩 116 字
+         * 过程性叙述（「补充获取九维必测点后…现在重试…」）。循环直接退出后这段
+         * 叙述被当成交付物，系统再追加确定性用例，整份模型文档（项目信息/TC 用例/
+         * 统计/覆盖分析/豁免声明）全部丢失；文件名退化成「不知名项目…」，
+         * 三审只得 42~63 分。
+         *
+         * 收尾调用不携带 tools（disableTools），并明确要求直接输出完整交付物；
+         * 如果仍拿不到内容就报错失败，绝不把过程性叙述静默当交付物。
+         */
+        if (toolCalls.length > 0) {
+          console.warn(`[ToolLoop] ${agentId} 工具调用达到上限 ${MAX_TOOL_ITERS} 轮且模型仍在请求工具，发起禁用工具的收尾生成`);
+          const interimText = String(text || '').trim();
+          messages.push({
+            role: 'assistant',
+            content: interimText || '（已取得工具结果，尚未输出最终交付物）',
+          });
+          messages.push({
+            role: 'user',
+            content: '【系统校验】工具调用轮次已用尽（最多 ' + MAX_TOOL_ITERS + ' 轮）。不要再调用任何工具；'
+              + '请立即基于已获取的工具结果和原始需求，按系统提示词的输出要求直接输出完整交付物。'
+              + '不要只输出过程说明，不要写“现在重试/继续调用”，必须包含完整正文与表格。',
+          });
+          const final = await callOpenClawAPI(
+            agentId, taskInput, unifiedStreamCallback, messages, userId, false, injectedExperiences, { disableTools: true },
+          );
+          accumulateUsage(final?.usage);
+          const finalText = String((final && final.content) || '').trim();
+          if (!finalText) {
+            throw new Error('工具调用轮次用尽后收尾生成未返回内容，已拒绝把过程性叙述当作交付物');
+          }
+          text = finalText;
+          toolCalls = [];
+          console.log(`[ToolLoop] ${agentId} 收尾生成完成：${text.length} 字`);
         }
       }
 
@@ -16321,10 +16539,13 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
               reqContext: toolRequirementContext,
             });
             if (gatePreview.applicable && gatePreview.dimensions && !gatePreview.dimensions.pass) {
-              const backfill = buildDimensionCasesMarkdown(text, toolDimensionCases, gatePreview.dimensions);
-              if (backfill.added > 0) {
+              const backfill = buildDimensionCasesMarkdown(text, toolDimensionCases, gatePreview.dimensions, toolDimensionWaivers);
+              if (backfill.added > 0 || backfill.waiversAdded > 0) {
                 text = backfill.text;
-                console.log(`[DimBackfill] ${agentId} 已补齐 ${backfill.added} 条九维必测用例（跳过重复 ${backfill.skipped} 条）`);
+                console.log(
+                  `[DimBackfill] ${agentId} 已补齐 ${backfill.added} 条九维必测用例（跳过重复 ${backfill.skipped} 条` +
+                  `${backfill.waiversAdded ? `，补写豁免声明 ${backfill.waiversAdded} 项` : ''}）`
+                );
               }
             }
           }
@@ -17101,6 +17322,11 @@ async function spawnAgentSession(agentId, taskInput, taskId, streamCallback, ski
             if (fixedTotal.patched > 0) {
               text = fixedTotal.text;
               console.log(`[TotalFix] 用例总数按实际 ${counted.cases.length} 条校正 ${fixedTotal.patched} 处`);
+            }
+            const fixedBreakdown = reconcileStatsBreakdown(text, counted.cases);
+            if (fixedBreakdown.patched > 0) {
+              text = fixedBreakdown.text;
+              console.log(`[TotalFix] 用例统计分项按实际 ${counted.cases.length} 条重算 ${fixedBreakdown.patched} 处`);
             }
           }
         } catch (totalErr) {
@@ -18212,7 +18438,7 @@ async function callDeepSeekRewrite(messages, options = {}) {
   }
 }
 
-async function callOpenClawAPI(agentId, taskInput, streamCallback, messagesOverride = null, userId = null, forceToolCall = false, experienceOverride = null) {
+async function callOpenClawAPI(agentId, taskInput, streamCallback, messagesOverride = null, userId = null, forceToolCall = false, experienceOverride = null, callOptions = {}) {
   // 添加详细入口日志
   console.log(`[GatewayAPI] ===== ENTRY: callOpenClawAPI =====`);
   console.log(`[GatewayAPI]   agentId: ${agentId}`);
@@ -18415,7 +18641,9 @@ async function callOpenClawAPI(agentId, taskInput, streamCallback, messagesOverr
 
   const systemPrompt = basePrompt + skillsPrompt + experiencePrompt + counterExamplesPrompt;
   // 仅为"拥有可执行 JS 的 skill"的智能体注册 OpenAI tools
-  const tools = getAgentToolSchemas(agentId);
+  // disableTools：工具轮次用尽后的收尾生成必须禁止再调工具，否则模型仍会
+  // 继续返回 tool_calls、正文保持为空/只有过程叙述（实测任务 7910c01c）。
+  const tools = (callOptions && callOptions.disableTools) ? [] : getAgentToolSchemas(agentId);
 
   // ========== 指数退避重试循环 ==========
   const { maxRetries, baseDelayMs, maxDelayMs, retryOn } = API_RETRY_CONFIG;

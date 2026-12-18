@@ -121,8 +121,12 @@ t('缺层级判定用 normalizeLayer 的三层口径', () => {
   assert.ok(/'正常', '边界', '异常'/.test(body), '层级口径不是 正常/边界/异常');
 });
 
-t('工具返回的 dimensionCases 被收集（否则无从补齐）', () => {
-  assert.ok(/toolDimensionCases = out\.dimensionCases/.test(SERVER), '没有收集工具的 dimensionCases');
+t('工具返回的 dimensionCases 被收集（跨调用合并，不覆盖前一次）', () => {
+  assert.ok(/Array\.isArray\(out\.dimensionCases\)/.test(SERVER), '没有收集工具的 dimensionCases');
+  assert.ok(/merged\.set\(key, c\)/.test(SERVER), '没有按用例 id 合并 dimensionCases');
+  assert.ok(/toolDimensionCases = \[\.\.\.merged\.values\(\)\]/.test(SERVER), '未写入合并结果');
+  assert.ok(!/toolDimensionCases = out\.dimensionCases;/.test(SERVER),
+    '直接赋值会覆盖前一次调用拿到的维度用例（实测 7910c01c 丢了 ⑤ 安全）');
   assert.ok(/let toolDimensionCases = null/.test(SERVER), '缺少收集变量');
 });
 
