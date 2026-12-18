@@ -2347,7 +2347,23 @@ export function checkSignFormat(cases, original, reqContext = null) {
 
   const violations = [];
   let checked = 0;
+  let skippedNegative = 0;
   for (const c of list) {
+    /**
+     * 异常/边界用例故意使用非法 sign 作为被测输入（空值/超长/特殊字符/XSS 等），
+     * 不能按「合法 MD5 密文格式」要求它们（2026-12-17）。
+     *
+     * 实测 7910c01c：DC-031/032/034/035、UD-005 都是错误推测的异常/边界用例，
+     * 却被 sign 格式门禁判违规，三轮修复/重试都卡在「sign 格式」。
+     */
+    const layer = String(c.layer || '').trim();
+    const caseBlob = `${c.name || ''} ${c.steps || ''}`;
+    const isNegativeSignCase = layer === '异常' || layer === '边界'
+      || /(?:错误推测|异常|非法|无效|不合法|空值|缺失|null|超长|特殊字符|全角|emoji|XSS|注入|SQL)/i.test(caseBlob);
+    if (isNegativeSignCase) {
+      skippedNegative += 1;
+      continue;
+    }
     const input = String(c.input || '');
     const m = input.match(/\bsign\s*[=:]\s*["']([^"']{1,128})["']/i);
     if (!m) continue;
@@ -2373,7 +2389,7 @@ export function checkSignFormat(cases, original, reqContext = null) {
       violations.push({ id: c.id || '', detail: `${c.id || ''} sign 是占位串（「${v.slice(0, 12)}…」），不是按签名串计算的密文` });
     }
   }
-  return { checked, violations, overLimit: violations.length > 0 };
+  return { checked, violations, overLimit: violations.length > 0, skippedNegative };
 }
 
 export function checkPlaintextCredentials(text) {
@@ -4823,42 +4839,107 @@ export function dropDanglingCaseRefs(text, removedIds) {
   const ids = new Set((Array.isArray(removedIds) ? removedIds : []).map((x) => String(x || '').trim().toUpperCase()).filter(Boolean));
   if (!ids.size) return String(text || '');
   const isRemoved = (tok) => ids.has(String(tok || '').trim().toUpperCase());
+  /**
+   * 删除被移除用例后，单元格里的引用要清干净（2026-12-18 修）
+   *
+   * 旧实现只删完整的 `TC-xxx` 文本，留下了三类残渣，实测 d7f810e5 被审核判
+   * coverage/format major：
+   *   · 范围引用 `TC-072~TC-083` → 只剩 `~`
+   *   · 省了前缀的 `079,080` / `073,074`（模型写覆盖表时省 TC-）→ 原样残留
+   *   · 单个引用删完单元格空白，变成 `| |` 却没标「部分覆盖」
+   * 处理顺序：先展开范围、再删编号、再清理无前缀编号、最后规范状态与分隔符。
+   */
+  // 只展开「区间里包含被移除编号」的范围引用；正常范围（如 TC-021~TC-040）
+  // 保持原样，否则会把全表的范围引用都改写成逗号长串（2026-12-18）。
+  const expandRange = (line) => line.replace(/TC-(\d+)\s*[~～\-—至]\s*(?:TC-)?(\d+)/gi, (m, a, b) => {
+    const lo = Number(a); const hi = Number(b);
+    if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi < lo || hi - lo > 2000) return m;
+    let hit = false;
+    for (let i = lo; i <= hi; i += 1) {
+      if (isRemoved(`TC-${String(i).padStart(3, '0')}`)) { hit = true; break; }
+    }
+    if (!hit) return m;
+    const kept = [];
+    for (let i = lo; i <= hi; i += 1) {
+      const tok = `TC-${String(i).padStart(3, '0')}`;
+      if (!isRemoved(tok)) kept.push(tok);
+    }
+    return kept.join(',');
+  });
+  let bareTouched = false;
+  const cleanNumberList = (cell) => {
+    // 无前缀数字编号只在「覆盖用例/对应用例」这类列表语境里清（含英文逗号）
+    let v = String(cell || '');
+    v = v.replace(/(^|[、,，;\s])(\d{2,4})(?=\s*(?:[、,，,;]|\||$))/g, (m, pre, num) => {
+      const tok = `TC-${String(Number(num)).padStart(3, '0')}`;
+      if (!isRemoved(tok)) return m;
+      bareTouched = true;
+      return pre;
+    });
+    return v;
+  };
   const out = [];
-  for (const line of String(text || '').split('\n')) {
+  for (const rawLine of String(text || '').split('\n')) {
     // 只处理「引用已删编号」的行。
     // 跳过**用例行本身**（首列是 TC-/DC-/UD- 等编号），它们的正文不动；
     // 注意不能用宽泛的 `[A-Za-z]*-\d+` —— 覆盖分析的行首是 FR-015，
     // 会被当成「用例行」跳过，导致覆盖表里的悬空引用清不掉（实测踩到）。
-    if (!/TC-[A-Za-z0-9]+/.test(line)
-        || /^\|\s*(?:TC|DC|UD|DD|PD|OD|SD|PF|NW|TM|CP|IT)-[A-Za-z0-9]+\s*\|/.test(line)) {
-      out.push(line);
+    if (!/TC-[A-Za-z0-9]+/.test(rawLine)
+        || /^\|\s*(?:TC|DC|UD|DD|PD|OD|SD|PF|NW|TM|CP|IT)-[A-Za-z0-9]+\s*\|/.test(rawLine)) {
+      // 非覆盖表行也可能有「~」「已由 ~」这类残渣：只做无前缀数字清理前先判是否覆盖行
+      if (/^\|\s*(?:FR|NFR|API|REQ|UC)-\d+\s*\|/.test(rawLine)) {
+        bareTouched = false;
+        const expanded0 = expandRange(rawLine);
+        const line0 = cleanNumberList(expanded0);
+        if (expanded0 !== rawLine || bareTouched) out.push(cleanReferenceRow(line0, isRemoved));
+        else out.push(rawLine);
+      } else {
+        out.push(rawLine);
+      }
       continue;
     }
-    // 逐个把被删编号从列表里剔除：`TC-001、TC-070、TC-002` → `TC-001、TC-002`
-    let l = line;
-    let touched = false;
+    const lineExpanded = expandRange(rawLine);
+    bareTouched = false;
+    let l = cleanNumberList(lineExpanded);
+    let touched = lineExpanded !== rawLine || bareTouched;
     l = l.replace(/TC-[A-Za-z0-9]+/g, (m) => {
       if (!isRemoved(m)) return m;
       touched = true;
       return '';
     });
-    if (!touched) { out.push(line); continue; }
-    // 清掉留下的空分隔符与括号
+    if (!touched) { out.push(rawLine); continue; }
+    out.push(cleanReferenceRow(l, isRemoved));
+  }
+  // 全文残留的占位「~」：范围被删空、或「已由 ~ 补齐」这类句子
+  return out.join('\n')
+    .replace(/已由\s*~\s*补齐/g, '因原文未要求兼容性，已移除相关兼容性用例')
+    .replace(/——\s*~\s*(?=[，,。；;]|$)/gm, '——（已移除）')
+    .replace(/：\s*~\s*(?=[，,。；;]|$)/gm, '：—（已移除）')
+    .replace(/\|\s*~\s*\|/g, '| —（已移除） |')
+    .replace(/\s+~\s*，/g, ' （已移除），');
+
+  function cleanReferenceRow(line) {
+    // 把一处「TC-x」「TC-y」删空后的残渣规整为可读表格
+    let l = line;
     l = l.replace(/[、,，]\s*(?=[、,，])/g, '')
       .replace(/[、,，]\s*(?=\|)/g, ' ')
       .replace(/(\|\s*)[、,，]+\s*/g, '$1')
       .replace(/[、,，]\s*\|/g, ' |')
-      .replace(/（\s*[、,，\s]*）/g, '')
-      .replace(/（\s*[、,，\s]*/g, '（')
+      .replace(/(\|\s*)[、,，]+\s*(?=\|)/g, '$1')
+      .replace(/\(\s*[、,，\s]*\)/g, '')
+      .replace(/\(\s*[、,，\s]*/g, '(')
       .replace(/\s{2,}/g, ' ')
+      .replace(/\s+\|/g, ' |')
       .replace(/\|\s*\|/g, '| |');
-    // 「已覆盖」+ 只剩空编号 → 改成部分覆盖说明
-    if (/\|\s*(?:已覆盖|覆盖)\s*\|\s*$/.test(l) && /\|\s*\|\s*已?覆盖/.test(l)) {
-      l = l.replace(/\|\s*(已覆盖|覆盖)\s*\|\s*$/, '| 部分覆盖（相关用例已移除） |');
-    }
-    out.push(l);
+    // 覆盖表（| FR-xxx | 覆盖用例 | 状态 |）：用例列被清空时明确标出，不留空单元格
+    l = l.replace(/^(\|\s*(?:(?:FR|NFR|API|REQ|UC)-\d+|\d+)\s*\|)\s*\|\s*(部分覆盖|已覆盖|覆盖|未覆盖)?([^|]*)\|\s*$/,
+      (m, pre, status, tail) => {
+        if (status === '未覆盖') return `${pre} — | 未覆盖${tail}|`;
+        const t = String(tail || '').replace(/^（相关用例已移除）/, '');
+        return `${pre} —（相关用例已移除） | ${status === '已覆盖' || status === '覆盖' ? '部分覆盖' : (status || '部分覆盖')}${t || (status ? '' : '（相关用例已移除）')} |`;
+      });
+    return l;
   }
-  return out.join('\n');
 }
 
 export function applyCompatCaseRepair(text, requirementText) {
@@ -4950,7 +5031,54 @@ export function applyCompatCaseRepair(text, requirementText) {
   } else {
     finalText = `${out.replace(/\s+$/, '')}\n\n${[...WAIVER_HEAD, WAIVER_ROW].join('\n')}\n`;
   }
-  return { text: dropDanglingCaseRefs(finalText, removedIds), removed, waived: true, applied: 1, removedIds, keptCompat };
+  const cleaned = dropDanglingCaseRefs(finalText, removedIds);
+  return {
+    text: markCompatWaivedInMatrices(cleaned),
+    removed, waived: true, applied: 1, removedIds, keptCompat,
+  };
+}
+
+/**
+ * 兼容性用例被整体移除后，两张矩阵的「⑨ 兼容性 / 正交试验法」行必须与豁免声明一致（2026-12-18）
+ *
+ * 实测任务 d7f810e5：用例与覆盖表都删干净了，维度覆盖矩阵还写着
+ * 「| ⑨ 兼容性 | ● | ✅ | ✅ | ✅ | ~ | 覆盖 |」、设计方法矩阵还写「正交试验法 12 条 覆盖」，
+ * 文末豁免声明却说「本轮不做兼容性验证」——审核判 logic major「矩阵与豁免声明自相矛盾」。
+ */
+function markCompatWaivedInMatrices(text) {
+  const lines = String(text || '').split('\n');
+  let inDimTable = false;
+  let inMethodTable = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (/^\|\s*维度\s*\|/.test(line)) { inDimTable = true; inMethodTable = false; continue; }
+    if (/^\|\s*设计方法\s*\|/.test(line)) { inMethodTable = true; inDimTable = false; continue; }
+    if (!/^\s*\|/.test(line)) { inDimTable = false; inMethodTable = false; continue; }
+    if (inDimTable && /^\|\s*⑨\s*兼容性\s*\|/.test(line)) {
+      const cells = line.split('|').map((c) => c.trim());
+      // | 维度 | 权重 | 正常 | 边界 | 异常 | 对应用例 | 判定 |
+      if (cells.length >= 9) {
+        cells[6] = '—';
+        cells[7] = '豁免（原文未要求兼容性）';
+        lines[i] = `| ${cells.slice(1, -1).join(' | ')} |`;
+      }
+    }
+    if (inMethodTable && /^\|\s*(?:正交试验法|等价类划分法|边界值分析法|因果图法|判定表法|错误推测法|场景法|状态迁移法|功能图法)\s*\|/.test(line)) {
+      const cells = line.split('|').map((c) => c.trim());
+      // | 设计方法 | 适用维度 | 用例数 | 对应用例 | 判定 |
+      if (cells.length >= 7) {
+        const refs = cells[4];
+        const verdict = cells[5];
+        if ((!refs || refs === '~' || /^—/.test(refs || '')) && /^覆盖/.test(verdict || '')) {
+          cells[3] = '0';
+          cells[4] = '—';
+          cells[5] = '豁免（用例已移除）';
+          lines[i] = `| ${cells.slice(1, -1).join(' | ')} |`;
+        }
+      }
+    }
+  }
+  return lines.join('\n');
 }
 
 export function applyTemplateResidueRepair(text, reqContext = {}) {

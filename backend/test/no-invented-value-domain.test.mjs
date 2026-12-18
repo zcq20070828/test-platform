@@ -161,8 +161,8 @@ t('DC 用例的「关联需求」列承接原文真实编号，不自造', () =>
   assert.ok(/function resolveRequirementTrace/.test(SERVER), '没有编号映射函数');
   assert.ok(SERVER.includes('buildRequirementIndex(reqCtx && reqCtx.sourceText'),
     '没从原文建索引');
-  assert.ok(SERVER.includes('const trace = resolveRequirementTrace(c, requirementIndex)'),
-    'DC 行没走编号映射');
+  assert.ok(/const trace = resolveRequirementTrace\(\{ \.\.\.c, input, steps, expected \}, requirementIndex\)/.test(SERVER),
+    'DC 行没走编号映射（需用补强后的 input/steps/expected 做映射）');
   // 宁可留空也不能自造编号
   assert.ok(/宁可留空，也不自造编号/.test(SERVER), '没有「不自造编号」的约束说明');
 });
